@@ -1,0 +1,8 @@
+Package {
+    name: "resident_stream"
+    entry: "resident_stream.main"
+    deps: [
+        Dep { name: "resident", caps: [] }, Dep { name: "buffers", caps: [] }, Dep { name: "queue", caps: [] }, Dep { name: "submission", caps: [] }
+        Dep { name: "resident_copier", caps: [] }
+    ]
+}

@@ -1,0 +1,85 @@
+namespace planner
+
+// The programs of the kernels, compiled once and kept. Compiling takes far longer than all the rest of planning a launch,
+// and a program depends on nothing but its kernel and for how many vectors it is: no address, shape or die goes into it.
+
+/// One finished program.
+pub struct Program {
+    pub kernel: fitq37.Kernel
+    /// How many tokens one launch of it computes, 1 or 2. Grid, block and arguments are the same for either. A program for two
+    /// writes twice as much, so nobody may take it for the other.
+    pub vectors: u64
+    /// Rounding order: `.Card` (default) or `.Compat` (original engine CPU order). Programs of different orders cannot alias.
+    pub order: fitq37.Order
+    /// The code section as the card reads it, without anything behind it.
+    pub code: Vec<u8>
+    pub registers: u64
+    /// Of all five, taken when the compiler was done.
+    priv seal: [u8; 32]
+}
+
+/// Why there is no program.
+@derive(Copy, Eq, Show)
+pub enum NoProgram {
+    Compiler(fitq37.Refused)
+    /// What is kept for this kernel and number of vectors is not what the compiler gave, or not for them. Something else wrote
+    /// into this process's memory, so the cache goes on refusing it and does not compile it again.
+    Damaged(fitq37.Kernel)
+}
+
+/// At most one program for each kernel, number of vectors, and rounding order, compiled when it is first asked for.
+/// The owner passes it on as `mut`, so two threads cannot use it at once. Any number of dies can share it.
+pub struct Codes {
+    priv kept: Vec<Program>
+    // Indexed by fitq37.ALL, first for one vector and then for two, first Card and then Compat.
+    // Looking up a program by its own fields would let a damaged one hide the entry.
+    priv slots: Vec<Option<u64>>
+}
+
+pub fn Codes.new() -> Codes { Codes { kept: [], slots: Vec.filled(4 * fitq37.ALL.len(), .None) } }
+
+priv fn order_tag(order: fitq37.Order) -> str {
+    match order { .Card => "card", .Compat => "compat" }
+}
+
+/// The program of this kernel for 1 or 2 vectors in `order` (default `.Card`). It is compared with its seal every time,
+/// because a wrong bit in it would otherwise go into every launch from then on.
+pub fn Codes.program(mut c: Codes, kernel: fitq37.Kernel, vectors: u64, order: fitq37.Order = .Card) -> view Program fails { NoProgram } {
+    c.kept[place(mut c, kernel, vectors, order)?]
+}
+
+/// Where this program is, compiled and checked. No later call moves it.
+priv fn place(mut c: Codes, kernel: fitq37.Kernel, vectors: u64, order: fitq37.Order = .Card) -> u64 fails { NoProgram } {
+    let .Some(at) = std.slice.find_index(fitq37.ALL, { k => k == kernel }) else { fail .Compiler(.Name) }
+    if vectors != 1 && vectors != 2 { fail .Compiler(.Name) }
+    let key = at + (vectors - 1) * fitq37.ALL.len() + (if order == .Compat { 2 * fitq37.ALL.len() } else { 0 })
+    if c.slots[key].is_none() {
+        // A lost slot must not turn a hit into a second compilation.
+        for p in c.kept { if p.kernel == kernel && p.vectors == vectors && p.order == order { fail .Damaged(kernel) } }
+        let built = try {
+            if order == .Compat { fitq37.build_compat(kernel, vectors)? }
+            else if vectors == 2 { fitq37.build_pair(kernel)? }
+            else { fitq37.build(kernel)? }
+        } catch { why => fail .Compiler(why) }
+        let code = built.bytes().into_vec()
+        let seal = sealed(built.kernel, built.vectors, built.order, built.registers, code)
+        c.slots[key] = .Some(c.kept.len())
+        c.kept.push(Program { kernel: built.kernel, vectors: built.vectors, order: built.order, code: move code, registers: built.registers, seal })
+    }
+    // Also right after the compiler: what it says of its program has to be what was asked for.
+    let i = c.slots[key] ?? c.kept.len()
+    if i >= c.kept.len() || c.kept[i].kernel != kernel || c.kept[i].vectors != vectors || c.kept[i].order != order { fail .Damaged(kernel) }
+    if sealed(kernel, vectors, order, c.kept[i].registers, c.kept[i].code) != c.kept[i].seal { fail .Damaged(kernel) }
+    i
+}
+
+priv fn sealed(kernel: fitq37.Kernel, vectors: u64, order: fitq37.Order, registers: u64, code: [u8]) -> [u8; 32] {
+    let hash = std.crypto.Sha256.new()
+    let head = std.bytes.Bytes.new()
+    head.push_str("${kernel.name()} $vectors ${order_tag(order)} $registers ")
+    hash.update(head.view_of())
+    hash.update(code)
+    let out: [u8; 32] = [0; 32]
+    hash.finish_into(mut out)
+    out
+}

@@ -1,0 +1,557 @@
+/// NVIDIA Driver API binding for dual-die Tesla K80 (GK210, sm_37, CUDA 11.4 / R470 ABI).
+///
+/// Covers all 31 Driver API symbols in ../abi.txt: the 24 symbols used by the dual-die FITQ2
+/// worker, 4 pointwise compatibility symbols, and 3 explicit teardown symbols. Each function makes
+/// one call and surfaces nonzero CUresult via `fails { cuda.Refused }`. Higher-level ordering,
+/// dual-die ownership, lease checks and quarantine policy belong to `k80/`.
+namespace cuda
+
+/// The C symbols, with their exact widths. Opaque CUDA handles and device addresses cross as `u64`,
+/// out-parameters as `mut`. Not `shareable`, because CUDA contexts are thread-local.
+///
+/// `[u8]` crosses as `(const void *, size_t)`, so host byte slices cannot disagree with their length.
+pub extern service Api {
+    fn init(flags: u32) -> i32 = "cuInit"
+    fn device_count(mut count: i32) -> i32 = "cuDeviceGetCount"
+    fn device(mut device: i32, ordinal: i32) -> i32 = "cuDeviceGet"
+    fn attribute(mut value: i32, attribute: i32, device: i32) -> i32 = "cuDeviceGetAttribute"
+    fn create_context(mut context: u64, flags: u32, device: i32) -> i32 = "cuCtxCreate_v2"
+    fn destroy_context(context: u64) -> i32 = "cuCtxDestroy_v2"
+    fn set_current(context: u64) -> i32 = "cuCtxSetCurrent"
+    fn synchronize() -> i32 = "cuCtxSynchronize"
+    fn load_module_file(mut module: u64, fname: std.ffi.CStr) -> i32 = "cuModuleLoad"
+    fn load_module(mut module: u64, @ptr image: [u8]) -> i32 = "cuModuleLoadData"
+    fn unload_module(module: u64) -> i32 = "cuModuleUnload"
+    fn find_function(mut function: u64, module: u64, name: std.ffi.CStr) -> i32 = "cuModuleGetFunction"
+    fn func_attribute(mut value: i32, attribute: i32, function: u64) -> i32 = "cuFuncGetAttribute"
+    fn mem_info(mut free: std.ffi.CSize, mut total: std.ffi.CSize) -> i32 = "cuMemGetInfo_v2"
+    fn alloc(mut address: u64, bytes: std.ffi.CSize) -> i32 = "cuMemAlloc_v2"
+    fn free(address: u64) -> i32 = "cuMemFree_v2"
+    fn alloc_host(mut host: u64, bytes: std.ffi.CSize) -> i32 = "cuMemAllocHost_v2"
+    fn free_host(host: u64) -> i32 = "cuMemFreeHost"
+    fn copy_in(to: u64, from: [u8]) -> i32 = "cuMemcpyHtoD_v2"
+    fn copy_out(@ptr mut to: [u8], from: u64, bytes: std.ffi.CSize) -> i32 = "cuMemcpyDtoH_v2"
+    fn stream_create(mut stream: u64, flags: u32) -> i32 = "cuStreamCreate"
+    fn stream_destroy(stream: u64) -> i32 = "cuStreamDestroy_v2"
+    fn stream_wait_event(stream: u64, event: u64, flags: u32) -> i32 = "cuStreamWaitEvent"
+    fn event_create(mut event: u64, flags: u32) -> i32 = "cuEventCreate"
+    fn event_destroy(event: u64) -> i32 = "cuEventDestroy_v2"
+    fn event_record(event: u64, stream: u64) -> i32 = "cuEventRecord"
+    fn event_query(event: u64) -> i32 = "cuEventQuery"
+
+    /// C ABI shims in launch.c for cuLaunchKernel, cuMemcpy*Async_v2, cuMemcpy2DAsync_v2,
+    /// cubin file ELF validation, pinned host memory access, quarantine latch, and NANO_GUARD_FD.
+    fn launch_pointwise(
+        function: u64,
+        grid_x: u32, grid_y: u32, grid_z: u32,
+        block_x: u32, block_y: u32, block_z: u32,
+        stream: u64,
+        q: u64, scale: f32, x: u64, out: u64
+    ) -> i32 = "k80_launch_pointwise"
+    fn launch_u64(
+        function: u64,
+        grid_x: u32, grid_y: u32, grid_z: u32,
+        block_x: u32, block_y: u32, block_z: u32,
+        shared_bytes: u32,
+        stream: u64,
+        args: [u64]
+    ) -> i32 = "k80_launch_u64"
+    fn copy_htod_async_raw(dst_dev: u64, src_host: u64, bytes: std.ffi.CSize, stream: u64) -> i32 = "k80_copy_htod_async_raw"
+    fn copy_dtoh_async_raw(dst_host: u64, src_dev: u64, bytes: std.ffi.CSize, stream: u64) -> i32 = "k80_copy_dtoh_async_raw"
+    fn memcpy_2d_async(
+        src_type: u32, src_host: u64, src_device: u64, src_pitch: std.ffi.CSize,
+        dst_type: u32, dst_host: u64, dst_device: u64, dst_pitch: std.ffi.CSize,
+        width: std.ffi.CSize, height: std.ffi.CSize,
+        stream: u64
+    ) -> i32 = "k80_memcpy_2d_async"
+    fn validate_cubin_file(path: std.ffi.CStr) -> i32 = "k80_validate_cubin_file"
+    fn host_write(dst_host: u64, src: [u8]) = "k80_host_write"
+    fn host_write_u32(dst_host: u64, src: [u32]) = "k80_host_write_u32"
+    fn host_read(mut dst: [u8], src_host: u64) = "k80_host_read"
+    fn host_copy(dst_host: u64, src_host: u64, bytes: std.ffi.CSize) = "k80_host_copy"
+    fn host_zero(dst_host: u64, bytes: std.ffi.CSize) = "k80_host_zero"
+    fn host_fill_u32(dst_host: u64, word: u32, words: std.ffi.CSize) = "k80_host_fill_u32"
+    fn quarantine() = "k80_quarantine"
+    fn quarantined() -> i32 = "k80_quarantined"
+    fn monotonic_ms() -> u64 = "k80_monotonic_ms"
+    fn monotonic_ns() -> u64 = "k80_monotonic_ns"
+    fn sleep_ns(ns: u32) -> i32 = "k80_sleep_ns"
+    fn lease_map_fd(fd: i32, mut addr: u64) -> i32 = "k80_lease_map_fd"
+    fn lease_read(addr: u64, mut pace: u32, mut age_ms: u32) -> i32 = "k80_lease_read"
+    fn lease_unmap(addr: u64) -> i32 = "k80_lease_unmap"
+}
+
+/// The call did not succeed. `code` is its `CUresult`, `UNKNOWN` for a negative one, or `NOT_CALLED`.
+@derive(Copy, Eq, Show)
+pub struct Refused { pub code: i32 }
+
+/// No driver call was made (rejected pre-call or quarantined).
+pub const NOT_CALLED: i32 = -1
+
+/// `CUDA_ERROR_UNKNOWN`. Also replaces any negative CUresult returned by a misbehaving library.
+pub const UNKNOWN: i32 = 999
+
+/// `CUDA_ERROR_NOT_READY` returned by `cuEventQuery` while work is still pending.
+pub const NOT_READY: i32 = 600
+
+/// `CU_DEVICE_INVALID`. Not -1, which is `CU_DEVICE_CPU`.
+pub const INVALID_DEVICE: i32 = -2
+
+/// `CUdevice_attribute` values from CUDA 11.4.
+pub const MAX_THREADS_PER_BLOCK: i32 = 1
+pub const MAX_BLOCK_DIM_X: i32 = 2
+pub const PCI_BUS_ID: i32 = 33
+pub const COMPUTE_CAPABILITY_MAJOR: i32 = 75
+pub const COMPUTE_CAPABILITY_MINOR: i32 = 76
+
+/// `CUfunction_attribute` values from CUDA 11.4.
+pub const FUNC_MAX_THREADS_PER_BLOCK: i32 = 0
+
+/// Context, stream, event and memory-type flags from CUDA 11.4.
+pub const CTX_SCHED_AUTO: u32 = 0
+pub const CTX_SCHED_SPIN: u32 = 1
+pub const STREAM_NON_BLOCKING: u32 = 1
+pub const EVENT_DISABLE_TIMING: u32 = 2
+pub const MEMORYTYPE_HOST: u32 = 1
+pub const MEMORYTYPE_DEVICE: u32 = 2
+
+@derive(Copy, Eq, Show)
+pub struct MemInfo {
+    pub free: u64
+    pub total: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum EventState { Pending, Complete }
+
+/// A bounds-checked page-locked host allocation from `cuMemAllocHost_v2`.
+/// A die owns the slab. Transfers borrow it and teardown consumes it.
+pub linear struct Pinned {
+    priv base: u64
+    priv bytes: u64
+}
+
+pub fn Pinned.empty() -> Pinned { Pinned { base: 0, bytes: 0 } }
+pub fn Pinned.base(p: Pinned) -> u64 { p.base }
+pub fn Pinned.bytes(p: Pinned) -> u64 { p.bytes }
+pub fn Pinned.is_allocated(p: Pinned) -> bool { p.base != 0 }
+
+/// A read-only mmap of Frank's 4096-byte `NANO_GUARD_FD` shared-memory lease page.
+/// The caller owns the mapping. The device holds a read-only view.
+pub linear struct ControlPage {
+    priv addr: u64
+}
+
+pub fn ControlPage.is_valid(page: ControlPage) -> bool { page.addr != 0 }
+
+@derive(Copy, Eq, Show)
+pub struct LeaseReading {
+    pub pace: u32
+    pub age_ms: u32
+}
+
+priv fn check(code: i32) fails { Refused } {
+    if code != 0 { fail Refused { code: if code < 0 { UNKNOWN } else { code } } }
+}
+
+priv fn in_bounds(total: u64, offset: u64, bytes: u64) -> bool {
+    offset <= total && bytes <= total - offset
+}
+
+/// Process-wide quarantine latch. Never reopens once set.
+pub fn quarantine() needs { Api } { Api.quarantine() }
+
+pub fn quarantined() -> bool needs { Api } { Api.quarantined() != 0 }
+
+pub fn monotonic_ms() -> u64 needs { Api } { Api.monotonic_ms() }
+
+pub fn init() needs { Api } fails { Refused } { check(Api.init(0))? }
+
+/// Number of CUDA devices, or -1 if the driver reported success and wrote nothing.
+pub fn device_count() -> i32 needs { Api } fails { Refused } {
+    let count: i32 = -1
+    let code = Api.device_count(mut count)
+    check(code)?
+    count
+}
+
+/// The device handle, or `INVALID_DEVICE` if the driver reported success and wrote nothing.
+pub fn device(ordinal: i32) -> i32 needs { Api } fails { Refused } {
+    let dev: i32 = INVALID_DEVICE
+    let code = Api.device(mut dev, ordinal)
+    check(code)?
+    dev
+}
+
+/// The device attribute, or -1 if the driver reported success and wrote nothing.
+pub fn attribute(dev: i32, attr: i32) -> i32 needs { Api } fails { Refused } {
+    let value: i32 = -1
+    let code = Api.attribute(mut value, attr, dev)
+    check(code)?
+    value
+}
+
+/// Makes the new context current on the calling thread. Returns 0 if hollow.
+pub fn create_context(dev: i32, flags: u32) -> u64 needs { Api } fails { Refused } {
+    let context: u64 = 0
+    let code = Api.create_context(mut context, flags, dev)
+    check(code)?
+    context
+}
+
+pub fn destroy_context(context: u64) needs { Api } fails { Refused } {
+    check(Api.destroy_context(context))?
+}
+
+pub fn set_current(context: u64) needs { Api } fails { Refused } {
+    check(Api.set_current(context))?
+}
+
+pub fn synchronize() needs { Api } fails { Refused } { check(Api.synchronize())? }
+
+/// Validates that `path` is a regular whole EM_CUDA ELF file, then loads it via `cuModuleLoad`.
+/// Refuses non-regular files, truncated files, or PTX text with `NOT_CALLED` before touching the driver.
+pub fn load_module_file(path: str) -> u64 needs { Api } fails { Refused } {
+    if path.is_empty() { fail Refused { code: NOT_CALLED } }
+    let module: u64 = 0
+    let code = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail Refused { code: NOT_CALLED }
+        }
+        if Api.validate_cubin_file(c_path) != 0 { fail Refused { code: NOT_CALLED } }
+        Api.load_module_file(mut module, c_path)
+    }
+    check(code)?
+    module
+}
+
+/// `cuModuleLoadData` takes no length and compiles text as PTX, so only a validated CUDA ELF
+/// accepted by `is_whole_elf` is sent.
+pub fn load_module(image: [u8]) -> u64 needs { Api } fails { Refused } {
+    if !is_whole_elf(image) { fail Refused { code: NOT_CALLED } }
+    let module: u64 = 0
+    let code = Api.load_module(mut module, image)
+    check(code)?
+    module
+}
+
+pub fn unload_module(module: u64) needs { Api } fails { Refused } { check(Api.unload_module(module))? }
+
+pub fn find_function(module: u64, name: str) -> u64 needs { Api } fails { Refused } {
+    if name.is_empty() { fail Refused { code: NOT_CALLED } }
+    let function: u64 = 0
+    let code = provide { std.mem.Arena } {
+        let c_name = std.ffi.CStr.from_str(name) catch {
+            std.Malformed { .. } => fail Refused { code: NOT_CALLED }
+        }
+        Api.find_function(mut function, module, c_name)
+    }
+    check(code)?
+    function
+}
+
+/// The function attribute, or -1 if hollow.
+pub fn func_attribute(function: u64, attr: i32) -> i32 needs { Api } fails { Refused } {
+    let value: i32 = -1
+    let code = Api.func_attribute(mut value, attr, function)
+    check(code)?
+    value
+}
+
+/// Free and total memory of the current context's device. Both 0 if hollow.
+pub fn mem_info() -> MemInfo needs { Api } fails { Refused } {
+    let free = std.ffi.CSize.from_u64(0)
+    let total = std.ffi.CSize.from_u64(0)
+    let code = Api.mem_info(mut free, mut total)
+    check(code)?
+    MemInfo { free: free.to_u64(), total: total.to_u64() }
+}
+
+pub fn alloc(bytes: u64) -> u64 needs { Api } fails { Refused } {
+    let address: u64 = 0
+    let code = Api.alloc(mut address, std.ffi.CSize.from_u64(bytes))
+    check(code)?
+    address
+}
+
+pub fn free(address: u64) needs { Api } fails { Refused } { check(Api.free(address))? }
+
+/// Fill an empty slot in place so setup rollback always sees the allocation.
+pub fn alloc_host(mut pinned: Pinned, bytes: u64) needs { Api } fails { Refused } {
+    if pinned.is_allocated() || bytes == 0 { fail Refused { code: NOT_CALLED } }
+    let base: u64 = 0
+    let code = Api.alloc_host(mut base, std.ffi.CSize.from_u64(bytes))
+    check(code)?
+    pinned.base = base
+    pinned.bytes = bytes
+}
+
+pub fn free_host(move pinned: Pinned) needs { Api } fails { Refused } {
+    let Pinned { base, .. } = move pinned
+    if base == 0 { return }
+    // In quarantine the process owns all outstanding DMA until exit.
+    if quarantined() { fail Refused { code: NOT_CALLED } }
+    check(Api.free_host(base))?
+}
+
+pub fn Pinned.write(p: Pinned, offset: u64, src: [u8]) needs { Api } fails { Refused } {
+    if p.base == 0 || !in_bounds(p.bytes, offset, src.len()) { fail Refused { code: NOT_CALLED } }
+    Api.host_write(p.base + offset, src)
+}
+
+pub fn Pinned.read(p: Pinned, offset: u64, mut dst: [u8]) needs { Api } fails { Refused } {
+    if p.base == 0 || !in_bounds(p.bytes, offset, dst.len()) { fail Refused { code: NOT_CALLED } }
+    Api.host_read(mut dst, p.base + offset)
+}
+
+pub fn Pinned.zero(p: Pinned, offset: u64, bytes: u64) needs { Api } fails { Refused } {
+    if p.base == 0 || !in_bounds(p.bytes, offset, bytes) { fail Refused { code: NOT_CALLED } }
+    Api.host_zero(p.base + offset, std.ffi.CSize.from_u64(bytes))
+}
+
+pub fn Pinned.write_u32(p: Pinned, offset: u64, src: [u32]) needs { Api } fails { Refused } {
+    if p.base == 0 || src.len() > std.u64.MAX / 4 || !in_bounds(p.bytes, offset, src.len() * 4) {
+        fail Refused { code: NOT_CALLED }
+    }
+    Api.host_write_u32(p.base + offset, src)
+}
+
+pub fn Pinned.fill_u32(p: Pinned, offset: u64, word: u32, words: u64) needs { Api } fails { Refused } {
+    if p.base == 0 || p.base % 4 != 0 || offset % 4 != 0
+        || words > std.u64.MAX / 4 || !in_bounds(p.bytes, offset, words * 4) {
+        fail Refused { code: NOT_CALLED }
+    }
+    Api.host_fill_u32(p.base + offset, word, std.ffi.CSize.from_u64(words))
+}
+
+/// Non-overlapping copy between two pinned host slices.
+pub fn copy_pinned(dst: Pinned, dst_offset: u64, src: Pinned, src_offset: u64, bytes: u64) needs { Api } fails { Refused } {
+    if dst.base == 0 || src.base == 0 { fail Refused { code: NOT_CALLED } }
+    if !in_bounds(dst.bytes, dst_offset, bytes) || !in_bounds(src.bytes, src_offset, bytes) {
+        fail Refused { code: NOT_CALLED }
+    }
+    let d0 = dst.base + dst_offset
+    let s0 = src.base + src_offset
+    if bytes > 0 && d0 < s0 + bytes && s0 < d0 + bytes { fail Refused { code: NOT_CALLED } }
+    Api.host_copy(d0, s0, std.ffi.CSize.from_u64(bytes))
+}
+
+pub fn copy_in(to: u64, from: [u8]) needs { Api } fails { Refused } { check(Api.copy_in(to, from))? }
+
+/// Fills all of `to`. After a failure its contents mean nothing.
+pub fn copy_out(mut to: [u8], from: u64) needs { Api } fails { Refused } {
+    let bytes = std.ffi.CSize.from_u64(to.len())
+    check(Api.copy_out(mut to, from, bytes))?
+}
+
+pub fn copy_in_async(to: u64, src: Pinned, src_offset: u64, bytes: u64, stream: u64) needs { Api } fails { Refused } {
+    if src.base == 0 || !in_bounds(src.bytes, src_offset, bytes) { fail Refused { code: NOT_CALLED } }
+    check(Api.copy_htod_async_raw(to, src.base + src_offset, std.ffi.CSize.from_u64(bytes), stream))?
+}
+
+pub fn copy_out_async(dst: Pinned, dst_offset: u64, from: u64, bytes: u64, stream: u64) needs { Api } fails { Refused } {
+    if dst.base == 0 || !in_bounds(dst.bytes, dst_offset, bytes) { fail Refused { code: NOT_CALLED } }
+    check(Api.copy_dtoh_async_raw(dst.base + dst_offset, from, std.ffi.CSize.from_u64(bytes), stream))?
+}
+
+pub fn span_2d(pitch: u64, width: u64, height: u64) -> Option<u64> {
+    if width == 0 || height == 0 || pitch < width { return .None }
+    if height - 1 > (std.u64.MAX - width) / pitch { return .None }
+    .Some((height - 1) * pitch + width)
+}
+
+/// 2D async download from pitched device memory into a bounds-checked pinned host slab.
+pub fn copy_2d_dtoh_async(
+    dst: Pinned, dst_offset: u64, dst_pitch: u64,
+    src_dev: u64, src_pitch: u64,
+    width: u64, height: u64,
+    stream: u64
+) needs { Api } fails { Refused } {
+    let .Some(need_bytes) = span_2d(dst_pitch, width, height) else { fail Refused { code: NOT_CALLED } }
+    if dst.base == 0 || src_pitch < width || !in_bounds(dst.bytes, dst_offset, need_bytes) {
+        fail Refused { code: NOT_CALLED }
+    }
+    check(Api.memcpy_2d_async(
+        MEMORYTYPE_DEVICE, 0, src_dev, std.ffi.CSize.from_u64(src_pitch),
+        MEMORYTYPE_HOST, dst.base + dst_offset, 0, std.ffi.CSize.from_u64(dst_pitch),
+        std.ffi.CSize.from_u64(width), std.ffi.CSize.from_u64(height),
+        stream
+    ))?
+}
+
+/// 2D async upload from a bounds-checked pinned host slab into pitched device memory.
+pub fn copy_2d_htod_async(
+    dst_dev: u64, dst_pitch: u64,
+    src: Pinned, src_offset: u64, src_pitch: u64,
+    width: u64, height: u64,
+    stream: u64
+) needs { Api } fails { Refused } {
+    let .Some(need_bytes) = span_2d(src_pitch, width, height) else { fail Refused { code: NOT_CALLED } }
+    if src.base == 0 || dst_pitch < width || !in_bounds(src.bytes, src_offset, need_bytes) {
+        fail Refused { code: NOT_CALLED }
+    }
+    check(Api.memcpy_2d_async(
+        MEMORYTYPE_HOST, src.base + src_offset, 0, std.ffi.CSize.from_u64(src_pitch),
+        MEMORYTYPE_DEVICE, 0, dst_dev, std.ffi.CSize.from_u64(dst_pitch),
+        std.ffi.CSize.from_u64(width), std.ffi.CSize.from_u64(height),
+        stream
+    ))?
+}
+
+/// 2D async device-to-device scatter/gather within the current context.
+pub fn copy_2d_dtod_async(
+    dst_dev: u64, dst_pitch: u64,
+    src_dev: u64, src_pitch: u64,
+    width: u64, height: u64,
+    stream: u64
+) needs { Api } fails { Refused } {
+    if span_2d(src_pitch, width, height).is_none() || span_2d(dst_pitch, width, height).is_none() {
+        fail Refused { code: NOT_CALLED }
+    }
+    check(Api.memcpy_2d_async(
+        MEMORYTYPE_DEVICE, 0, src_dev, std.ffi.CSize.from_u64(src_pitch),
+        MEMORYTYPE_DEVICE, 0, dst_dev, std.ffi.CSize.from_u64(dst_pitch),
+        std.ffi.CSize.from_u64(width), std.ffi.CSize.from_u64(height),
+        stream
+    ))?
+}
+
+pub fn stream_create(flags: u32) -> u64 needs { Api } fails { Refused } {
+    let stream: u64 = 0
+    let code = Api.stream_create(mut stream, flags)
+    check(code)?
+    stream
+}
+
+pub fn stream_destroy(stream: u64) needs { Api } fails { Refused } {
+    check(Api.stream_destroy(stream))?
+}
+
+pub fn stream_wait_event(stream: u64, event: u64, flags: u32) needs { Api } fails { Refused } {
+    check(Api.stream_wait_event(stream, event, flags))?
+}
+
+pub fn event_create(flags: u32) -> u64 needs { Api } fails { Refused } {
+    let event: u64 = 0
+    let code = Api.event_create(mut event, flags)
+    check(code)?
+    event
+}
+
+pub fn event_destroy(event: u64) needs { Api } fails { Refused } {
+    check(Api.event_destroy(event))?
+}
+
+pub fn event_record(event: u64, stream: u64) needs { Api } fails { Refused } {
+    check(Api.event_record(event, stream))?
+}
+
+/// Non-blocking query of a recorded event. Maps CUDA_ERROR_NOT_READY (600) to `.Pending`.
+pub fn event_query(event: u64) -> EventState needs { Api } fails { Refused } {
+    let code = Api.event_query(event)
+    if code == 0 { return .Complete }
+    if code == NOT_READY { return .Pending }
+    fail Refused { code: if code < 0 { UNKNOWN } else { code } }
+}
+
+/// Starts a pointwise kernel `(q, scale, x, out)` on `stream` (0 for legacy default stream).
+pub fn launch_pointwise(
+    function: u64,
+    grid: [u32; 3],
+    block: [u32; 3],
+    stream: u64,
+    q: u64,
+    scale: f32,
+    x: u64,
+    out: u64
+) needs { Api } fails { Refused } {
+    let code = Api.launch_pointwise(
+        function,
+        grid[0], grid[1], grid[2],
+        block[0], block[1], block[2],
+        stream, q, scale, x, out
+    )
+    check(code)?
+}
+
+/// Starts a kernel taking up to 32 64-bit parameter slots on `stream` with dynamic `shared_bytes`.
+pub fn launch_u64(
+    function: u64,
+    grid: [u32; 3],
+    block: [u32; 3],
+    shared_bytes: u32,
+    stream: u64,
+    args: [u64]
+) needs { Api } fails { Refused } {
+    if args.len() > 32 { fail Refused { code: NOT_CALLED } }
+    let code = Api.launch_u64(
+        function,
+        grid[0], grid[1], grid[2],
+        block[0], block[1], block[2],
+        shared_bytes, stream, args
+    )
+    check(code)?
+}
+
+/// Maps a 4096-byte `NANO_GUARD_FD` shared-memory lease page read-only.
+pub fn ControlPage.map_fd(fd: i32) -> ControlPage needs { Api } fails { Refused } {
+    let addr: u64 = 0
+    if Api.lease_map_fd(fd, mut addr) != 0 || addr == 0 {
+        fail Refused { code: NOT_CALLED }
+    }
+    ControlPage { addr }
+}
+
+pub fn ControlPage.read(page: ControlPage) -> LeaseReading needs { Api } fails { Refused } {
+    let pace: u32 = 0
+    let age_ms: u32 = 0
+    if page.addr == 0 || Api.lease_read(page.addr, mut pace, mut age_ms) != 0 {
+        fail Refused { code: NOT_CALLED }
+    }
+    LeaseReading { pace, age_ms }
+}
+
+pub fn ControlPage.unmap(move page: ControlPage) needs { Api } fails { Refused } {
+    let ControlPage { addr } = move page
+    if addr == 0 || Api.lease_unmap(addr) != 0 {
+        fail Refused { code: NOT_CALLED }
+    }
+}
+
+priv fn little(bytes: [u8], at: u64, width: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..width { value = value | (bytes[at + i].to_u64() << (8 * i)) }
+    value
+}
+
+priv fn fits(image: [u8], at: u64, bytes: u64) -> bool { at <= image.len() && bytes <= image.len() - at }
+
+/// Whether this is a CUDA ELF with nothing cut off: 64-bit, little-endian, EM_CUDA (190),
+/// with both header tables, every section and segment, and the section name string table inside `image`.
+pub fn is_whole_elf(image: [u8]) -> bool {
+    if image.len() < 64 || little(image, 0, 4) != 0x464c457f || image[4] != 2 || image[5] != 1 { return false }
+    if little(image, 18, 2) != 190 { return false }
+    let segments_at = little(image, 32, 8)
+    let sections_at = little(image, 40, 8)
+    let segments = little(image, 56, 2)
+    let sections = little(image, 60, 2)
+    let names = little(image, 62, 2)
+    if segments != 0 && little(image, 54, 2) != 56 { return false }
+    if little(image, 58, 2) != 64 || names >= sections { return false }
+    if !fits(image, segments_at, 56 * segments) || !fits(image, sections_at, 64 * sections) { return false }
+    for i in 0..segments {
+        let row = segments_at + 56 * i
+        if !fits(image, little(image, row + 8, 8), little(image, row + 32, 8)) { return false }
+    }
+    let table = sections_at + 64 * names
+    let text = little(image, table + 24, 8)
+    let size = little(image, table + 32, 8)
+    if little(image, table + 4, 4) != 3 || size == 0 || !fits(image, text, size) || image[text + size - 1] != 0 { return false }
+    for i in 0..sections {
+        let row = sections_at + 64 * i
+        let absent = little(image, row + 4, 4) == 8
+        if !absent && !fits(image, little(image, row + 24, 8), little(image, row + 32, 8)) { return false }
+        if little(image, row, 4) >= size { return false }
+    }
+    true
+}

@@ -1,0 +1,114 @@
+namespace decode
+
+// `decode compat` against numbers from outside this package. glibc 2.44 gave those for exp and log1p. The CPU side of the
+// original K80 engine gave those for projections and sessions, compiled by GCC 16.2.1 from the unchanged sources with only
+// the sizes of the small model put in (check-decode/reference.py). check-decode/check_compat.py runs that engine again.
+
+priv fn sha256(b: [u8]) -> str fails { std.Malformed } {
+    let h = std.crypto.Sha256.new()
+    h.update(b)
+    let out = std.bytes.Bytes.new()
+    for v in h.finish() { out.push_hex(v.to_u64(), 2, .Lower) }
+    out.to_str()?
+}
+
+test "exp has the bits of glibc" {
+    // Around 0, in the middle, at both ends of the range and past them. The fourth is one where Blood's own differs.
+    for (x, y) in [
+        (0x00000000u32, 0x3f800000u32), (0x80000000, 0x3f800000), (0x00000001, 0x3f800000), (0x356ffffc, 0x3f800008),
+        (0x3f000000, 0x3fd3094c), (0x3f800000, 0x402df854), (0xbf800000, 0x3ebc5ab2), (0x40490fdb, 0x41b92025),
+        (0xc0a00000, 0x3bdcc9ff), (0x41200000, 0x46ac14ee), (0xc2ae0000, 0x00b33687), (0x42b17217, 0x7f7fff84),
+        (0x42b17218, 0x7f800000), (0x7f800000, 0x7f800000), (0xc2ce8ecf, 0x00000001), (0xc2ce8ed0, 0x00000001),
+        (0xc2cff1b4, 0x00000001), (0xc2cff1b5, 0x00000000), (0xff800000, 0x00000000),
+    ] {
+        assert libm_exp(std.f32.from_bits(x)).to_bits() == y
+    }
+    assert std.f32.is_nan(libm_exp(std.f32.NAN))
+    assert std.f32.exp(std.f32.from_bits(0x356ffffc)).to_bits() == 0x3f800007
+}
+
+test "log1p has the bits of glibc" {
+    // The third, fourth and sixth are ones where Blood's own differs. A decay asks for nothing above 1.
+    for (x, y) in [
+        (0x00000000u32, 0x00000000u32), (0x00000001, 0x00000001), (0x35400003, 0x353fffff), (0x3710001b, 0x370ffff3),
+        (0x3dcccccd, 0x3dc331fc), (0x3efd81ad, 0x3ecdeee1), (0x3f000000, 0x3ecf991f), (0x3f800000, 0x3f317218),
+    ] {
+        assert libm_log1p(std.f32.from_bits(x)).to_bits() == y
+    }
+}
+
+test "a product joins a sum with one rounding in the original and with two here" {
+    // (1 + e)^2 is 1 + 2e + e^2. The last part is lost if the product is rounded.
+    let e: f32 = 1.0 / 4096.0
+    let x = 1.0 + e
+    let c = -(1.0 + 2.0 * e)
+    assert multiply_add(.Native, x, x, c) == 0.0
+    assert multiply_add(.Original, x, x, c) == e * e
+}
+
+/// The output of the last matrix of a small model that has nothing but this format.
+priv fn projected(words: u64) -> Vec<f32> fails { Unusable, Fault } {
+    let (w, m) = Fixture.make(3, [words])?.load()?
+    defer Weights.close(move w)
+    let x = [((i * 37 % 101).to_f32() - 50.0) / (i % 7 + 3).to_f32() for i in 0..m.plan.config.hidden]
+    let y = originals(w, Stage { inputs: [x], calls: [Call { matrix: m.plan.head, input: 0 }] })?
+    std.mem.take(mut y[0])
+}
+
+test "a projection in each format has the bits of the original engine" {
+    for (words, expected) in [
+        (12u64, "231a94ae3c1fde6d42d299b58b85933e101247c6da9e0ca14f7c0314a61d96f7"),
+        (14, "8a83f757403483a10e8b4e874897b5664c93dc613d020965a797183759b9ce18"),
+        (16, "8f9753d90ff31e72ed28c2daf29b99d27f89fc74e6baf83310e5e72a9120d522"),
+        (20, "0b01b6dab32c36b78a9f22cf3198a3356f37139d2b214c0b3b3e0069a3529a6d"),
+        (32, "d1e07a30849148f4abe5e4a43b08b997a45d2bc883d33b43eb124493c5798e46"),
+        (36, "384df5b9b95a7c374d4b11da202c3131d79d40b505b8713415a273a976b59888"),
+        (40, "3a3f781955cc623d5e4fdd820569e331a4aabb9c3c32a9244af169c9d3f82e01"),
+        (44, "981f1fe311759d0b7b9b0ccd4ad0b796397da4eca0a205179f4497a90463df7f"),
+        (48, "f71726dd5fbaaf610010f22f81a326c11dacea9b2e0a03835c03463e7c363ac8"),
+    ] {
+        let out = std.bytes.Bytes.new()
+        put(mut out, projected(words)?)
+        assert sha256(out.view_of())? == expected
+    }
+}
+
+test "compat gives the bits of the original engine, and trace keeps those of the kernels" {
+    let runs = ["5,9,200", "7", "7,31,99,250,0,128", "1", "2", "3"]
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    // The only way for a worker to get a model.
+    assert m.arithmetic == Arithmetic.Native
+    let native = provide { Projector.Scalar(w) } { trace(m, w, runs)? }
+    // From the program before it had another arithmetic.
+    assert sha256(native.view_of())? == "d0092ebb16c7598aa65c687bc8cb48cd739ee801ef375b8b566242147c6e89e4"
+    let theirs = compat(move m, w, runs)?
+    assert sha256(theirs.view_of())? == "0557e07e818fdf5e4c32ec3d1475c3ad989715e0043b3122a43bc45b9bcb654b"
+}
+
+test "enter_compat selects original host math without splitting projections" {
+    let runs = ["5,9,200", "7"]
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let native = provide { Projector.Scalar(w) } { trace(m, w, runs)? }
+    m.enter_compat()
+    assert m.arithmetic == Arithmetic.Original && !m.parity
+    let got = provide { Projector.Scalar(w) } { trace(m, w, runs)? }
+    assert got.view_of() != native.view_of()
+}
+
+test "compat refuses what trace refuses" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let x: Vec<f32> = Vec.filled(128, 1.0)
+    let short: Vec<f32> = Vec.filled(127, 1.0)
+    let p = m.plan
+    assert originals(w, Stage { inputs: [x.clone()], calls: [] })?.is_empty()
+    for (matrix, input) in [(w.index.tensors.len(), 0u64), (p.head, 2), (p.head, 1), (p.embedding, 0)] {
+        let stage = Stage { inputs: [x.clone(), short.clone()], calls: [Call { matrix: p.head, input: 0 }, Call { matrix, input }] }
+        let got = try originals(w, stage)
+        assert got is .Err(.Refused)
+    }
+    assert failed(try compat(m.clone(), w, ["5", "256"]), .Token)
+    assert failed(try compat(move m, w, ["5,,6"]), .Token)
+}

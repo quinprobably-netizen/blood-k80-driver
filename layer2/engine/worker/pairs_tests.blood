@@ -1,0 +1,549 @@
+namespace drm_ffi
+
+// Two vectors in one launch, on the two simulated dies of scheduler_card_tests.blood. They compute with fitq37's CPU reference. So this
+// shows which vector goes where, how many launches there are, and what the host does about trouble. It is no evidence about a GK210,
+// and a launch for two takes as long here as one for one.
+
+// Matrices of the model's first layer, and the head. Q, GATE and OUT have 128 rows, all of them on die 0. K and V have 128 there and 256
+// on die 1, HEAD 128 on each. All have 128 inputs.
+priv const Q: str = "layers.0.mixer.q_proj"
+priv const K: str = "layers.0.mixer.k_proj"
+priv const V: str = "layers.0.mixer.v_proj"
+priv const GATE: str = "layers.0.mixer.o_gate_proj"
+priv const OUT: str = "layers.0.mixer.o_proj"
+priv const HEAD: str = "lm_head"
+
+/// A board that may put two calls for one matrix into one launch.
+priv fn paired(w: decode.Weights, dual: bool) -> Native needs { queue.Kernel } fails { Stop } {
+    let n = Native.new(w, dual)?
+    n.fuse_pairs(w)?
+    n
+}
+
+/// A pair and a call that is left alone. Both dies have a part of either matrix.
+priv fn odd_stage(w: decode.Weights, salt: u64) -> decode.Stage fails { decode.Unusable } {
+    stage_of(w, [(K, 0), (HEAD, 0), (K, 1)], salt)?
+}
+
+/// How often the matrix of each call comes in the stage, for each matrix once, with its number.
+priv fn repeated(calls: Vec<decode.Call>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..calls.len() {
+        let times: u64 = 0
+        let before = false
+        for k in 0..calls.len() { if calls[k].matrix == calls[i].matrix {
+            times += 1
+            if k < i { before = true }
+        } }
+        if !before { out.push((calls[i].matrix, times)) }
+    }
+    out
+}
+
+/// The launches of a stage on two dies: an input and a projection for each part of each matrix, as often as it takes.
+priv fn needed(w: decode.Weights, s: decode.Stage, fused: bool) -> u64 {
+    let n: u64 = 0
+    for (matrix, times) in repeated(s.calls) {
+        let dies: u64 = if w.index.tensors[matrix].rows >= 256 { 2 } else { 1 }
+        n += 2 * dies * (if fused { (times + 1) / 2 } else { times })
+    }
+    n
+}
+
+priv fn launched(m: std.sync.Mutex<Desk>) -> u64 { m.with { mut d => d.launches.len() } }
+
+test "two calls for one matrix share a launch, wherever they are in the stage" {
+    // Matrix 5 comes five times and 8 twice.
+    let calls = [decode.Call { matrix: m, input: 0 } for m in [5u64, 8, 5, 5, 9, 8, 5, 5]]
+    let want: Vec<(u64, Option<u64>)> = [(0, .Some(2)), (1, .Some(5)), (3, .Some(6)), (4, .None), (7, .None)]
+    assert partners(calls.view_of(), true) == want
+    let alone: Vec<(u64, Option<u64>)> = [(call, .None) for call in 0u64..8]
+    assert partners(calls.view_of(), false) == alone
+    assert partners([], true).is_empty()
+    // Every order of up to five calls for three matrices.
+    for length in 1u64..=5 {
+        let orders: u64 = 1
+        for _ in 0..length { orders *= 3 }
+        for order in 0..orders {
+            let some: Vec<decode.Call> = []
+            let rest = order
+            for _ in 0..length {
+                some.push(decode.Call { matrix: rest % 3, input: 0 })
+                rest /= 3
+            }
+            let seen: Vec<u64> = []
+            let last: Option<u64> = .None
+            let launches: u64 = 0
+            for (call, twin) in partners(some.view_of(), true) {
+                // The first calls of the launches are in the order of the stage.
+                assert last is .None || last is .Some(l) && l < call
+                last = .Some(call)
+                launches += 1
+                seen.push(call)
+                if twin is .Some(other) {
+                    assert other > call && some[other].matrix == some[call].matrix
+                    seen.push(other)
+                }
+            }
+            seen.sort()
+            assert seen == [call for call in 0..length]
+            let least: u64 = 0
+            for (_, times) in repeated(some) { least += (times + 1) / 2 }
+            assert launches == least
+        }
+    }
+}
+
+test "every format for two tokens at once, whichever die is first" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let names: Vec<str> = [Q, K, V, GATE, OUT, "layers.0.ffn.w1", "layers.0.ffn.w2", "layers.1.mixer.q_proj", "layers.1.mixer.k_proj"]
+    let formats: Vec<decode.Kind> = []
+    for name in names {
+        let kind = w.index.tensors[w.index.find(name)?].kind
+        assert !formats.contains(kind)
+        formats.push(kind)
+    }
+    // The second token asks for them in the opposite order. ffn.w2 has 256 inputs and all others 128.
+    let calls: Vec<(str, u64)> = []
+    for i in 0..9 { calls.push((names[i].clone(), if i == 6 { 1 } else { 0 })) }
+    for i in 0..9 { calls.push((names[8 - i].clone(), if i == 2 { 3 } else { 2 })) }
+    let code = programs()?
+    for (left, right) in [((30u64, 2u64), (30u64, 2u64)), ((900, 1), (3, 0)), ((3, 0), (900, 1)), ((1, 0), (1, 0))] {
+        let m = std.sync.Mutex.new(new_desk(left, right, code))
+        defer drop_desk(move m)
+        provide { Twins(m) } {
+            let n = paired(w, true)?
+            for salt in [1u64, 50] {
+                let s = stage_of(w, calls.view_of(), salt)?
+                assert same(n.stage(w, s)?, decode.scalar(w, s)?)
+            }
+            n.board.finish()?
+        }
+        m.with { mut d =>
+            // Nine matrices, four of them on both dies.
+            assert d.launches.len() == 2 * 26
+            for l in d.launches { assert l.vectors == 2 }
+            for c in d.chips { for o in c.objects { assert !o.held && o.at == 0 } }
+        }
+    }
+}
+
+test "two tokens take the launches of one" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let plain = timed(w, false, false)?
+    let fused = timed(w, false, true)?
+    assert plain.right && fused.right
+    // Die 0 has parts of q, k, v, the gate and the head, die 1 of k, v and the head. Each part is an input and a projection. The second
+    // token asks for q, k and v again.
+    assert plain.spans.len() == 26 && plain.pairs == 0
+    assert fused.spans.len() == 16 && fused.pairs == 10
+    let right: u64 = 0
+    for a in fused.spans { if a.die == 1 { right += 1 } }
+    assert right == 6
+    // All of the second die's launches still run beside one of the first, and the next one is written while a launch runs.
+    let beside: u64 = 0
+    for a in fused.spans {
+        if a.die == 0 { continue }
+        for b in fused.spans { if b.die == 0 && a.from < b.to && b.from < a.to {
+            beside += 1
+            break
+        } }
+    }
+    assert beside == 6
+    assert fused.during >= 6 * 12 && fused.during <= 6 * 13
+}
+
+test "nobody gets pairs without asking" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let m = std.sync.Mutex.new(new_desk((9, 1), (5, 2), programs()?))
+    defer drop_desk(move m)
+    provide { Twins(m) } {
+        let n = Native.new(w, true)?
+        let s = wide_stage(w, 3)?
+        assert !n.board.fused && same(n.stage(w, s)?, decode.scalar(w, s)?)
+        m.with { mut d => for l in d.launches { assert l.vectors == 1 } }
+        // Between two stages is early enough.
+        n.fuse_pairs(w)?
+        let before = launched(m)
+        assert n.board.fused && same(n.stage(w, s)?, decode.scalar(w, s)?) && launched(m) - before == 16
+        n.board.finish()?
+    }
+}
+
+test "new and known matrices, pairs and single calls, in one order and in the other" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    // The calls of each stage, and its launches.
+    let steps: Vec<(Vec<(str, u64)>, u64)> = [
+        ([(K, 0), (Q, 0), (K, 1)], 2 * 3)
+        ([(Q, 1), (V, 0), (Q, 0), (V, 1), (Q, 1)], 2 * 4)
+        ([(K, 0)], 2 * 2)
+        ([(HEAD, 0), (K, 1), (HEAD, 1), (HEAD, 0), (K, 0)], 2 * 6)
+        ([(V, 0), (V, 0)], 2 * 2)
+        ([(K, 1), (K, 0), (Q, 0)], 2 * 3)
+    ]
+    let code = programs()?
+    for backwards in [false, true] {
+        let m = std.sync.Mutex.new(new_desk((12, 1), (31, 2), code))
+        defer drop_desk(move m)
+        provide { Twins(m) } {
+            let n = paired(w, true)?
+            let known: Set<u64> = Set.new()
+            // Twice, so that at the end all of it has been there before.
+            for turn in 0u64..2 { for i in 0..steps.len() {
+                let step = if backwards { steps.len() - 1 - i } else { i }
+                let launches = steps[step].1
+                let s = stage_of(w, steps[step].0.view_of(), 100 * turn + 10 * i)?
+                let fresh = false
+                for c in s.calls { if known.insert(c.matrix) { fresh = true } }
+                let (before, made) = (launched(m), m.with { mut d => asked_for(d, .Bind) })
+                assert same(n.stage(w, s)?, decode.scalar(w, s)?)
+                assert launched(m) - before == launches && launches == needed(w, s, true)
+                assert (m.with { mut d => asked_for(d, .Bind) } > made) == fresh
+            } }
+            n.board.finish()?
+        }
+    }
+}
+
+priv fn asked_for(d: Desk, what: What) -> u64 {
+    let n: u64 = 0
+    for c in d.calls { if c.what == what { n += 1 } }
+    n
+}
+
+test "two inputs are sent to a workspace once, and one of them only from the front" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let m = std.sync.Mutex.new(new_desk((50, 2), (50, 2), programs()?))
+    defer drop_desk(move m)
+    provide { Twins(m) } {
+        let n = paired(w, true)?
+        let calls: Vec<(str, u64)> = [(K, 0), (V, 0), (HEAD, 0), (GATE, 0), (K, 1), (V, 1), (HEAD, 1), (Q, 1), (OUT, 0), (OUT, 2)]
+        let _ = n.stage(w, stage_of(w, calls.view_of(), 1)?)?
+        let before = m.with { mut d => stored(d) }
+        let s = stage_of(w, calls.view_of(), 2)?
+        assert same(n.stage(w, s)?, decode.scalar(w, s)?)
+        // Twelve writes for each launch pair. Three of them read inputs 0 and 1 on either die, which takes a write for each workspace.
+        // Then come three on die 0. The gate finds input 0 in front. q needs input 1, which is there but not in front. The last one
+        // needs 0 and 2 where 0 and 1 are.
+        assert m.with { mut d => stored(d) } - before == (6 * 12 + 4) + (3 * 12 + 2)
+        n.board.finish()?
+    }
+}
+
+/// Every call to the kernel for one stage, and then what is in every buffer. `right` if the answers are, and if `fuse_pairs` made no
+/// call: two vectors fit into the pages that this small model has anyway.
+priv struct Traced { calls: Vec<Called>, bytes: Vec<Vec<u8>>, right: bool }
+
+priv fn traced(w: decode.Weights, s: decode.Stage, fused: bool) -> Traced fails { Stop, fitq37.Refused, decode.Fault } {
+    let m = std.sync.Mutex.new(new_desk((20, 2), (33, 1), programs()?))
+    defer drop_desk(move m)
+    let right = false
+    provide { Twins(m) } {
+        let n = Native.new(w, true)?
+        let before = count(m)
+        if fused { n.fuse_pairs(w)? }
+        right = count(m) == before && n.board.fused == fused && same(n.stage(w, s)?, decode.scalar(w, s)?)
+    }
+    m.with { mut d =>
+        let bytes: Vec<Vec<u8>> = []
+        for c in d.chips { for o in c.objects { bytes.push(o.bytes.clone()) } }
+        Traced { calls: d.calls.clone(), bytes, right }
+    }
+}
+
+test "a stage without repeats makes the same calls and leaves the same bytes either way" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let s = stage_of(w, [(Q, 0), (K, 0), (V, 1), (HEAD, 0), ("layers.0.ffn.w2", 2)], 9)?
+    let plain = traced(w, s, false)?
+    let fused = traced(w, s, true)?
+    assert plain.right && fused.right
+    assert plain.calls.len() > 200 && plain.calls == fused.calls && plain.bytes == fused.bytes
+}
+
+test "trouble with the second vector alone ends both dies" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let s = odd_stage(w, 4)?
+    let want = decode.scalar(w, s)?
+    let code = programs()?
+    let whole = wreck_on(w, s, want, code, true, .None, .None)?
+    assert whole.right && whole.why.is_none() && whole.execs == [10, 10]
+    for die in 0u64..2 {
+        // The pair comes first on either die: input, health, projection, health, health.
+        let rows = 128 * (1 + die)
+        let first = 128 * die
+        let (input, project) = (0u64, 2u64)
+        for (number, ill, reason) in [
+            // All of the first vector and nothing of the second.
+            (input, Ill.Trap, execute.Error.Unwritten(.Input, 256)), (project, .Trap, .Unwritten(.Project, rows))
+            (input, .Word(256 + 7, 0x7fc00000), .NotFinite(.Input, 256 + 7)), (project, .Word(rows + 7, 0x7f800000), .NotFinite(.Project, rows + 7))
+            // Behind both.
+            (project, .Word(2 * rows, 0x3f800000), .Overrun(.Project, 2 * rows))
+            (input, .Lost, .GivenUp(.Input)), (project, .Lost, .GivenUp(.Project)), (project, .Dies, .Faulted(.Project))
+        ] {
+            let o = wreck_on(w, s, want, code, true, .None, .Some((die, number, ill)))?
+            assert o.why is .Some(.Die(d, why)) && d == die && why == reason
+            assert o.shut && o.execs[die] == number + 1
+        }
+        // Finite and wrong. Only the comparison with the CPU can see it, and the row counts in the answer of the second call.
+        for place in [0u64, rows - 1] {
+            let o = wreck_on(w, s, want, code, true, .None, .Some((die, project, .Word(rows + place, 0x3f800000))))?
+            assert o.why is .Some(.Invalid(.Mismatch(row))) && row == first + place && o.shut
+        }
+        // One wrong number in the second half of the scratch spoils the first 128 rows of the second vector.
+        let o = wreck_on(w, s, want, code, true, .None, .Some((die, input, .Word(256 + 9, 0x3f800000))))?
+        assert o.why is .Some(.Invalid(.Mismatch(row))) && row >= first && row < first + 128 && o.shut
+    }
+}
+
+test "a write for two vectors that did not arrive" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let s = odd_stage(w, 7)?
+    let want = decode.scalar(w, s)?
+    let code = programs()?
+    let whole = wreck_on(w, s, want, code, true, .None, .None)?
+    let inputs: u64 = 0
+    let others: u64 = 0
+    let harmless: u64 = 0
+    for i in 0..whole.calls.len() {
+        if !(whole.calls[i].what is .Store) { continue }
+        let o = wreck_on(w, s, want, code, true, .Some((i, .Hollow)), .None)?
+        assert o.right != o.shut
+        if o.right { harmless += 1 }
+        if o.why is .Some(.Copy) { inputs += 1 }
+        if o.why is .Some(.Die(d, .NotWritten(_))) && d == whole.calls[i].die { others += 1 }
+    }
+    // As with single calls: x, y, scratch, commands and fences show it. Code, banks and descriptors of the pair and of the single call are
+    // in the workspaces from the stage before.
+    assert inputs == 4 && others == 4 * 6 && harmless == 4 * 6
+}
+
+test "the first trouble with pairs is the last call for both dies, refused" { assert each_call_fails(.Refuse(5), true)? }
+
+test "the first trouble with pairs is the last call for both dies, no device" { assert each_call_fails(.Refuse(19), true)? }
+
+test "the first trouble with pairs is the last call for both dies, no answer" { assert each_call_fails(.Vanish, true)? }
+
+test "the dies share no channel, no stack and no workspace" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let m = std.sync.Mutex.new(new_desk((17, 1), (40, 2), programs()?))
+    defer drop_desk(move m)
+    // For each die, the buffers of its two workspaces, by their places among its buffers.
+    let own: Vec<Vec<Vec<u64>>> = []
+    provide { Twins(m) } {
+        let n = paired(w, true)?
+        let names: Set<u64> = Set.new()
+        for die in 0..2 {
+            let d = n.board.dies[die]
+            let both: Vec<Vec<u64>> = [[], []]
+            for i in WEIGHTS..execute.SLOTS {
+                if i == STACK { continue }
+                for lane in 0..2 {
+                    let b = if lane == 0 { d.work[i].buffer } else { d.spare[i].buffer }
+                    assert names.insert(b.name)
+                    both[lane].push(m.with { mut at => object_of(at, die, b.handle.to_u64()) })
+                }
+            }
+            assert d.work[STACK] == d.spare[STACK] && names.insert(d.work[STACK].buffer.name)
+            own.push(both)
+        }
+        assert names.len() == 4 * 13 + 2
+        for salt in [1u64, 30] {
+            for s in [wide_stage(w, salt)?, odd_stage(w, salt)?] { assert same(n.stage(w, s)?, decode.scalar(w, s)?) }
+        }
+        n.board.finish()?
+    }
+    // The card stops the test if a die hears of a channel or a buffer that is not its own. What is left is that one launch keeps to one
+    // workspace: commands, descriptor, bank, code, fence, x, y and scratch.
+    m.with { mut d =>
+        let used: [[u64; 2]; 2] = [[0, 0], [0, 0]]
+        for l in d.launches {
+            let hits: [u64; 2] = [0, 0]
+            for i in l.uses { for lane in 0..2 { if own[l.die][lane].contains(i) { hits[lane] += 1 } } }
+            assert hits == [8, 0] || hits == [0, 8]
+            used[l.die][if hits[0] == 8 { 0 } else { 1 }] += 1
+        }
+        for die in 0..2 { for lane in 0..2 { assert used[die][lane] > 0 } }
+    }
+}
+
+test "a board with one die" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let m = std.sync.Mutex.new(new_desk((7, 1), (7, 1), programs()?))
+    defer drop_desk(move m)
+    provide { Twins(m) } {
+        let n = paired(w, false)?
+        for salt in [1u64, 20] {
+            let s = wide_stage(w, salt)?
+            assert same(n.stage(w, s)?, decode.scalar(w, s)?)
+        }
+        n.board.finish()?
+    }
+    // q, k, v for two, the gate and the head for one.
+    m.with { mut d => assert d.launches.len() == 2 * 10 }
+}
+
+/// Matrices of these shapes, with random weights in the format of 12 words a tile, and nothing else.
+priv fn matrices(shapes: [(u64, u64)]) -> decode.Weights fails { decode.Unusable } {
+    let random = decode.Twister.new(5)
+    let data: Vec<u8> = []
+    let lines = ""
+    for i in 0..shapes.len() {
+        let (rows, inputs) = shapes[i]
+        let from = data.len()
+        for _ in 0..rows / 16 * (inputs / 16) * 12 { data.push_u32_le(random.next()) }
+        let scales = data.len()
+        for _ in 0..rows { data.push_u32_le(0x3c800000) }
+        let signs = data.len()
+        for _ in 0..(inputs + rows) / 32 { data.push_u32_le(random.next()) }
+        lines.push("m$i P $rows $inputs 12 0.150325134 $from $scales $signs ${signs + inputs / 8} 0\n")
+    }
+    let files: Vec<Vec<u8>> = [[] for _ in 0..11]
+    let index = decode.Index.parse("nano1 ${shapes.len()} ${data.len()} 0 0 0 0 0 0 0 0 0 0\n$lines")?
+    files[0] = data
+    decode.Weights.hold(move index, files)?
+}
+
+/// Bytes of x, y and scratch in every workspace.
+priv fn sizes(n: Native) -> Vec<[u64; 3]> {
+    let out: Vec<[u64; 3]> = []
+    for die in n.board.dies {
+        out.push([die.work[5].buffer.bytes, die.work[6].buffer.bytes, die.work[7].buffer.bytes])
+        out.push([die.spare[5].buffer.bytes, die.spare[6].buffer.bytes, die.spare[7].buffer.bytes])
+    }
+    out
+}
+
+test "room for two vectors in the published shapes" {
+    // The matrix with the most rows and the one with the most inputs, without their weights.
+    let index = decode.Index.parse("""
+nano1 2 1000000000000 0 0 0 0 0 0 0 0 0 0
+lm_head P 262144 3072 12 0.150325134 0 0 0 0 0
+w2 P 3072 12288 12 0.150325134 0 0 0 0 0
+""")?
+    // 131072 rows is the most that one die of two has.
+    assert pair_room(index, 2) == [8 * 12288, 8 * 131072 + 512, 8 * (12288 + 128)]
+    assert pair_room(index, 1) == [8 * 12288, 8 * 262144 + 512, 8 * (12288 + 128)]
+}
+
+test "workspaces grow where two vectors do not fit, and nowhere else" {
+    // Pages of 4096 bytes for one vector and what two need. 896 rows are 384 and 512 on two dies, and 1024 are 512 on each.
+    for (rows, dual, before, after, buffers) in [
+        (896u64, true, [4096u64, 4096, 4096], [8192u64, 8192, 8192], 12u64), (896, false, [4096, 4096, 4096], [8192, 8192, 8192], 6)
+        (1024, true, [4096, 8192, 4096], [8192, 8192, 8192], 8)
+    ] {
+        let w = matrices([(rows, 640), (256, 128)])?
+        defer decode.Weights.close(move w)
+        let m = std.sync.Mutex.new(new_desk((5, 1), (5, 1), []))
+        defer drop_desk(move m)
+        provide { Twins(m) } {
+            let n = Native.new(w, dual)?
+            for s in sizes(n) { assert s == before }
+            let calls = count(m)
+            n.fuse_pairs(w)?
+            for s in sizes(n) { assert s == after }
+            // Each is one buffer and one address for it.
+            assert count(m) - calls == 2 * buffers
+            n.fuse_pairs(w)?
+            assert count(m) - calls == 2 * buffers
+            n.board.finish()?
+        }
+        m.with { mut d => for c in d.chips { for o in c.objects { assert !o.held && o.at == 0 } } }
+    }
+}
+
+test "two vectors that need the larger workspaces" {
+    let w = matrices([(896, 640), (256, 128)])?
+    defer decode.Weights.close(move w)
+    let s = decode.Stage { inputs: [vector(640, 1), vector(128, 2), vector(640, 3), vector(128, 4)], calls: [] }
+    for (matrix, input) in [(0u64, 0u64), (1, 1), (1, 3), (0, 2), (1, 1)] { s.calls.push(decode.Call { matrix, input }) }
+    let want = decode.scalar(w, s)?
+    let code = programs()?
+    for grown in [true, false] {
+        let m = std.sync.Mutex.new(new_desk((25, 1), (25, 1), code))
+        defer drop_desk(move m)
+        provide { Twins(m) } {
+            let n = Native.new(w, true)?
+            if grown {
+                n.fuse_pairs(w)?
+                assert same(n.stage(w, s)?, want)
+                n.board.finish()?
+            } else {
+                // Without them there is no launch, and no write past the end of x either.
+                n.board.fused = true
+                assert (try n.stage(w, s)) is .Err(Stop.Invalid(.Length)) && n.board.lost
+            }
+        }
+        // Three launch pairs on each die.
+        m.with { mut d => assert d.launches.len() == (if grown { 2 * 6 } else { 0 }) && d.chips[0].execs == (if grown { 15 } else { 0 }) }
+    }
+}
+
+test "a board that could not grow does nothing any more" {
+    let w = matrices([(896, 640)])?
+    defer decode.Weights.close(move w)
+    let s = decode.Stage { inputs: [vector(640, 1)], calls: [decode.Call { matrix: 0, input: 0 }] }
+    for how in [How.Refuse(12), .Vanish] { for i in 0u64..24 {
+        let m = std.sync.Mutex.new(new_desk((5, 1), (5, 1), []))
+        defer drop_desk(move m)
+        provide { Twins(m) } {
+            let n = Native.new(w, true)?
+            let before = count(m)
+            m.with { mut d => d.fault = .Some((before + i, how)) }
+            assert (try n.fuse_pairs(w)) is .Err(Stop.Bank(_)) && !n.board.fused && n.board.lost && n.why is .Some(.Bank(_))
+            assert (try n.fuse_pairs(w)) is .Err(Stop.Lost)
+            assert out_of_reach(move n, w, s) && count(m) == before + i + 1
+        }
+        m.with { mut d => for c in d.chips { for o in c.objects { assert o.held } } }
+    } }
+}
+
+/// The stages go to the dies. The math stays with this host: the card here knows the kernels of the projection and no others.
+priv layer Projections(w: view decode.Weights, state: view std.sync.Mutex<Native>, asked: view std.sync.Mutex<Vec<decode.Stage>>): decode.Projector
+    needs { queue.Kernel } {
+    fn run(stage: decode.Stage) -> Vec<Vec<f32>> fails { decode.Fault } {
+        asked.with { mut all => all.push(stage.clone()) }
+        match move (state.with { mut n => try n.stage(w, stage) }) { .Ok(v) => v, .Err(_) => fail .Lost }
+    }
+    fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { decode.Fault } {
+        decode.math_ref(op, rows, width, a, b, k)?
+    }
+}
+
+test "a prompt goes through the layers two tokens at a time" {
+    let (w, net) = decode.Fixture.make(174, [12, 14, 16, 20, 32, 36, 40, 44, 48])?.load()?
+    defer decode.Weights.close(move w)
+    let code = programs()?
+    for (run, saves) in [("7,15,3", true), ("31", false)] {
+        // The scores and everything that the layers remember.
+        let want = provide { decode.Projector.Scalar(w) } { decode.trace(net, w, [run.clone()])? }
+        let m = std.sync.Mutex.new(new_desk((8, 1), (11, 1), code))
+        defer drop_desk(move m)
+        let stages: Vec<decode.Stage> = []
+        provide { Twins(m) } {
+            let state = std.sync.Mutex.new(paired(w, true)?)
+            let asked: std.sync.Mutex<Vec<decode.Stage>> = std.sync.Mutex.new([])
+            let got = provide { Projections(w, state, asked) } { try decode.trace(net, w, [run.clone()]) }
+            stages = std.sync.Mutex.into_inner(move asked)
+            let n = std.sync.Mutex.into_inner(move state)
+            assert got is .Ok(bytes) && bytes.view_of() == want.view_of()
+            n.board.finish()?
+        }
+        let (single, fused) = (0u64, 0u64)
+        for s in stages {
+            single += needed(w, s, false)
+            fused += needed(w, s, true)
+        }
+        // One token never asks for a matrix twice in a stage.
+        assert launched(m) == fused && (fused < single) == saves
+    }
+}

@@ -1,0 +1,101 @@
+namespace resident_stream
+
+// One stream through a bank, in parts that keep to no edge, against the kernel in tape.blood.
+//   resident_stream CASE PLACE BYTES     PLACE is system or video, and video is memory of the card that the CPU reaches. copied is the
+//                                        same memory, if the CPU does not reach it and the card copies
+// One line on standard output: what the bank said, what the kernel saw, and the most memory that the process ever had.
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { start(std.os.args().view_of()) }
+}
+
+/// One byte less than three quarters of a chunk, so that parts and chunks meet nowhere.
+const PART: u64 = 786431
+/// So much before it that the stream itself lies across a multiple of 4 GiB.
+const BEFORE: u64 = 0xf0000000
+/// What the bank leaves to the driver of the card's aperture.
+const DRIVER: u64 = 0x1000000
+/// What copies go through: a page for commands, a chunk for each way.
+const STAGE: u64 = queue.PAGE + 2 * resident.CHUNK
+
+priv fn start(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let total = if args.len() == 3 { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
+    if total == 0 || args[1] != "system" && args[1] != "video" && args[1] != "copied" { return refuse() }
+    let place: submission.Place = if args[1] == "system" { .System } else { .Visible }
+    let copies = args[1] == "copied"
+    let real = (total + queue.PAGE - 1) / queue.PAGE * queue.PAGE
+    let fault: Fault = match args[0] {
+        "whole" | "short" | "long" | "budget" | "stop" => .None
+        "flip-first" => .Flip(0)
+        "flip-last" => .Flip(total - 1)
+        "flip-behind" => .Flip(real - 1)
+        "lost" => .Lost(total / 2)
+        "wrap" => .Wrap(1 << 28)
+        "hang" => .Hang(total / 2)
+        "grow" => .Grow(0x100000)
+        "exact" => .Aperture(DRIVER + real)
+        "narrow" => .Aperture(DRIVER + real - queue.PAGE)
+        "withheld" => .Withheld(total / 2)
+        "speechless" => .Speechless(total / 2)
+        _ => return refuse()
+    }
+    let tape = std.sync.Mutex.new(Tape.new(total, fault, copies))
+    let went = provide { queue.Kernel.Taped(tape) } { try once(args[0], total, real, place, copies) }
+    let said = match went { .Ok(line) => line.clone(), .Err(why) => "$why" }
+    let t = std.sync.Mutex.into_inner(move tape)
+    let peak = peak_kib()
+    let line = "$said | stored ${t.high} wrong ${t.wrong} largest ${t.largest} calls ${t.calls} after ${t.after} handles ${t.handles} mappings ${t.mappings.len()} | peak $peak KiB\n"
+    std.sys.Stdio.write_out(line) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn refuse() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("refused: resident_stream CASE system|video|copied BYTES")
+    2
+}
+
+priv fn once(name: str, total: u64, real: u64, place: submission.Place, copies: bool) -> str needs { queue.Kernel } fails { queue.Trouble } {
+    let d = queue.Nouveau.open()?
+    d.start()?
+    // Room for exactly this, unless the case is that one page is missing.
+    let b = resident.Bank.new(d, (if copies { STAGE } else { 0 }) + BEFORE + real - (if name == "budget" { queue.PAGE } else { 0 }), 1)
+    let got = try {
+        if copies { b.start_copies()? }
+        load(mut b, name, total, place)?
+    }
+    let ready = match got {
+        .Ok(w) => {
+            let usable = (try b.ready([w])).is_ok()
+            "at ${w.at} bytes ${w.buffer.bytes} usable $usable again ${(try b.verify(w)).is_ok()}"
+        }
+        .Err(why) => "$why"
+    }
+    let ended = try b.close()
+    let closed = match ended { .Ok(_) => "closed", .Err(why) => "$why" }
+    "$ready | $closed used ${b.used()}"
+}
+
+priv fn load(mut b: resident.Bank, name: str, total: u64, place: submission.Place) -> buffers.Mapping needs { queue.Kernel } fails { resident.Error } {
+    let _ = b.allocate(BEFORE, .Video)?
+    let load = b.begin(total, place)?
+    let end = match name { "short" => total - 1, "stop" => total / 3 * 2, _ => total }
+    let from: u64 = 0
+    while from < end {
+        let count = std.num.min(PART, end - from)
+        b.append(load, stream(from, count))?
+        from += count
+    }
+    if name == "long" { b.append(load, [0])? }
+    b.commit(load)?
+}
+
+/// The most memory that this process ever had at one time, as Linux counts it.
+priv fn peak_kib() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") catch { std.sys.IoError { .. } => return 0, std.Malformed { .. } => return 0 }
+    for line in text.lines() {
+        if !line.starts_with("VmHWM:") { continue }
+        // "VmHWM:", a tab, spaces, the number, " kB".
+        return std.num.parse_u64(line.replace("VmHWM:", "").replace("kB", "").trim()) ?? 0
+    }
+    0
+}

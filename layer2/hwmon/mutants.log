@@ -1,0 +1,47 @@
+noticed by 1: guard.blood: if g.trip is .Some(_) { return g.pass_over() }
+noticed by 3: guard.blood: let entered = zone > g.zone
+noticed by 4: guard.blood: if due && clear_for >=
+noticed by 4: guard.blood: clear_for >= g.config.settle_ms * NS_PER_MS
+noticed by 1: guard.blood: } else { g.clear_ns = .None }
+noticed by 1: guard.blood: { g.warm + 1 } else { 0 }
+noticed by 1: guard.blood: hold_to(took < stale
+noticed by 1: guard.blood: hold_to(since < stale,
+noticed by 1: guard.blood: hold_to(since < stale_ns(g)
+noticed by 1: guard.blood: hold_to(silent < stale_ns(g)
+noticed by 1: guard.blood: hold_to(age < stale_ns(g)
+noticed by 1: guard.blood: hold_to(last.ended_ns <= s.began_ns
+noticed by 3: guard.blood: zone(std.num.max(t0, t1).to_u64())
+noticed by 3: guard.blood: c.board_microwatts.zone(sum)
+noticed by 2: guard.blood: c.die1_microwatts.zone(p1)
+noticed by 5: guard.blood: if value >= l.stop
+noticed by 1: guard.blood: if corrected { c.corrected_rise_max } else { 0 }
+noticed by 1: guard.blood: hold_to((before ?? floor) <= v
+noticed by 1: guard.blood: hold_to(before is .None, .EccLost
+noticed by 2: guard.blood: if !g.config.require_ecc && !g.ecc_given { return }
+noticed by 1: guard.blood: hold_to(chip0 == b.die0.hwmon_chip && chip1 == b.die1.hwmon_chip
+noticed by 3: guard.blood: if g.config.require_enforced_cap {
+noticed by 1: guard.blood: let .Some(cap) = g.config.enforced_cap else { fail Fault { reason: .CapUnsupported, detail
+noticed by 2: guard.blood: check_cap("die 1", b.die1.power_cap_microwatts, cap.die1_microwatts)?
+noticed by 2: guard.blood: hold_to(now == want, .CapChanged
+noticed by 3: reader.blood: let capped = die0.power_cap_microwatts is .Some(_) &&
+noticed by 1: replay.blood: if first is .None && reading is .Ok(board) {
+noticed by 2: replay.blood: first is .Some(c) && c.power_cap_enforcement
+noticed by 1: replay.blood: if dir.path != want {
+noticed by 1: replay.blood: check_address("die0", board.die0.pci_dir, in_.address0)?
+noticed by 1: replay.blood: while pending is .Some(r) { g.ecc_record(r)
+noticed by 1: replay.blood: if line.seq != g.samples {
+noticed by 1: replay.blood: if in_.ecc_given { let _ended = in_.ecc.end()? }
+noticed by 1: replay.blood: address0 < address1
+noticed by 1: latch.blood: .Replaying => .Some(latch_trip(.Interrupted, "an earlier replay on '$path' never saved its
+noticed by 1: latch.blood: if file.schema != LATCH_SCHEMA {
+noticed by 1: latch.blood: demand(!taken,
+noticed by 1: latch.blood: read_regular_bounded_nofollow(path, LATCH_MAX_BYTES)
+noticed by 1: capture.blood: else { lines.push("") }
+noticed by 2: capture.blood: if t.records != at - 1
+noticed by 1: config.blood: && l.stop <= ceiling.stop
+noticed by 1: config.blood: 0 < l.hold && l.hold < l.trim
+noticed by 1: config.blood: demand(!c.require_ecc || c.ecc_baseline is .Some(_), "config: require_ecc needs an ecc_bas
+noticed by 1: config.blood: demand(!c.require_enforced_cap || c.enforced_cap is .Some(_), "config: require_enforced_ca
+noticed by 1: config.blood: POWER_MIN_MICROWATTS, DIE1_CAP_MAX)?
+45 mutants, all noticed
+PASSED

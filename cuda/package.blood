@@ -1,0 +1,31 @@
+Package {
+    name: "cuda"
+    version: "0.2.0"
+    ffi: Ffi {
+        symbols: [
+            "cuInit", "cuDeviceGetCount", "cuDeviceGet", "cuDeviceGetAttribute",
+            "cuCtxCreate_v2", "cuCtxDestroy_v2", "cuCtxSetCurrent", "cuCtxSynchronize",
+            "cuModuleLoad", "cuModuleLoadData", "cuModuleUnload", "cuModuleGetFunction",
+            "cuFuncGetAttribute",
+            "cuMemGetInfo_v2", "cuMemAlloc_v2", "cuMemFree_v2",
+            "cuMemAllocHost_v2", "cuMemFreeHost",
+            "cuMemcpyHtoD_v2", "cuMemcpyDtoH_v2",
+            "cuStreamCreate", "cuStreamDestroy_v2", "cuStreamWaitEvent",
+            "cuEventCreate", "cuEventDestroy_v2", "cuEventRecord", "cuEventQuery",
+            "k80_launch_pointwise", "k80_launch_u64",
+            "k80_copy_htod_async_raw", "k80_copy_dtoh_async_raw",
+            "k80_memcpy_2d_async", "k80_validate_cubin_file",
+            "k80_host_write", "k80_host_write_u32", "k80_host_read", "k80_host_copy", "k80_host_zero", "k80_host_fill_u32",
+            "k80_quarantine", "k80_quarantined",
+            "k80_monotonic_ns", "k80_sleep_ns",
+            "k80_monotonic_ms", "k80_lease_map_fd", "k80_lease_read", "k80_lease_unmap"
+        ]
+        // check.sh generates link/libk80_cuda_link.so (SONAME libcuda.so.1). Its name exists
+        // nowhere else, so a build without the stub stops instead of linking the host driver.
+        linux: Link {
+            c_sources: ["launch.c"]
+            lib_dirs: ["link"]
+            libs: ["k80_cuda_link"]
+        }
+    }
+}

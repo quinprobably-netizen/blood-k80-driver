@@ -1,0 +1,212 @@
+Independent offline integration checks on 2026-12-28. Test devices only.
+
+Focused Blood tests on the combined workspace
+ok listed=0 picked=11 executed=11 passed=11 failed=0 skipped=0 refused=0
+slowest tests 11:
+  7554 ms  decode.every operation of a real run fits a device and is what its definition says
+  5124 ms  drm_ffi.a launch that went wrong on one die ends both
+  4408 ms  execute.a warm cache changes no call
+  3783 ms  drm_ffi.answers belong to their calls, whichever die is first
+  1867 ms  drm_ffi.both dies compute at once, and the next launch is written meanwhile
+  1385 ms  resident.announced weights waste nothing in any order
+    71 ms  resident.weights of one role and size share a buffer, roles never do
+    25 ms  planner.a program that is not what the compiler gave is refused for good
+    20 ms  resident.bytes that changed in a block
+    12 ms  planner.a kept program is not compiled again
+     6 ms  execute.decoder programs compile once and a changed byte ends reuse
+
+Independent weight and workspace accounting, 4 KiB pages, five orders per die
+Index SHA256 8e9a41b70799e1eb3cc11b68ed90f2d1e54d3a087ca1a7c4b187d1721ac20b92
+28985 packed matrices, including output head (48, 3072, 131072, 131072, False)
+die 0 in 5 orders, views 122695 weight GEMs 722 weight bytes 11796705280 workspace 6836224 budget left 7618560
+die 1 in 5 orders, views 122695 weight GEMs 722 weight bytes 11796705280 workspace 4603904 budget left 9850880
+
+Simulated worker and HTTP. Synthetic four-token prompt, deterministic one-token completion, first request.
+through_http (__main__.Loopback.through_http) ... scalar reference ('', 'i', 'length')
+HTTP 200 usage {'prompt_tokens': 4, 'completion_tokens': 1, 'total_tokens': 5, 'prompt_tokens_details': {'cached_tokens': 0}} launches by die {0: 492, 1: 66} armed after close
+Guard-only revalidation for repeated prompts. This was added after the initial loopback check.
+e058bd5018977fe82e4f08386ff212ea5aaad2ec0313ba5c8c93f22ceb4659d1  ./scalar
+cca6c9962f506c5e4ed00dd95dff3c2e6d9d4edfe7e8d3d3458e30e3a0109385  ./fake
+Python 3.14.10, tokenizers 1.0.0
+
+== test_engine.Simulated.test_chat, 1 tests
+test_chat (test_engine.Simulated.test_chat)
+Replay a one-token answer. Only the first request has to compute the prompt. ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 44.198s
+
+OK
+check.sh: all passed
+
+e058bd5018977fe82e4f08386ff212ea5aaad2ec0313ba5c8c93f22ceb4659d1  ./scalar
+cca6c9962f506c5e4ed00dd95dff3c2e6d9d4edfe7e8d3d3458e30e3a0109385  ./fake
+Python 3.14.10, tokenizers 1.0.0
+
+== test_session, 10 tests
+test_a_conversation_goes_on (test_session.Sessions.test_a_conversation_goes_on) ... ok
+test_a_different_conversation (test_session.Sessions.test_a_different_conversation)
+As long as the last one, or longer, and yet another. The worker has to forget. ... ok
+test_cancelled_prompt (test_session.Sessions.test_cancelled_prompt) ... ok
+test_fault_before_cached_reply (test_session.Sessions.test_fault_before_cached_reply) ... breach: die 1 reads 71 degrees
+ok
+test_fault_while_idle (test_session.Sessions.test_fault_while_idle) ... breach: die 1 reads 71 degrees
+ok
+test_guard_that_vanishes (test_session.Sessions.test_guard_that_vanishes) ... ok
+test_idle (test_session.Sessions.test_idle) ... ok
+test_one_at_a_time (test_session.Sessions.test_one_at_a_time) ... ok
+test_operator_who_ends_the_guard (test_session.Sessions.test_operator_who_ends_the_guard) ... ok
+test_refusal_is_no_fault (test_session.Sessions.test_refusal_is_no_fault) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 5.709s
+
+OK
+
+== test_server.Http.test_whole_and_streamed, 1 tests
+test_whole_and_streamed (test_server.Http.test_whole_and_streamed) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.975s
+
+OK
+check.sh: all passed
+
+Rebuilding for the remaining simulated API cases
+Building the simulated target in isolation gave a different test binary. No tests were credited to it.
+281502ea808803dd4e2541c7262dda2cbf5da537ac94393cf373f57c45ae84ea  fake
+ok: built drm_ffi.main -> ./fake
+./scalar: OK
+./fake: FAILED
+sha256sum: WARNING: 1 computed checksum did NOT match
+Rebuilt in the original order (real, scalar, fake) in a fresh workspace. Both production binaries matched dist/ byte for byte and the simulator matched the hash in release.log.
+66119969ebece9dddc63d7e1509f42d76ddb1fe970e8dfd93005f16b247f59ee  real
+e058bd5018977fe82e4f08386ff212ea5aaad2ec0313ba5c8c93f22ceb4659d1  scalar
+b3b291496cfd693bf653b2e60397cf8acd4705cfd25e28d809230dc6b5ea90f4  fake
+Post-install checks in box.sh: scalar checked 29,664 index entries, and fixture seed 174 returned TOKENS 112 11. The release worker rejected a missing lease, status 2, empty stdout.
+
+2026-12-28, supervised service on the integrated worker, offline
+
+The service suite used the combined candidate with cad9c36 handoff tests and the
+three worker options in test_engine.Supervised.test_answer as merged in 048e1d8.
+The sensor files and the DRM device were simulated. The supervisor, service guard,
+Blood worker and scalar decoder ran as separate processes. No physical K80 was used.
+
+The two-token case checked both scores and a repeated prompt from memory. Paired
+projection launches had to use video weights on both dies. At least one Dot had
+to use the KV buffer in video memory. The worker had to release every resource.
+
+Selected output of engine/check.sh --with-serve --supervisor DIR
+serve: lease revoked with the first submission pending, no completion or subsequent reply
+serve: only a valid board reaches the real node lookup, and the simulator refuses any board
+serve: fresh lease required before open, clean QUIT and EOF, malformed or partial request retires the worker
+serve: repeated prompt and sample match scalar, CLEAR reuses weights, partial launch emits no tokens or later reply
+serve: video cache and paired prefill match scalar after CLEAR and prompt replacement
+lease: the same scores at pace 100 in 7.4 s and at pace 40 in 20.2 s, 144 launches
+lease: revoked after 3.7 s, exit 1 after 4.1 s and 48 launches, no answer and no cleanup
+lease: above 100 after 3.7 s, exit 1 after 3.8 s and 61 launches, no answer and no cleanup
+lease: abandoned after 3.7 s, exit 1 after 4.2 s and 34 launches, no answer and no cleanup
+lease: exit 3 after 30.2 s for a call that never came back, no answer
+ea08ebf513cdb5a9be08f5656433e2aa6fbfa979b9bfb613a9539fd3c7cc11f9  engine/scalar
+b8721e5bb2844e0abb0a064b7d8782ba97e1772518d4037d0476f9c0f89debb9  engine/fake
+afee9ee1bf7384b49c8d8505dedba3e2a53fe7550a541d35c676bcc7ea3a3478  supervisor/k80-supervisor
+2dd3e9d04e2b4101f75b12a6aaeecb6b2dbd703a260c062dd1ec796853153820  supervisor/synthetic.py
+== test_chat, 10 tests
+== test_guard, 37 tests
+== test_native, 9 tests
+== test_session, 17 tests
+== test_server, 16 tests
+== test_handoff.Double, 8 tests
+== test_engine.Scalar, 5 tests
+== test_engine.Simulated, 5 tests
+== test_handoff.Real, 11 tests
+== test_engine.Supervised, 2 tests
+The scores of the scalar decoder, the same again from memory without a launch, and a clean end under a lease that is still good. ... fake: calls 13027, after hang 0, nonsense 0, launches 200, left: files 0, channels 0, handles 0, card maps 0, cpu maps 0
+check.sh: all passed
+
+All 120 service tests passed. The wrong-mode fixture logged a broken pipe after
+its deliberately invalid handshake was rejected. The focused rerun at bd188be
+passed all five rejection cases without that diagnostic. The latch-init lock and
+additional log tests ran separately, outside the 120.
+
+2026-12-28, optional A0B5 transfers in the supervised worker
+First run on 1c6b7e6 combined with 87a8928 and the copy option in this
+change. The sandbox used synthetic sensors and a pair of simulated dies.
+Only the test double opened the copy engine. The following are excerpts.
+The worker built for a real board was tested only on rejected nodes.
+
+    bash layer2/supervisor/build.sh "$PWD/out"
+    bash layer2/engine/check.sh --with-serve --supervisor "$PWD/out"
+
+resident prefill: 100 projections in 55 launches, scores and state unchanged
+copy engine: identical sparse trace without worker BAR1 access, skipped transfers withheld the answer
+resident prefill: a missing or damaged second answer withholds both
+serve: both inherited die locks held until the worker exited
+serve: lease revoked with the first submission pending, no completion or subsequent reply
+serve: only a valid board reaches the real node lookup, and the simulator refuses any board
+serve: fresh lease required before open, clean QUIT and EOF, malformed or partial request retires the worker
+serve: repeated prompt and sample match scalar, CLEAR reuses weights, partial launch emits no tokens or later reply
+serve: video cache and paired prefill match scalar after CLEAR and prompt replacement
+6cead7e060cc01b316d47e8da5e4442341ab962485b921e3cf7708933ee2c90c  engine/scalar
+3c483ad3e08125d4e174d90eab7fbb37a2bbbecce4dcf517a3176a0738cb37c5  engine/fake
+49222599a83dc2aab5221edec5a090ff424c94b09ad0d6fe5e085c053e2c300c  engine/real
+b7b5332d770d57fa828744b7f332761c823113e88b16a2daeb3cbe12b956d8da  supervisor/k80-supervisor
+a8756b6c79282f64f7f5858c73bf6909df371a0e68a52b7243b161119faa0c19  supervisor/synthetic.py
+== test_chat, 10 tests
+== test_guard, 47 tests
+== test_native, 9 tests
+== test_session, 19 tests
+== test_server, 19 tests
+== test_handoff.Double, 8 tests
+== test_engine.Scalar, 6 tests
+== test_engine.Simulated, 5 tests
+== test_engine.Native, 1 tests
+== test_handoff.Real, 11 tests
+== test_engine.Supervised, 2 tests
+fake: calls 19017, after hang 0, nonsense 0, launches 200, left: files 0, channels 0, handles 0, card maps 0, cpu maps 0
+fake: copies 592
+check.sh: all passed
+
+The 137 service tests above preceded the later request admission changes.
+On 5625f7a with a849ce5 and the same option, a focused rerun using the new
+admission lock and simulated device included the following four cases.
+The supervised answer uses all four options with FAKE_DRM_BAR=none.
+== test_engine.Native, 1 tests
+== test_engine.Supervised.test_answer, 1 tests
+fake: calls 19017, after hang 0, nonsense 0, launches 200, left: files 0, channels 0, handles 0, card maps 0, cpu maps 0
+fake: copies 592
+== test_engine.Scalar.test_follow_up_reuse, 1 tests
+== test_guard.Beginning.test_options_of_the_worker, 1 tests
+check.sh: all passed
+
+Combined serving checks on 0416e06, 2026-12-28, Python 3.14.10 and tokenizers 1.0.0.
+Built the release binaries with the build steps from engine/check.sh and
+supervisor/build.sh. Ran the serving suite in isolated groups, 195 passed.
+No real device or live telemetry. The native worker refused a non-GPU node.
+The simulated device handled the supervisor tests with worker BAR1 mapping
+disabled, paired prompts, video weights, video KV and the copy engine.
+6cead7e060cc01b316d47e8da5e4442341ab962485b921e3cf7708933ee2c90c  engine/scalar
+21b6f84a62616f37922059edeb7fa9ed9be4059d20fb1fa8608acfd94a9b5b04  engine/fake
+49222599a83dc2aab5221edec5a090ff424c94b09ad0d6fe5e085c053e2c300c  engine/real
+b7b5332d770d57fa828744b7f332761c823113e88b16a2daeb3cbe12b956d8da  supervisor/k80-supervisor
+a8756b6c79282f64f7f5858c73bf6909df371a0e68a52b7243b161119faa0c19  supervisor/synthetic.py
+== test_input, 14 tests
+== test_guard, 57 tests
+== test_native, 10 tests
+== test_session, 27 tests
+== test_chat, 18 tests
+== test_server, 36 tests
+== test_handoff.Double, 8 tests
+== test_handoff.Real, 11 tests
+== test_engine.Supervised, 2 tests
+== test_engine.Native, 1 tests
+== test_engine.Scalar, 6 tests
+== test_engine.Simulated, 5 tests
+fake: calls 19017, after hang 0, nonsense 0, launches 200, left: files 0, channels 0, handles 0, card maps 0, cpu maps 0
+fake: copies 592
+fake: calls 38800, after hang 0, nonsense 0, launches 708, left: files 0, channels 0, handles 0, card maps 0, cpu maps 0
+
+After the optional-field fix, 19 chat tests and three HTTP tests passed.
+An independent HTTP check saw 400 for all 12 malformed requests, with no
+worker operation. Both valid controls got 200. A separate curl check saw
+[DONE] on success and exit 18 when the sandbox server died mid-stream.

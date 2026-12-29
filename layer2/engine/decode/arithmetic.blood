@@ -1,0 +1,57 @@
+namespace decode
+
+// The steps of the host that end in other bits in the original K80 engine. Its C++ compiler fuses a product into the sum
+// that takes it, and its exp and log1p are those of glibc. Blood rounds after each operation unless told otherwise.
+// Every other step of the host has the same bits in both.
+
+/// `Native` is the arithmetic of this decoder and of every worker that isn't told otherwise. `Original` is that of the
+/// original engine's CPU side. Only `compat` and `Model.enter_parity` turn it on.
+@derive(Copy, Eq)
+priv enum Arithmetic { Native, Original }
+
+priv fn exp_by(how: Arithmetic, x: f32) -> f32 {
+    match how { .Native => std.f32.exp(x), .Original => libm_exp(x) }
+}
+
+priv fn log1p_by(how: Arithmetic, x: f32) -> f32 {
+    match how { .Native => std.f32.log1p(x), .Original => libm_log1p(x) }
+}
+
+/// a * b + c. The original rounds once.
+priv fn multiply_add(how: Arithmetic, a: f32, b: f32, c: f32) -> f32 {
+    match how { .Native => a * b + c, .Original => std.f32.fma(a, b, c) }
+}
+
+priv fn sigmoid_by(how: Arithmetic, x: f32) -> f32 {
+    match how { .Native => sigmoid(x), .Original => 1.0 / (1.0 + libm_exp(-x)) }
+}
+
+/// `centered`, whose last step is a fused one in the original.
+priv fn centered_by(how: Arithmetic, mut x: [f32], scale: [f32], shift: [f32], eps: f32)
+    requires x.len() == scale.len() && x.len() == shift.len() && x.len() > 0 {
+    if how is .Native {
+        centered(mut x, scale, shift, eps)
+        return
+    }
+    let sum: f64 = 0.0
+    for v in x { sum += v.to_f64() }
+    let mean = (sum / x.len().to_f64()).to_f32()
+    for v in mut x { v -= mean }
+    let k = 1.0 / std.f32.sqrt(dot(x, x) / x.len().to_f32() + eps)
+    for i in 0..x.len() { x[i] = std.f32.fma(x[i] * k, scale[i], shift[i]) }
+}
+
+/// `softmax`, with the other exp in the original.
+priv fn softmax_by(how: Arithmetic, mut x: [f32]) -> bool {
+    if how is .Native { return softmax(mut x) }
+    let most = std.f32.NEG_INFINITY
+    for v in x { if v > most { most = v } }
+    let sum: f64 = 0.0
+    for v in mut x {
+        v = libm_exp(v - most)
+        sum += v.to_f64()
+    }
+    if !std.f64.is_finite(sum) || sum <= 0.0 { return false }
+    for v in mut x { v = (v.to_f64() / sum).to_f32() }
+    true
+}

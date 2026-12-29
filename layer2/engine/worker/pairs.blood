@@ -1,0 +1,50 @@
+namespace drm_ffi
+
+// Two vectors in one launch, for whoever asks for it. The scheduler then puts
+// two calls of a stage that want the same matrix into one launch on each die.
+// A board that nobody asks for it keeps its workspaces and its calls.
+
+/// The bytes that x, y and scratch need for two vectors, whichever matrix of
+/// the model it is. Behind y there is room for what one block too many would
+/// write, or `execute` could not see it.
+priv fn pair_room(x: decode.Index, dies: u64) -> [u64; 3] {
+    let rows: u64 = 0
+    let inputs: u64 = 0
+    for t in x.tensors {
+        if !(t.kind is .Packed(_)) { continue }
+        for (_, part) in split(t.rows, dies) { rows = std.num.max(rows, part) }
+        inputs = std.num.max(inputs, t.inputs)
+    }
+    [8 * inputs, 8 * rows + 512, 8 * (inputs + 128)]
+}
+
+/// From the next stage on, two calls for one matrix share a launch. Call it
+/// after any constructor of `Native`, or between two stages. Asking again
+/// changes nothing. If there is no memory for it, the board is lost.
+fn Native.fuse_pairs(mut n: Native, w: decode.Weights) needs { queue.Kernel } fails { Stop } {
+    if n.board.lost { fail .Lost }
+    if n.board.fused { return }
+    let room = pair_room(w.index, n.board.dies.len())
+    n.board.widen(room) catch { why => {
+        n.board.poison()
+        if n.why.is_none() { n.why = .Some(why) }
+        fail why
+    } }
+    n.board.fused = true
+}
+
+/// Another x, y or scratch wherever one is too small. The bank keeps the old
+/// one until it closes, as it does with everything that a launch could know of.
+priv fn Board.widen(mut b: Board, room: [u64; 3]) needs { queue.Kernel } fails { Stop } {
+    for die in mut b.dies {
+        for i in 0..room.len() {
+            let slot = X + i
+            if die.work[slot].buffer.bytes < room[i] {
+                die.work[slot] = die.bank.allocate(room[i], .System) catch { why => fail .Bank(why) }
+            }
+            if !die.spare.is_empty() && die.spare[slot].buffer.bytes < room[i] {
+                die.spare[slot] = die.bank.allocate(room[i], .System) catch { why => fail .Bank(why) }
+            }
+        }
+    }
+}

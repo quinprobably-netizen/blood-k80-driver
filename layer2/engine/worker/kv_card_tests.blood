@@ -1,0 +1,102 @@
+namespace drm_ffi
+
+// The card of scheduler_card_tests.blood, with the decoder's math, for kv_tests.blood. A launch computes from the bytes that are
+// in the buffers its bank names. So a row that was not sent, or an old one, gives another answer. The book has what the host
+// stored and what each launch was pointed at. No evidence about a GK210.
+
+/// A store of the host. `buffer` is the kernel's handle.
+@derive(Copy, Eq, Show)
+priv struct Stored { buffer: u64, from: u64, bytes: u64 }
+
+/// A launch of a math program. `a` and `y` are addresses.
+@derive(Copy, Eq, Show)
+priv struct Launched { op: fitq37.MathOp, rows: u64, width: u64, a: u64, y: u64 }
+
+priv struct Book {
+    programs: Vec<(fitq37.MathOp, Vec<u8>)>
+    stores: Vec<Stored>
+    launches: Vec<Launched>
+}
+
+priv fn new_book() -> Book fails { fitq37.Refused } {
+    let programs: Vec<(fitq37.MathOp, Vec<u8>)> = []
+    for op in [fitq37.MathOp.Dot, .Mix, .Scale, .Rank, .Gather] {
+        let code = std.bytes.Bytes.new()
+        for word in fitq37.math_code(op)?.words { code.push_u64_le(word) }
+        programs.push((op, code.into_vec()))
+    }
+    Book { programs, stores: [], launches: [] }
+}
+
+/// The launch that this EXEC names, all at once. The commands, the bank and the code are read like for a projection.
+priv fn reckon(mut c: Chip, mut b: Book, p: queue.Packet) {
+    let ill = if c.execs - 1 == c.sick { c.ill } else { Ill.None }
+    let .Some(one) = queue.Record.from_bytes(.ExecPush, p.bytes) else {
+        assert false
+        return
+    }
+    let set = methods(c, one.get("va"), one.get("va_len"))
+    let bank = bank_words(c, set)
+    let (rows, width, count) = (bank[0x60].to_u64(), bank[0x61].to_u64(), bank[0x63].to_u64())
+    let (home, from) = find(c, wide(reg(set, 0x1608), reg(set, 0x160c)), 64)
+    let known = b.programs.find_index { q =>
+        from + q.1.len() <= c.objects[home].bytes.len() && c.objects[home].bytes.view_of()[from..from + q.1.len()] == q.1.view_of()
+    }
+    let .Some(i) = known else {
+        assert false
+        return
+    }
+    let op = b.programs[i].0
+    let right = match op { .Dot | .Scale => width, .Mix | .Rank => rows, .Gather => count }
+    let y = decode.math_ref(op, rows, width, fetch(c, pointer(bank, 0), rows * width), fetch(c, pointer(bank, 1), right), bank[0x62]) ?? []
+    assert !y.is_empty()
+    b.launches.push(Launched { op, rows, width, a: pointer(bank, 0), y: pointer(bank, 6) })
+    if ill is .Trap { y.truncate(y.len() / 2) }
+    put_words(mut c, pointer(bank, 6), y)
+    if ill is .Word(place, value) { put_words(mut c, pointer(bank, 6) + 4 * place, [value]) }
+    assert !c.numbers.contains(reg(set, 0x18))
+    c.numbers.push(reg(set, 0x18))
+    if !(ill is .Lost) { put_words(mut c, wide(reg(set, 0x10), reg(set, 0x14)), [reg(set, 0x18), 0, 7, 0]) }
+    c.uses = touched(c, one.get("va"), set)
+    c.runs = c.pace.0
+    c.tail = c.pace.1
+}
+
+/// The memory of a K80 die, what others have of it, and what the CPU can reach at once. The desk has never heard of these.
+priv fn memory_of(param: u64) -> Option<u64> {
+    match param { queue.PARAM_VRAM => .Some(12 << 30), queue.PARAM_VRAM_USED => .Some(0), queue.PARAM_APERTURE => .Some(16 << 30), _ => .None }
+}
+
+priv layer Reckoner(at: view std.sync.Mutex<Desk>, book: view std.sync.Mutex<Book>): queue.Kernel {
+    fn open_file(die: u64) -> u64 fails { queue.Trouble } {
+        match (at.with { mut d => try trouble(called(mut d, .Open, die)) }) { .Ok(_) => die + 1, .Err(why) => fail why }
+    }
+    fn ioctl(file: u64, p: queue.Packet) -> queue.Answer {
+        if p.record.shape is .GetParam && memory_of(p.record.get("param")) is .Some(bytes) {
+            let heard = at.with { mut d => desk_ioctl(mut d, file, p) }
+            let .Done(said) = heard else { return heard }
+            let .Some(r) = queue.Record.from_bytes(.GetParam, said) else { return heard }
+            r.set("value", bytes)
+            return .Done(r.bytes)
+        }
+        if !(p.record.shape is .Exec) || p.record.get("push_count") == 0 { return at.with { mut d => desk_ioctl(mut d, file, p) } }
+        // The desk knows only projections. It gets this EXEC without its commands, with the same turns and faults.
+        let bare = queue.Packet.new(.Exec)
+        bare.record.bytes = p.record.bytes.clone()
+        bare.record.set("push_count", 0)
+        let answer = at.with { mut d => desk_ioctl(mut d, file, bare) }
+        if answer is .Done(_) { at.with { mut d => book.with { mut b => reckon(mut d.chips[die_of(file)], mut b, p) } } }
+        answer
+    }
+    fn store(file: u64, window: u64, from: u64, bytes: [u8]) fails { queue.Trouble } {
+        book.with { mut b => b.stores.push(Stored { buffer: window >> 32, from, bytes: bytes.len() }) }
+        match (at.with { mut d => try desk_store(mut d, file, window, from, bytes) }) { .Ok(_) => {}, .Err(why) => fail why }
+    }
+    fn load(file: u64, window: u64, from: u64, bytes: u64) -> Vec<u8> fails { queue.Trouble } {
+        match move (at.with { mut d => try desk_load(mut d, file, window, from, bytes) }) { .Ok(got) => got, .Err(why) => fail why }
+    }
+    fn close_file(file: u64) fails { queue.Trouble } {
+        match (at.with { mut d => try trouble(called(mut d, .Close, die_of(file))) }) { .Ok(_) => {}, .Err(why) => fail why }
+    }
+    fn sleep() { at.with { mut d => tick(mut d) } }
+}

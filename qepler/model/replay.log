@@ -1,0 +1,52 @@
+Offline, 2026-12-29, Blood 0.0.19. Nothing here ran on a card, and no worker ran.
+Benchmark of the sources of a8fa89a: bash qepler/model/bench_replay.sh
+
+ok: check
+ok: built qmodel.main -> ../replay-bench
+model name	: AMD Ryzen 5 8500G w/ Radeon 740M Graphics
+both comparisons accept the same bytes and name the same first of three wrong rows, for 51 of 51 kinds of matrices
+12 threads. Seconds a token by the size of the matrix, then their times one after the other and side by side:
+     768 x  4096   280 projections    50.77   12.55   4.05 times
+    4096 x   768   280 projections    48.97    9.76   5.02 times
+    9216 x  3072    32 projections    46.23   10.21   4.53 times
+    4096 x  3072    36 projections    27.00    4.93   5.48 times
+    3072 x  4096    36 projections    25.19    4.91   5.13 times
+    4608 x  3072    32 projections    21.97    4.92   4.47 times
+    3072 x  3072    32 projections    18.12    3.27   5.54 times
+    1536 x  3072    32 projections     9.91    1.81   5.46 times
+    3072 x  1536    32 projections     8.50    1.61   5.28 times
+    3072 x 12288     4 projections     8.40    1.60   5.24 times
+   12288 x  3072     4 projections     7.52    1.58   4.76 times
+    3072 x   768    28 projections     4.13    0.77   5.38 times
+     768 x  3072    28 projections     4.09    1.19   3.44 times
+     256 x  3072    16 projections     0.73    0.38   1.91 times
+a token: 281.5 s one after the other, 59.5 s side by side, 4.73 times. 55 and 11.7 ns a weight
+the output head, from 65536 of its 262144 rows: 40.5 s and 8.5 s, 4.79 times
+a token by threads, from one matrix of each size: 1: 268.1 s, 2: 156.7 s, 4: 92.1 s, 6: 78.9 s, 8: 69.9 s, 12: 60.6 s
+in these 179 s the benchmark kept 3.4 of 12 processors busy, and other programs 2.2
+
+The same on four cores, as many as the K80 host has. Sources of 1f439b6: taskset -c 1,2,3,5 bash qepler/model/bench_replay.sh
+
+ok: check
+ok: built qmodel.main -> ../replay-bench
+model name	: AMD Ryzen 5 8500G w/ Radeon 740M Graphics
+both comparisons accept the same bytes and name the same first of three wrong rows, for 51 of 51 kinds of matrices
+4 threads. Seconds a token by the size of the matrix, then their times one after the other and side by side:
+    9216 x  3072    32 projections    60.68   18.19   3.34 times
+    4096 x   768   280 projections    57.35   14.59   3.93 times
+     768 x  4096   280 projections    56.35   18.30   3.08 times
+    4608 x  3072    32 projections    31.17    7.97   3.91 times
+    3072 x  4096    36 projections    30.74    8.18   3.76 times
+    4096 x  3072    36 projections    30.21    7.83   3.86 times
+    3072 x  3072    32 projections    20.37    5.53   3.68 times
+    1536 x  3072    32 projections    10.60    2.53   4.19 times
+    3072 x  1536    32 projections    10.27    2.64   3.89 times
+   12288 x  3072     4 projections    10.18    2.70   3.77 times
+    3072 x 12288     4 projections    10.03    2.90   3.46 times
+    3072 x   768    28 projections     4.41    1.17   3.75 times
+     768 x  3072    28 projections     4.40    1.42   3.11 times
+     256 x  3072    16 projections     0.79    0.38   2.04 times
+a token: 337.5 s one after the other, 94.3 s side by side, 3.58 times. 66 and 18.6 ns a weight
+the output head, from 65536 of its 262144 rows: 57.7 s and 14.8 s, 3.90 times
+a token by threads, from one matrix of each size: 1: 335.1 s, 2: 169.3 s, 4: 92.8 s
+in these 206 s the benchmark kept 1.9 of 12 processors busy, and other programs 1.7

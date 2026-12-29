@@ -1,0 +1,8 @@
+Package {
+    name: "probe"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "cuda", source: .Path { path: "../cuda" }, allow_ffi: true }
+        Dep { name: "k80", source: .Path { path: "../k80" }, allow_ffi: true }
+    ]
+}

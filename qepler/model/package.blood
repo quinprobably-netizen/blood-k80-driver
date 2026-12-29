@@ -1,0 +1,16 @@
+Package {
+    name: "qmodel"
+    version: "0.1.0"
+    entry: "qmodel.main"
+    ffi: Ffi {
+        symbols: ["qmodel_progress_*"]
+        linux: Link { c_sources: ["progress.c"], c_flags: ["-std=gnu17", "-Wall", "-Wextra", "-Werror"] }
+    }
+    // check.sh stages these side by side with the complete k80 package. Nothing is resolved in the checkout.
+    deps: [
+        Dep { name: "cuda", source: .Path { path: "../cuda" }, allow_ffi: true }
+        Dep { name: "k80", source: .Path { path: "../k80" }, allow_ffi: true }
+        Dep { name: "fitq37", source: .Path { path: "../compiler" } }
+        Dep { name: "decode", source: .Path { path: "../decode" }, allow_ffi: true }
+    ]
+}

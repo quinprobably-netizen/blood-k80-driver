@@ -1,0 +1,55 @@
+namespace probe
+
+priv fn is_pointwise(name: str) -> bool {
+    name == "dequant" || name == "offset" || name == "unsigned_weight" || name == "unsigned_offset"
+}
+
+priv fn compile_kernel(name: str) -> Vec<u8> fails { k80.Fault } {
+    let image = sm37.compile(sm37.Program {
+        symbol: name.clone(),
+        input: if name == "dequant" || name == "offset" { .Signed } else { .Unsigned },
+        steps: [.ScaleF32, if name == "offset" || name == "unsigned_offset" { .AddF32 } else { .MulF32 }]
+    }) catch { sm37.Unsupported {} => fail .Bounds("pointwise program") }
+    let bytes: Vec<u8> = Vec.with_capacity(image.len())
+    for b in image.view_of() { bytes.push(b) }
+    bytes
+}
+
+priv fn pointwise(mut dev: k80.K80, name: str) needs { cuda.Api } fails { k80.Fault } {
+    let regions = [dev.reserve_bank(.Zero, 2304)?, dev.reserve_bank(.One, 2304)?]
+    let q: Vec<u8> = []
+    let x: Vec<u32> = []
+    let poison: Vec<u32> = []
+    let expected: Vec<u32> = []
+    let scale: f32 = 0.5
+    for i in 0..256 {
+        let byte = ((253 + 37 * i) % 256).to_u8()
+        let signed = name == "offset" || name == "dequant"
+        let value = if signed && byte >= 128 { byte.to_i32() - 256 } else { byte.to_i32() }
+        let factor: f32 = 2.0 - 0.25 * (i % 32).to_f32()
+        let scaled = scale * value.to_f32()
+        let want = if name == "offset" || name == "unsigned_offset" { scaled + factor } else { scaled * factor }
+        q.push(byte)
+        x.push(factor.to_bits())
+        poison.push(0x7fc00000)
+        expected.push(want.to_bits())
+    }
+    for die in [k80.Die.Zero, .One] {
+        let at = regions[die.index()].offset
+        let base = dev.bank_base(die) + at
+        let function = dev.find_function(die, name, true)?
+        dev.upload_chunked(die, at, q.view_of())?
+        dev.upload_u32_chunked(die, at + 256, x.view_of())?
+        dev.upload_u32_chunked(die, at + 1280, poison.view_of())?
+        dev.launch_u64(die, false, function, [1,1,1], [256,1,1], 0,
+            [base, scale.to_bits().to_u64(), base + 256, base + 1280])?
+    }
+    dev.sync_both()?
+    for die in [k80.Die.Zero, .One] {
+        let i = die.index()
+        let back = dev.download_chunked(die, regions[i].offset + 1280, 1024)?
+        for j in 0..256 {
+            if word(back.view_of(), j*4) != expected[j] { fail .OutputInvalid("pointwise $i $j") }
+        }
+    }
+}

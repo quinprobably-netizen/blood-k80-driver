@@ -1,0 +1,90 @@
+/// The file that remembers a trip.
+///
+///   armed      nothing has tripped. `latch-init` writes it once, and only where no file is yet.
+///   replaying  written before the first sample is read. Finding it later means that a replay was
+///              interrupted or could not save its result, and that counts as a trip.
+///   tripped    the first fault. Nothing in this program changes it back.
+///
+/// A person clears a latch by moving the file away and running `latch-init` again. A latch that is
+/// missing, unreadable or malformed never counts as armed.
+namespace hwmon
+
+const LATCH_SCHEMA: str = "k80-guard-latch/1"
+const LATCH_MAX_BYTES: u64 = 65_536
+
+@std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, std.Json)
+pub enum LatchState { Armed, Replaying, Tripped }
+
+@std.Json(deny_unknown_fields)
+@derive(Eq, Show, std.Json)
+pub struct LatchFile {
+    pub schema: str
+    pub state: LatchState
+    /// Boot of the capture that is being replayed or that tripped.
+    pub boot_id: Option<str>
+    pub trip: Option<Trip>
+}
+
+pub fn init_latch(path: str) needs { std.sys.Fs } fails { InputError } {
+    holding_latch(path) { =>
+        let taken = std.sys.Fs.exists(path) catch { e => fail latch_error(path, e) }
+        demand(!taken, "latch: '$path' already exists and is never overwritten")?
+        write_latch(path, .Armed, .None, .None)?
+    }?
+}
+
+/// A replay needs a latch somebody made on purpose, so a mistyped path is not a fresh start.
+priv fn demand_latch(path: str) needs { std.sys.Fs } fails { InputError } {
+    let made = std.sys.Fs.exists(path) catch { e => fail latch_error(path, e) }
+    demand(made, "latch: '$path' does not exist, make it once with: hwmon latch-init FILE")?
+}
+
+/// Runs `f` while no other replay can use the latch.
+priv fn holding_latch<R>(path: str, f: () -> R fails E) -> R needs { std.sys.Fs } fails { InputError, E } {
+    std.sys.Fs.with_lock("$path.lock", .ExclusiveNonBlocking, f) catch {
+        std.sys.IoError { path: at, kind } => fail InputError {
+            detail: if kind == .WouldBlock { "latch: another replay is using '$path'" } else { "latch: cannot lock '$at' (${io_kind_name(kind)})" }
+        }
+        _ => ?
+    }
+}
+
+priv fn latch_error(path: str, e: std.sys.IoError) -> InputError {
+    InputError { detail: "latch: cannot use '$path' (${io_kind_name(e.kind)})" }
+}
+
+/// `.None` if armed, else why it is not.
+priv fn latched(path: str) -> Option<Trip> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, LATCH_MAX_BYTES) catch {
+        e => return .Some(latch_trip(.LatchUnreadable, "'$path' can't be read (${io_kind_name(e.kind)})"))
+    }
+    let text = bytes.to_str() catch {
+        std.Malformed { .. } => return .Some(latch_trip(.LatchUnreadable, "'$path' is not text"))
+    }
+    let file = std.json.decode<LatchFile>(text) catch {
+        bad => return .Some(latch_trip(.LatchUnreadable, "'$path': ${bad.format()}"))
+    }
+    if file.schema != LATCH_SCHEMA {
+        return .Some(latch_trip(.LatchUnreadable, "'$path' has schema '${file.schema}'"))
+    }
+    if file.trip is .Some(trip) { return .Some(trip.clone()) }
+    match file.state {
+        .Armed => .None
+        .Replaying => .Some(latch_trip(.Interrupted, "an earlier replay on '$path' never saved its result"))
+        .Tripped => .Some(latch_trip(.LatchUnreadable, "'$path' tripped without a cause"))
+    }
+}
+
+priv fn latch_trip(reason: TripReason, detail: str) -> Trip {
+    Trip { reason, detail: detail.clone(), at_ns: 0, sample: .None }
+}
+
+/// Replaces the file and flushes it and its directory, so the state survives a power cut.
+priv fn write_latch(path: str, state: LatchState, boot_id: Option<str>, trip: Option<Trip>)
+needs { std.sys.Fs } fails { InputError } {
+    let file = LatchFile { schema: LATCH_SCHEMA, state, boot_id: boot_id.clone(), trip: trip.clone() }
+    std.sys.Fs.write_durable(path, std.bytes.of_str("${std.json.encode(file)}\n"), .Stable) catch {
+        e => fail latch_error(path, e)
+    }
+}

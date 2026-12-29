@@ -1,0 +1,457 @@
+namespace decode
+
+// Marks and edits on the small model of fixture.blood. What an edit has to give is always the same: the session that has
+// read the marked text and the new tokens, and never the ones in between.
+
+/// Bit for bit, but for how often rows were dropped and for the mark. Two ways to one text differ in these.
+priv fn alike(a: Session, b: Session) -> bool {
+    if a.cache.past != b.cache.past || bits(a.scores) != bits(b.scores) { return false }
+    a.random.words == b.random.words && a.random.at == b.random.at && same_rows(a.cache, b.cache)
+}
+
+/// All that there is to a mark, in words. Nothing if there is none.
+priv fn mark_words(s: Session) -> Vec<u32> {
+    let .Some(k) = s.mark else { return [] }
+    let out: Vec<u32> = [k.past.to_u32(), k.random.at.to_u32()]
+    out.append_copy(k.random.words)
+    for h in k.layers {
+        out.append_copy(bits(h.state))
+        out.append_copy(bits(h.filter))
+        out.append_copy(bits(h.keys))
+        out.append_copy(bits(h.values))
+        out.append_copy(bits(h.index))
+    }
+    out
+}
+
+/// Bit for bit, with the mark.
+priv fn untouched(a: Session, b: Session) -> bool {
+    same(a, b) && a.mark_id == b.mark_id && mark_words(a) == mark_words(b)
+}
+
+priv fn asks(mut s: Session, m: Model, w: Weights, line: str, partial: bool) -> str needs { Projector, std.sys.Clock } fails { Error } {
+    operation(mut s, m, w, line.split(" "), partial)?
+}
+
+/// `n` tokens, other ones for another salt.
+priv fn salted(n: u64, salt: u64) -> Vec<u32> { [((i + 1) * (37 + 2 * salt) + salt).to_u32() % 256 for i in 0..n] }
+
+priv fn listed(tokens: [u32]) -> str {
+    let out = ""
+    for t in tokens { out.push(" $t") }
+    out
+}
+
+test "after an edit the scores are what the oracle says, and the bits those of a text without the old tokens" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    provide { Projector.Scalar(w) } {
+        let s = Session.new(m, 0)
+        s.feed(m, w, TEXT[..7], false)?
+        let fresh = s.clone()
+        s.mark(1, 7)?
+        s.feed(m, w, [65, 120], true)?
+        for end in [8u64, 11] {
+            s.edit(m, w, 1, 7, TEXT[7..end], true)?
+            assert s.cache.past == end && best(s.scores, 1)[0] == BEST[end - 1]
+            assert std.f32.abs(s.scores[BEST[end - 1].to_u64()] - BEST_SCORE[end - 1]) < 0.0001
+        }
+        fresh.feed(m, w, TEXT[7..11], true)?
+        assert alike(s, fresh)
+    }
+}
+
+test "an edit gives the session that never had the tokens it replaced" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    provide { Projector.Quick(w) } {
+        // Attention picks 6 positions as soon as there are more, and a group has 64 tokens.
+        for at in [1u64, 5, 6, 7, 13] {
+            let marked = Session.new(m, 0)
+            marked.feed(m, w, salted(at, 1), false)?
+            let news = [1u64, 4, 2, 66, 5]
+            let fresh = [marked.clone() for _ in news]
+            for i in 0..news.len() { fresh[i].feed(m, w, salted(news[i], 3), news[i] != 4)? }
+            marked.mark(1, at)?
+            for old in [0u64, 1, 4, 66] {
+                let s = marked.clone()
+                if old > 0 { s.feed(m, w, salted(old, 2), true)? }
+                // Each of these replaces the one before.
+                for i in 0..news.len() {
+                    let want = news[i] != 4
+                    let clears = s.cache.clears
+                    s.edit(m, w, 1, at, salted(news[i], 3), want)?
+                    assert alike(s, fresh[i]) && s.scores.is_empty() == !want
+                    assert s.cache.clears == clears + 1 && mark_words(s) == mark_words(marked)
+                }
+            }
+        }
+    }
+}
+
+test "in an edit attention looks through the marked rows and the new ones, and no others" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    for (at, old, new) in [(3u64, 9u64, 3u64), (4, 5, 5), (6, 1, 3), (9, 4, 4), (9, 1, 6)] {
+        let (s, fresh) = (Session.new(m, 0), Session.new(m, 0))
+        let tokens = salted(new, 3)
+        provide { Projector.Quick(w) } {
+            s.feed(m, w, salted(at, 1), false)?
+            fresh.feed(m, w, salted(at, 1), false)?
+            fresh.feed(m, w, tokens, true)?
+            s.mark(1, at)?
+            s.feed(m, w, salted(old, 2), true)?
+        }
+        let log = recalls(NEVER, .Nothing)
+        let got = provide { Projector.Named(w, log) } { try s.edit(m, w, 1, at, tokens, true) }
+        let all = recorded(move log)
+        assert got is .Ok(_)
+        let expected: Vec<(Part, fitq37.MathOp, u64)> = []
+        for rows in (at + 1)..=(at + new) { expected.append_copy(looks(rows)) }
+        assert [(n.from.part, n.op, n.rows) for n in all] == expected
+        assert all_rows_of(all, fresh.cache.layers[2])
+    }
+}
+
+/// Whether the tables in all these looks are the first rows of this layer.
+priv fn all_rows_of(all: [Recalled], h: History) -> bool {
+    for n in all {
+        let rows = match n.from.part { .Keys => bits(h.keys), .Values => bits(h.values), .Index => bits(h.index), _ => continue }
+        if n.a.len() != n.rows * n.width || !std.slice.eq(n.a, rows.view_of()[..n.a.len()]) { return false }
+    }
+    true
+}
+
+test "one mark is good for any number of edits, whatever comes between them" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let how = Choice { temperature: 1.0 }
+    provide { Projector.Quick(w) } {
+        let s = Session.new(m, 11)
+        s.feed(m, w, START, true)?
+        // So that the random numbers are not where they began.
+        for _ in 0..2 { let _ = s.next(m, w, how)? }
+        let plain = s.clone()
+        s.mark(9, 10)?
+        assert same(s, plain)
+        let mark = mark_words(s)
+        let last: Option<Session> = .None
+        for tokens in [salted(2, 3), salted(1, 4), salted(5, 5), salted(2, 3)] {
+            let fresh = plain.clone()
+            fresh.feed(m, w, tokens, true)?
+            s.edit(m, w, 9, 10, tokens, true)?
+            assert alike(s, fresh)
+            // The new text goes on like any other, also over the same random numbers.
+            for _ in 0..3 { assert s.next(m, w, how)? == fresh.next(m, w, how)? }
+            s.feed(m, w, salted(3, 6), false)?
+            fresh.feed(m, w, salted(3, 6), false)?
+            assert alike(s, fresh) && mark_words(s) == mark
+            last = .Some(move fresh)
+        }
+        assert last is .Some(l) && alike(s, l)
+        // A mark behind an edit is a mark like any other.
+        s.edit(m, w, 9, 10, salted(4, 3), false)?
+        let further = s.clone()
+        s.mark(10, 14)?
+        s.edit(m, w, 10, 14, salted(3, 4), true)?
+        further.feed(m, w, salted(3, 4), true)?
+        assert alike(s, further)
+        assert failed(try s.edit(m, w, 9, 10, salted(2, 3), true), .Mark)
+    }
+}
+
+test "an edit that fails in any stage leaves the text, the scores and the mark, and all three go on" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let how = Choice { temperature: 1.0 }
+    let tokens = salted(2, 3)
+    let s = Session.new(m, 11)
+    provide { Projector.Quick(w) } {
+        s.feed(m, w, salted(7, 1), false)?
+        s.mark(3, 7)?
+        s.feed(m, w, salted(3, 2), true)?
+    }
+    let before = s.clone()
+    let (on, edited) = (before.clone(), before.clone())
+    provide { Projector.Quick(w) } {
+        let _ = on.next(m, w, how)?
+        edited.edit(m, w, 3, 7, tokens, true)?
+    }
+    let kinds = [Wrong.Refused, .Lost, .Fewer, .More, .Shorter, .Longer, .NotANumber, .Infinite]
+    for at in 0..STAGES.len() {
+        let (layer, stage) = STAGES[at]
+        for wrong in kinds {
+            let t = trouble(at, wrong, true)
+            let got = provide { Projector.Troubled(w, t) } { try s.edit(m, w, 3, 7, tokens, true) }
+            assert asked(move t) == at + 1
+            let expected = match wrong {
+                .Refused => Error.Projection { layer, stage, fault: .Refused },
+                .Lost => Error.Projection { layer, stage, fault: .Lost },
+                _ => Error.Answer { layer, stage },
+            }
+            assert failed(got, expected) && untouched(s, before)
+        }
+        // From here either text goes on.
+        provide { Projector.Quick(w) } {
+            let (a, b) = (s.clone(), s.clone())
+            let _ = a.next(m, w, how)?
+            assert untouched(a, on)
+            b.edit(m, w, 3, 7, tokens, true)?
+            assert untouched(b, edited)
+        }
+    }
+}
+
+test "an edit that is lost while attention looks through its rows leaves the rows of the old text" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let (tokens, after) = (salted(2, 3), salted(1, 4))
+    let s = Session.new(m, 0)
+    provide { Projector.Quick(w) } {
+        s.feed(m, w, salted(8, 1), false)?
+        s.mark(3, 8)?
+        s.feed(m, w, salted(4, 2), true)?
+    }
+    let before = s.clone()
+    let on = before.clone()
+    provide { Projector.Quick(w) } { on.feed(m, w, after, true)? }
+    // Two tokens, each with a look at the index, at the picked keys and at the picked values.
+    let count = looks(9).len() + looks(10).len()
+    assert count == 20
+    for at in 0..count {
+        for slip in [Slip.Lost, .Shorter, .NotANumber] {
+            let log = recalls(at, slip)
+            let got = provide { Projector.Named(w, log) } { try s.edit(m, w, 3, 8, tokens, true) }
+            assert recorded(move log).len() == at + 1
+            assert failed(got, if slip == .Lost { Error.Projection { layer: 2, stage: 3, fault: .Lost } } else { Error.Answer { layer: 2, stage: 3 } })
+            assert untouched(s, before)
+            // The next token of the old text looks through the old rows and its own.
+            let next = recalls(NEVER, .Nothing)
+            let one = s.clone()
+            let fed = provide { Projector.Named(w, next) } { try one.feed(m, w, after, true) }
+            let all = recorded(move next)
+            assert fed is .Ok(_)
+            assert all.len() == looks(13).len() && all_rows_of(all, on.cache.layers[2])
+            assert untouched(one, on)
+        }
+    }
+}
+
+test "a mark has the recurrent arrays and the random numbers, and no row of attention" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    provide { Projector.Quick(w) } {
+        let s = Session.new(m, 5)
+        assert s.mark is .None
+        s.feed(m, w, salted(3, 1), true)?
+        assert s.mark is .None
+        s.mark(1, 3)?
+        let short = mark_words(s).len()
+        let c = m.plan.config
+        // Three of the four layers are recurrent. Two more words are the position and the place in the random numbers.
+        assert short == 2 + s.random.words.len() + 3 * (c.state_heads * c.state_key * c.state_value + 3 * c.channels())
+        s.feed(m, w, salted(70, 2), true)?
+        s.mark(2, 73)?
+        assert mark_words(s).len() == short
+        s.edit(m, w, 2, 73, salted(2, 3), true)?
+        assert mark_words(s).len() == short
+    }
+}
+
+test "what is no mark, no position or no token is refused by both workers, and changes nothing" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    provide { Projector.Quick(w), std.sys.Clock.Fixed } {
+        let empty = Session.new(m, 0)
+        let none = empty.clone()
+        for line in ["MARK 1 0", "MARK 1 1", "EDIT 0 0 5", "EDIT 1 0 5", "EDITPUSH 0 0 5"] {
+            for partial in [false, true] {
+                assert failed(try asks(mut empty, m, w, line, partial), .Mark)
+                assert untouched(empty, none)
+            }
+        }
+        let s = Session.new(m, 3)
+        s.feed(m, w, salted(5, 1), false)?
+        s.mark(7, 5)?
+        s.feed(m, w, salted(3, 2), true)?
+        let before = s.clone()
+        let marks = [
+            "MARK", "MARK 8", "MARK 8 8 8", "MARK 8 8 ",
+            // An ID that is 0, one that was there, and one that is none
+            "MARK 0 8", "MARK 1 8", "MARK 6 8", "MARK 7 8", "MARK 4294967296 8", "MARK 18446744073709551624 8",
+            "MARK +8 8", "MARK -8 8", "MARK 8.0 8", "MARK 0x8 8", "MARK 8e0 8", "MARK 8, 8", "MARK \u{0668} 8", "MARK x 8", "MARK  8",
+            // Not the end
+            "MARK 8 0", "MARK 8 5", "MARK 8 7", "MARK 8 9", "MARK 8 +8", "MARK 8 -8", "MARK 8 8.0", "MARK 8 4294967304", "MARK 8 18446744073709551624",
+        ]
+        for line in marks {
+            for partial in [false, true] {
+                assert failed(try asks(mut s, m, w, line, partial), .Mark)
+                assert untouched(s, before)
+            }
+        }
+        let edits: Vec<(str, Error)> = [
+            ("", .Mark), (" 7", .Mark), (" 5 7 1", .Mark), (" 0 5 1", .Mark), (" 6 5 1", .Mark), (" 8 5 1", .Mark), (" 8 8 1", .Mark),
+            (" 7 0 1", .Mark), (" 7 4 1", .Mark), (" 7 6 1", .Mark), (" 7 8 1", .Mark), (" 4294967303 5 1", .Mark), (" 7 4294967301 1", .Mark),
+            (" +7 5 1", .Mark), (" 7 +5 1", .Mark), (" 7 5.0 1", .Mark), (" 7 x 1", .Mark), (" x 5 1", .Mark),
+            (" 7 5", .Token), (" 7 5 256", .Token), (" 7 5 1 2 256", .Token), (" 7 5 4294967296", .Token), (" 7 5 4294967297", .Token),
+            (" 7 5 +1", .Token), (" 7 5 -1", .Token), (" 7 5 1.0", .Token), (" 7 5 1,2", .Token), (" 7 5 1 x", .Token),
+        ]
+        for (rest, why) in edits {
+            for line in ["EDIT$rest", "EDITPUSH$rest"] {
+                for partial in [false, true] {
+                    assert failed(try asks(mut s, m, w, line, partial), why)
+                    assert untouched(s, before)
+                }
+            }
+        }
+        // Other ways to write the right numbers are still the right numbers.
+        assert asks(mut s, m, w, "EDITPUSH 07 005 1", false)?.starts_with("OK 6 ")
+        // The old commands take what they always took.
+        assert asks(mut s, m, w, "PUSH +1", false)?.starts_with("OK 7 ")
+    }
+}
+
+test "a mark lives as long as its text, and its ID is used up for good" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    provide { Projector.Quick(w), std.sys.Clock.Fixed } {
+        let s = Session.new(m, 3)
+        s.feed(m, w, salted(5, 1), true)?
+        assert asks(mut s, m, w, "MARK 7 5", false)?.starts_with("OK 5 ")
+        let mark = mark_words(s)
+        for line in ["GENERATE 2 1 1 3", "STEP 1", "MORE 1 2", "PUSH 1", "EDIT 7 5 1 2 3", "EDITPUSH 7 5 1", "STEP 4"] {
+            let _ = asks(mut s, m, w, line, false)?
+            assert mark_words(s) == mark && s.mark_id == 7
+        }
+        // Another text that did not come about is no other text.
+        let before = s.clone()
+        for line in ["PROMPT", "FIRST", "PROMPT 256", "FIRST 1 256", "PROMPT${listed(salted(81, 1))}"] {
+            let got = try asks(mut s, m, w, line, true)
+            assert got is .Err(_) && untouched(s, before)
+        }
+        for line in ["PROMPT 1 2", "FIRST 1 2", "CLEAR"] {
+            let one = before.clone()
+            let _ = asks(mut one, m, w, line, false)?
+            assert one.mark is .None && one.mark_id == 7
+            let after = one.clone()
+            for refused in ["EDIT 7 5 1", "EDIT 7 2 1", "EDIT 7 0 1", "MARK 7 2", "MARK 7 0", "MARK 8 0"] {
+                assert failed(try asks(mut one, m, w, refused, false), .Mark) && untouched(one, after)
+            }
+            let _ = asks(mut one, m, w, "PUSH 3 4 5", false)?
+            // As long as before the start, or longer. The old mark is still gone.
+            assert failed(try asks(mut one, m, w, "EDIT 7 5 1", false), .Mark)
+            let end = one.cache.past
+            assert asks(mut one, m, w, "MARK 8 $end", false)?.starts_with("OK $end ")
+            assert asks(mut one, m, w, "EDIT 8 $end 1", false)?.starts_with("TOP ${end + 1} ")
+        }
+        // The last ID that there is.
+        assert asks(mut s, m, w, "MARK 4294967295 ${s.cache.past}", false)?.starts_with("OK ")
+        assert failed(try asks(mut s, m, w, "MARK 4294967295 ${s.cache.past}", false), .Mark)
+    }
+    // A start that fails late.
+    let s = Session.new(m, 3)
+    provide { Projector.Quick(w) } {
+        s.feed(m, w, salted(5, 1), true)?
+        s.mark(7, 5)?
+        s.feed(m, w, salted(4, 2), true)?
+    }
+    let before = s.clone()
+    let t = trouble(16, .Lost, true)
+    let got = provide { Projector.Troubled(w, t) } { try s.start(m, w, [1, 2, 3], true) }
+    assert asked(move t) == 17
+    assert got is .Err(_) && untouched(s, before)
+}
+
+test "an edit may fill the context, and not one token more" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let room = m.plan.config.context
+    provide { Projector.Quick(w), std.sys.Clock.Fixed } {
+        for partial in [false, true] {
+            let s = Session.new(m, 0)
+            s.feed(m, w, salted(1, 1), false)?
+            s.mark(1, 1)?
+            s.feed(m, w, salted(room - 1, 2), true)?
+            let before = s.clone()
+            assert failed(try asks(mut s, m, w, "EDIT 1 1${listed(salted(room, 3))}", partial), .Context)
+            assert untouched(s, before)
+            // A line of two words more than a prompt that fills the context.
+            assert asks(mut s, m, w, "EDIT 1 1${listed(salted(room - 1, 3))}", partial)?.starts_with("TOP $room ")
+            let fresh = Session.new(m, 0)
+            fresh.feed(m, w, salted(1, 1), false)?
+            fresh.feed(m, w, salted(room - 1, 3), true)?
+            assert alike(s, fresh)
+            // A mark at the very end has no room behind it, but it is one.
+            assert asks(mut s, m, w, "MARK 2 $room", partial)?.starts_with("OK $room ")
+            assert failed(try asks(mut s, m, w, "EDIT 2 $room 1", partial), .Context)
+        }
+    }
+}
+
+test "an edit answers what a prompt with the whole text answers" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    provide { Projector.Quick(w), std.sys.Clock.Fixed } {
+        for partial in [false, true] {
+            let (s, whole) = (Session.new(m, 0), Session.new(m, 0))
+            let first = asks(mut s, m, w, "PROMPT 5 9 200 7 7 31 99", partial)?
+            // Neither the scores nor anything else changes, so the text can be generated after it as before.
+            let before = s.clone()
+            assert asks(mut s, m, w, "MARK 1 7", partial)? == asks(mut whole, m, w, "FIRST 5 9 200 7 7 31 99", partial)?
+            assert same(s, before) && top(s, 0.0) == top(before, 0.0) && first.starts_with("TOP 7 ")
+            assert asks(mut s, m, w, "GENERATE 4 0.8 0.9 13", partial)? == asks(mut before, m, w, "GENERATE 4 0.8 0.9 13", partial)?
+            for tail in ["1 2 3", "250", "1 2 3"] {
+                let count = 7 + tail.split(" ").len()
+                let reply = asks(mut s, m, w, "EDIT 1 7 $tail", partial)?
+                assert reply == asks(mut whole, m, w, "PROMPT 5 9 200 7 7 31 99 $tail", partial)?
+                assert reply.starts_with("TOP $count ") && reply.split(" ").len() == 5 + 2 * CANDIDATES
+                assert asks(mut s, m, w, "GENERATE 4 0.8 0.9 13", partial)? == asks(mut whole, m, w, "GENERATE 4 0.8 0.9 13", partial)?
+                let short = asks(mut s, m, w, "EDITPUSH 1 7 $tail", partial)?
+                assert short == asks(mut whole, m, w, "FIRST 5 9 200 7 7 31 99 $tail", partial)?
+                assert short.starts_with("OK $count ") && short.split(" ").len() == 3
+                assert failed(try s.next(m, w, Choice {}), .Scores)
+                assert asks(mut s, m, w, "STEP 8", partial)? == asks(mut whole, m, w, "STEP 8", partial)?
+            }
+        }
+    }
+}
+
+test "the scalar worker answers each line around a mark with one line and goes on after a refused one" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, Projector.Quick(w) } {
+        std.sys.Stdio.Capture.feed_text("""
+PROMPT 5 9 200 7 7 31 99
+MARK 1 7
+EDIT 1 7 1 2
+EDIT 1 7 3
+EDIT 1 7 1 2
+EDIT 1 7
+EDIT 1 9 1 2
+EDIT 1
+EDITPUSH 1 7 1
+STEP 2
+MARK 1 9
+MARK 2 9
+EDIT 1 7 1 2
+EDIT 2 9 4
+CLEAR
+EDIT 2 9 4
+MARK 3 0
+UNMARK 2
+PROMPT 5 9 200 7 7 31 99 1 2
+QUIT
+""")
+        serve(m, w)?
+        let said = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+        let kinds = [
+            "READY cpu", "TOP 7 ", "OK 7 ", "TOP 9 ", "TOP 8 ", "TOP 9 ", "ERROR ${reason(.Token)}", "ERROR ${reason(.Mark)}", "ERROR ${reason(.Mark)}",
+            "OK 8 ", "TOP 9 ", "ERROR ${reason(.Mark)}", "OK 9 ", "ERROR ${reason(.Mark)}", "TOP 10 ", "CLEARED", "ERROR ${reason(.Mark)}",
+            "ERROR ${reason(.Mark)}", "ERROR unknown operation", "TOP 9 ", "",
+        ]
+        assert said.len() == kinds.len()
+        for i in 0..kinds.len() { assert said[i].starts_with(kinds[i]) }
+        // The same text by four ways, down to the last digit.
+        assert said[3] == said[5] && said[3] == said[10] && said[3] == said[19] && said[3] != said[4]
+    }
+}

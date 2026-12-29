@@ -1,0 +1,27 @@
+Offline release binaries, final CPU verification scripts
+e7fb104b3d1092b2469cd68cdd7f2ef9ac58ce7989d656c5d0423a6eb3e269bf  fitq37
+b3f7a188491883eac3b9345697732d8f227dab576ecacdc55b1982131b6ad23c  fitq37-plan
+f790bbefdfb7c2d574d2a6591dc431219892f58e29187c5fef50bb6e0b58b3ce  fitq37-packed
+a3f85f11c3f5a54c8dbb280bb3d4a05a828ff958dd5e336c5eb0b68b7453813c  out/projection.cubin
+packed2_affine: 512 FP32 outputs match scalar reference bitwise
+packed2_dot4: 128 FP32 outputs match scalar reference bitwise
+fq2_partial: 640 FP32 outputs match scalar reference bitwise
+fq2_affine: 512 FP32 outputs match scalar reference bitwise
+fq4_partial: 640 FP32 outputs match scalar reference bitwise
+fq4_affine: 512 FP32 outputs match scalar reference bitwise
+lm_head: 131072 x 3072 FQ6 per die, 301989888-byte sparse stream, one byte short refused
+lm_head: all 24 input blocks and projection block 1023 of 1024 match Blood scalar results bitwise
+packed: nvdisasm matches 6 kernels, 1505 instructions and all control fields
+projection: nvdisasm matches 4 kernels, 1799 instructions and all control fields
+packed: cuobjdump matches 6 kernels, 1505 instructions and all control fields
+projection: cuobjdump matches 4 kernels, 1799 instructions and all control fields
+fq2 d0: 128 rows, relative L2 4.1519219e-07, displaced rows rejected
+fq2 d1: 128 rows, relative L2 5.7087129e-07, displaced rows rejected
+planner: 81 invalid shapes, spans, masks, formats and lengths refused before output
+fq4 d0: 128 rows, relative L2 7.3354694e-07, displaced rows rejected
+fq4 d1: 128 rows, relative L2 7.6208391e-07, displaced rows rejected
+fq6 d0: 128 rows, relative L2 5.2607952e-07, displaced rows rejected
+fq6 d1: 128 rows, relative L2 4.7469174e-07, displaced rows rejected
+native launch pairs: six bank and descriptor pairs agree bitwise with direct launches
+native launch pairs: unequal input and output grids verified for all three formats
+all 15 NVIDIA v4c CPU-interpreted digests and Blood reference outputs matched

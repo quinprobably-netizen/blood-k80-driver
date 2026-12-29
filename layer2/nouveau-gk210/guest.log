@@ -1,0 +1,52 @@
+kept $HOME/.cache/tmp/gk210-link.8emjUKfz
+drm_ffi: OK
+GK210 link profile: guest
+linux.tar.gz: OK
+6e351b3a2b3cdc660bdcfd0110703a2c8b1e2390e3d443606016441d7ceaafc5  gk210-bringup.patch
+CONFIG_DETECT_HUNG_TASK=y
+CONFIG_PROVE_LOCKING=y
+CONFIG_LOCKDEP=y
+CONFIG_KASAN=y
+CONFIG_KASAN_GENERIC=y
+CONFIG_NETCONSOLE=y
+CONFIG_DRM_VGEM=m
+CONFIG_DRM_NOUVEAU=m
+CONFIG_DRM_TTM=m
+CONFIG_DRM_EXEC=m
+CONFIG_DRM_GPUVM=m
+CONFIG_DRM_SCHED=m
+7dbd15148fa2a8659083044711866a58028ee56c680e15526542a72faf65109b  .config
+Linking the test kernel and modules with strict modpost
+000000000004abe0 r nvf2_chipset
+resolved imports: 587
+7.4.0-rc7 preempt 
+firmware_class,i2c-algo-bit,wmi,video,ttm,drm_ttm_helper,drm_gpuvm,drm_exec,gpu-sched,drm_display_helper,backlight
+abd456b122615b08453a94eddeb8170f36d2ffc23f22931f28a71a312d9d7cbf  drivers/gpu/drm/nouveau/nouveau.ko
+6feff85da99c4300651295b02a07df20b246f8421824388c148053687eb306e4  vmlinux
+PASS linked GK210 nouveau against the test kernel, host unchanged
+drm_ffi: OK
+Linux sysfs on virtual root port: 57 AER counters and three root port totals, all zero
+Linux version 7.4.0-rc7 (blood@offline) (clang version 23.1.7, LLD 23.1.7) #1 PREEMPT 2026-12-27 00:00:00 UTC
+loaded /firmware_class.ko
+loaded /i2c_algo_bit.ko
+loaded /wmi.ko
+loaded /ttm.ko
+loaded /drm_exec.ko
+loaded /gpu_sched.ko
+loaded /drm_display_helper.ko
+loaded /backlight.ko
+loaded /drm_shmem_helper.ko
+loaded /drm_ttm_helper.ko
+loaded /drm_gpuvm.ko
+loaded /video.ko
+loaded /nouveau.ko
+nouveau PCI driver registered, no hardware render node
+no answer: Trouble.Refused { 0: 2 }
+verification failed: Stopped.At { 0: Step.Open, 1: Trouble.Refused { 0: 19 } }
+loaded /vgem.ko
+nouveau PCI driver option NvGrTrapKill=1
+DRM_IOCTL_VERSION: vgem
+verification failed: Stopped.At { 0: Step.Open, 1: Trouble.Refused { 0: 19 } }
+K80-GUEST PASS
+reboot: Power down
+435691a76ac543581c423d8454b082a08b71cb422354d91538ae17f0f2af3c5f  drm_ffi

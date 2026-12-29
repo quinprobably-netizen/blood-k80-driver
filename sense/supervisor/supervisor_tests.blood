@@ -1,0 +1,10 @@
+namespace supervisor
+
+test "monotonic timestamps reject zero and rollback" {
+    assert (try next_stamp(0, 0)) is .Err(_)
+    assert (try next_stamp(100, 0)) is .Err(_)
+    assert (try next_stamp(100, 99)) is .Err(_)
+    assert (next_stamp(100, 100)?) == 100
+    assert (next_stamp(100, 101)?) == 101
+    assert (next_stamp(0, 1)?) == 1
+}

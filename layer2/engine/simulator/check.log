@@ -1,0 +1,115 @@
+Two runs on the build host of the same files, in a tree with the compiler of 8efb051 and the planner of 10580b2
+
+2026-12-28T11:24:53-07:00
+837f0b821014ee2a08d65aec130766caadee0eebddf00fd90b47754bcb266510  drm_ffi/fake_drm.c
+20304f9775bb039440f6ca85a565e32d331562346283b813a115093a89289c06  engine/simulator/fitq_device.h
+1acaead2b5ee27b727eeb6be0bf81f512d4267e0d2aa119ffb3e87f82381935f  engine/simulator/device.py
+0f0b47c2713d7566e8013052241559dc8fb23b0913d4bce6e187d08de6fe9867  engine/simulator/client.py
+9e32afc94995567342aed13312cace618f86f8b475896f86d718fbd97ddb605c  engine/simulator/check.py
+68ad78c8b399da83c166700783512cb09a7a70cc10ceb81da34eaa71a6ea179e  engine/simulator/check.sh
+3549ca493a118e0d1c96a081fbac4275bb10d0791017d141c2fe7d7064f93df1  fitq37/projection/verify/machine.py
+6db717afda6099e707c672c093c912bbc5456a8b492b5e6670bbace8dcd6f255  fitq37/projection/verify/decode.py
+704feeec3287b7ce0438d00e9c2512bf6dd9fa044494d414c7c35c7bd1a58974  fitq37/projection/verify/jobs.py
+
+== check.sh
+ok: built decoder_math.main -> ../run/decoder-math
+ok: built fitq37.main -> ../run/fitq37
+ok: built planner.main -> ../run/fitq37-plan
+9af1b174812dae03ebd8567af4d8af165c5440270dff4d6e37c23d04fc716b2d  fitq37
+4bf3f6d6e81f247d5689502faf16042b593c2bdbf1c3b1a72d7c7af0376bae1d  fitq37-plan
+a2945ef3e7c37a6b172a71e60ec0d1090c7c3dd7cc9b91bdac5cb06a236f34d4  decoder-math
+the card is in the fake only, and only with FITQ_TEST_DEVICE
+arguments end where the launch says, over split mappings too, and stores wait for the end
+two vectors end where their own sizes and their buffer say. Other marks, other sizes and arguments that overlap are refused
+decoder tables of 262144 words, for Dot, Mix and Gather of 17920 rows of 256, and 2048 picked rows: 27 other sizes are refused, most of them one too large
+descriptors: of 4096 flipped bits 3976 are refused, the others change the grid, the bank's address or the registers
+the record says which arguments start in video memory
+59 launches for two vectors with wrong marks, sizes, holes and doubled memory: refused, with every byte as it was
+bad fault lists, odd messages and flips in no memory end the test itself, and without a card the channel dies
+40 missing or doubled buffers and wrong records: nothing published, and the card names the launch
+40 times part of the results of two vectors, in each of four launches: the program and the record name the vector that is not whole
+14 bits flipped before a launch for two vectors: only the vector that owns the bit has another answer, the reference's, and both if they share it. The gap between them counts for neither
+22 bits flipped in the card's memory just before a launch: always the reference's answer for the flipped input, 19 differ from the plain one
+60 bits flipped in the code in the card's memory: 18 other answers, as the interpreter gives alone, 37 refused, 5 without effect
+126 projections in fq1p5, fq1p75, fq2, fq2p5, fq4, fq4p5, fq5, fq5p5, fq6 on two dies give every bit of the Blood reference, scratch too. They read no byte too many, and each descriptor gives exactly the registers that the code uses
+73 times two vectors in one projection, in 9 formats on two dies: both have every bit of the scalar reference, and the record says for each what was read and stored. In fq2 a vector takes 63% of the instructions that it takes alone
+768 rows by 1024 inputs, six blocks shared by several processes: every bit of the reference
+v4c vectors: both halves of 9 formats, relative L2 error at most 1.1e-06
+early, late, trapped and foreign fences, half results, faults and hangs in each of four launches on two dies: never an answer
+17920 rows of 256: dot in 15.9 s, mix in 23.0 s, gather in 6.6 s, 2048 of them picked. Every bit of what the host computes, and all of the table was read
+no memory error or data race under Clang's sanitizers
+projection launches in fq6: 128 x 128 in 0.1 s and for two vectors in 0.2 s, 512 x 1024 in 1.9 s and for two vectors in 2.9 s, 1024 x 2048 in 7.2 s and for two vectors in 11.8 s
+24 runs, eight at a time: 2.9 s
+no process of the card is left
+350 s
+PASSED
+exit 0
+
+== check.sh --blood
+ok: built decoder_math.main -> ../run/decoder-math
+ok: built fitq37.main -> ../run/fitq37
+ok: built planner.main -> ../run/fitq37-plan
+9af1b174812dae03ebd8567af4d8af165c5440270dff4d6e37c23d04fc716b2d  fitq37
+4bf3f6d6e81f247d5689502faf16042b593c2bdbf1c3b1a72d7c7af0376bae1d  fitq37-plan
+a2945ef3e7c37a6b172a71e60ec0d1090c7c3dd7cc9b91bdac5cb06a236f34d4  decoder-math
+the card is in the fake only, and only with FITQ_TEST_DEVICE
+Blood takes c_flags, and its worker behaves the same with the card built in: 120 ordinary commands, 7 kinds of fault among them
+PASSED
+exit 0
+
+2026-12-28T11:32:00-07:00
+837f0b821014ee2a08d65aec130766caadee0eebddf00fd90b47754bcb266510  drm_ffi/fake_drm.c
+20304f9775bb039440f6ca85a565e32d331562346283b813a115093a89289c06  engine/simulator/fitq_device.h
+1acaead2b5ee27b727eeb6be0bf81f512d4267e0d2aa119ffb3e87f82381935f  engine/simulator/device.py
+0f0b47c2713d7566e8013052241559dc8fb23b0913d4bce6e187d08de6fe9867  engine/simulator/client.py
+9e32afc94995567342aed13312cace618f86f8b475896f86d718fbd97ddb605c  engine/simulator/check.py
+68ad78c8b399da83c166700783512cb09a7a70cc10ceb81da34eaa71a6ea179e  engine/simulator/check.sh
+3549ca493a118e0d1c96a081fbac4275bb10d0791017d141c2fe7d7064f93df1  fitq37/projection/verify/machine.py
+6db717afda6099e707c672c093c912bbc5456a8b492b5e6670bbace8dcd6f255  fitq37/projection/verify/decode.py
+704feeec3287b7ce0438d00e9c2512bf6dd9fa044494d414c7c35c7bd1a58974  fitq37/projection/verify/jobs.py
+
+== check.sh --mutants
+ok: built decoder_math.main -> ../run/decoder-math
+ok: built fitq37.main -> ../run/fitq37
+ok: built planner.main -> ../run/fitq37-plan
+9af1b174812dae03ebd8567af4d8af165c5440270dff4d6e37c23d04fc716b2d  fitq37
+4bf3f6d6e81f247d5689502faf16042b593c2bdbf1c3b1a72d7c7af0376bae1d  fitq37-plan
+a2945ef3e7c37a6b172a71e60ec0d1090c7c3dd7cc9b91bdac5cb06a236f34d4  decoder-math
+the card is in the fake only, and only with FITQ_TEST_DEVICE
+caught  every block is the first: FAILED: scratch on itself {'faults': [], 'error': 'two blocks store to 0x1200000000', 'kind': 'none', 'code':
+caught  results are one word up: FAILED: fitq_input not the answer for one, or something else was written
+caught  the last block is left out: FAILED: x on itself {'faults': [], 'error': None, 'kind': 'input', 'code': 85899345920, 'qmd': 111669149696, '
+caught  any descriptor: FAILED: descriptor bit 0 goes unseen
+caught  results are not stored: FAILED: fitq_input not the answer for one, or something else was written
+caught  a wide load is one register: FAILED: registers ('ST.E.128', '[R2+0x10], R4', 4)
+caught  a bank that nobody wrote: FAILED: no block width in 0 status 0, 512 bytes, not 'never came' but fake: calls 245, after hang 0, nonsense
+caught  stack that is not there: FAILED: buffer 14 missing status 0, 512 bytes, not 'mapped' but fake: calls 246, after hang 0, nonsense 0, lau
+caught  any number of registers: FAILED: too few registers in 0 status 0, 512 bytes, not 'registers' but fake: calls 245, after hang 0, nonsens
+caught  reads anywhere on the page: FAILED: windows [('streams', 4294967552, 4294967552, 4294975488, 256), ('streams', 4294967552, 4294975488, 429
+caught  one buffer in two places: FAILED: scratch on itself {'faults': [], 'error': None, 'kind': 'input', 'code': 85899345920, 'qmd': 111669149
+caught  the last of few blocks is left out: FAILED: flip (0, 'x', 69, 5, [0]) in two vectors status 1, 0 bytes of 1024, client: words of scratch never cam
+caught  any mark is two: FAILED: two windows mark 1 was let through
+caught  a fault in every launch: FAILED: harness the test device ended with 1:
+caught  the mark is not looked at: FAILED: two windows [('streams', 4297064448, 4297064448, 4297097216, 262144), ('row_scales', 4297097216, 42970
+caught  any size for two: FAILED: two windows 0 by 128 was let through
+caught  the second vector is the first: machine.Fault: x[0] and x[1] overlap
+caught  one long window for two: FAILED: two windows [('streams', 4297064448, 4297064448, 4297097216, 262144), ('row_scales', 4297097216, 42970
+caught  arguments that overlap: FAILED: two windows y in x[1] was let through
+caught  into the next buffer: FAILED: two windows [('streams', 4297064448, 4297064448, 4297097216, 262144), ('row_scales', 4297097216, 42970
+caught  two vectors in one place: FAILED: scratch on itself {'faults': [], 'error': None, 'kind': 'input', 'code': 85899345920, 'qmd': 111669149
+caught  the record mixes the vectors up: FAILED: fitq_input {'faults': [], 'error': None, 'kind': 'input', 'code': 85899345920, 'qmd': 111669149696, 'v
+caught  partial results are whole: FAILED: partial 0 at 0 status 0, 2048 bytes, not 'words of scratch never came, vectors [0, 1]' but fake: calls
+caught  stores count for the first: FAILED: scratch on itself {'faults': [], 'error': 'scratch[1] and scratch[0] share memory', 'kind': 'input', '
+caught  a refused launch forgets: FAILED: page 0 of x is None in 0 {'faults': [], 'error': '0x230 LD.E.128 R20, [R14]: load of 16 bytes at 0xe00
+caught  half of a vector that is not there: FAILED: harness the test device ended with 1:
+caught  no video memory: FAILED: video {'faults': [], 'error': None, 'kind': 'project', 'code': 85899345920, 'qmd': 111669149696, 'vide
+caught  video memory at address 0: FAILED: video {'faults': [], 'error': None, 'kind': 'project', 'code': 85899345920, 'qmd': 111669149696, 'vide
+caught  a row too many: FAILED: tables ('dot', 17921, 32, 0) was taken
+caught  a table that is too wide: FAILED: tables ('dot', 911, 288, 0) was taken
+caught  a pick too many: FAILED: tables ('gather', 1, 128, 2049) was taken
+caught  half of the other vector: FAILED: partial 0:1 at 0 status 1, 0 bytes, not 'words of scratch never came, vectors [1]' but client: words o
+caught  a flip only in the first: FAILED: flip {'FAKE_DRM_FLIP': '128'} status 0, 1024 bytes of 1024, fake: calls 245, after hang 0, nonsense 0,
+caught  faults of the test go unsaid: FAILED: unfired []
+34 of 34 planted mistakes caught
+PASSED
+exit 0

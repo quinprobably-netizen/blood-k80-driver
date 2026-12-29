@@ -1,0 +1,43 @@
+/// Not part of the supervisor. It takes a lease as the supervisor does and then ends as the first argument says, to see whether the lease
+/// is revoked by the ways out that the supervisor never takes on purpose. Two more ways ask for a lease that nobody may have, and one waits
+/// without a clock.
+namespace ways_out
+
+extern service Broken { fn crash() = "k80_test_crash" }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, supervisor.Shim, Broken } { leave(std.os.args().view_of()) }
+}
+
+priv fn leave(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, supervisor.Shim, Broken } {
+    let page = std.num.parse_u64(std.sys.Env.var("NANO_GUARD_FD") ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => return 90 }
+    if supervisor.Shim.begin(std.bytes.of_str(args[1]), 1) != 0 { return 91 }
+    if supervisor.Shim.lease_open(page.to_i32()) != 0 { return 92 }
+    if supervisor.Shim.lease_renew(supervisor.Shim.now(), 50, 450_000_000) != 0 { return 93 }
+    std.sys.Stdio.write_out(std.bytes.of_str("leased\n")) catch { std.sys.IoError { .. } => return 94 }
+    // The test looks at the lease meanwhile.
+    let _why = supervisor.Shim.wait(supervisor.Shim.now() + 200_000_000)
+    let few: Vec<u64> = [1, 2]
+    match args[0] {
+        "return" => 7
+        "trap" => few[args.len() + 5].to_u8()
+        "overflow" => (std.u64.MAX - 1 + args.len()).to_u8()
+        "crash" => {
+            Broken.crash()
+            96
+        }
+        // The look behind it began too long ago.
+        "late" => supervisor.Shim.lease_renew(supervisor.Shim.now() - 450_000_000, 50, 450_000_000).to_u8()
+        // The first one is late as well and revokes. After that nothing helps.
+        "again" => {
+            let _late = supervisor.Shim.lease_renew(0, 50, 450_000_000)
+            supervisor.Shim.lease_renew(supervisor.Shim.now(), 50, 450_000_000).to_u8()
+        }
+        // tests/bent.c stops the clock. The time is up then, however far away it was.
+        "timeless" => {
+            while supervisor.Shim.now() != 0 {}
+            supervisor.Shim.wait(std.u64.MAX).to_u8()
+        }
+        _ => 95
+    }
+}

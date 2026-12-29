@@ -1,0 +1,5 @@
+Package {
+    name: "decode"
+    entry: "decode.main"
+    deps: [Dep { name: "fitq37", caps: [] }, Dep { name: "k80", caps: [] }]
+}

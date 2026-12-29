@@ -1,0 +1,5 @@
+Package {
+    name: "fitq37"
+    version: "0.1.0"
+    entry: "fitq37.main"
+}

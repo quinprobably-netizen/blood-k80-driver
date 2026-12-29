@@ -1,0 +1,5 @@
+Package {
+    name: "queue"
+    entry: "queue.main"
+    deps: [Dep { name: "submission", caps: [] }, Dep { name: "dispatch", caps: [] }, Dep { name: "sm37", caps: [] }]
+}

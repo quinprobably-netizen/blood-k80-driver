@@ -1,0 +1,400 @@
+namespace drm_ffi
+
+// Two cards behind one kernel, in this process, for scheduler_tests.blood. Each follows the commands that it is given to the
+// descriptor, the bank and the code, and computes with fitq37's CPU reference on the buffers that the bank names. So a launch
+// that got another one's x, weights, number or workspace gives a wrong y or stops the test. No evidence about a GK210.
+//
+// One clock for both. It moves with every call into the kernel, to whichever die, and with every sleep. That is the point: a
+// die works on while the host talks to the other one.
+
+/// What goes wrong in the EXEC of number `Chip.sick`. Every EXEC of the die counts, from 0, also those without commands.
+@derive(Copy, Eq, Show)
+priv enum Ill {
+    None
+    /// Half of the words. The fence comes all the same. Of two vectors the second is missing.
+    Trap
+    /// One word of the output holds this instead. It counts from the start of the first vector.
+    Word(u64, u32)
+    /// Nothing left to do, and no fence.
+    Lost
+    /// It never ends.
+    Stuck
+    /// The channel ends with this job.
+    Dies
+}
+
+@derive(Copy, Eq, Show)
+priv enum How {
+    Refuse(u32)
+    Vanish
+    /// A store that says yes and writes nothing.
+    Hollow
+}
+
+@derive(Copy, Eq, Show)
+priv enum What { Open, New, Bind, Unbind, Exec, Look, Store, Load, Discard, Close, Other }
+
+@derive(Copy, Eq)
+priv struct Called {
+    what: What
+    die: u64
+    // Whether the other die had an EXEC under way.
+    beside: bool
+}
+
+priv struct Object { bytes: Vec<u8>, at: u64, video: bool, held: bool }
+
+/// A launch of a die, from its EXEC until the kernel knew that it was over.
+@derive(Copy)
+priv struct Span { die: u64, from: u64, to: u64 }
+
+/// What a launch computed, and the buffers that it named.
+priv struct Launch { die: u64, input: bool, vectors: u64, rows: u64, inputs: u64, uses: Vec<u64> }
+
+priv struct Chip {
+    objects: Vec<Object>
+    job: Option<(u64, u64)>
+    runs: u64
+    tail: u64
+    // How long a launch goes on until its last command, and from there until the kernel knows.
+    pace: (u64, u64)
+    since: u64
+    execs: u64
+    killed: bool
+    ill: Ill
+    sick: u64
+    // The buffers that the running launch reads or writes.
+    uses: Vec<u64>
+    // Writes of the host to this die while a launch ran.
+    during: u64
+    // What its launches wrote into their fences. No number comes twice.
+    numbers: Vec<u32>
+}
+
+priv struct Desk {
+    chips: Vec<Chip>
+    now: u64
+    calls: Vec<Called>
+    fault: Option<(u64, How)>
+    code: Vec<Vec<u8>>
+    spans: Vec<Span>
+    // In the order in which they ended.
+    launches: Vec<Launch>
+}
+
+/// The programs as the compiler makes them, all of them for one vector and then for two. Building them for every desk anew takes
+/// longer than most tests.
+priv fn programs() -> Vec<Vec<u8>> fails { fitq37.Refused } {
+    let out = [fitq37.build(k)?.bytes().into_vec() for k in fitq37.ALL]
+    for k in fitq37.ALL { out.push(fitq37.build_pair(k)?.bytes().into_vec()) }
+    out
+}
+
+priv fn new_desk(left: (u64, u64), right: (u64, u64), code: Vec<Vec<u8>>) -> Desk {
+    Desk {
+        chips: [chip(left), chip(right)], now: 0, calls: [], fault: .None, code: code.clone(), spans: [], launches: []
+    }
+}
+
+priv fn chip(pace: (u64, u64)) -> Chip {
+    Chip {
+        objects: [], job: .None, runs: 0, tail: 0, pace, since: 0, execs: 0, killed: false, ill: .None, sick: 0, uses: [], during: 0, numbers: []
+    }
+}
+
+priv fn busy(c: Chip) -> bool { c.runs + c.tail > 0 }
+
+/// Files count from 1, so that no die is 0 by accident.
+priv fn die_of(file: u64) -> u64 {
+    assert file == 1 || file == 2
+    file - 1
+}
+
+// The kernel numbers channels and buffers for each file, so on real cards those of both dies may be the same. Here they never are.
+// A number of the other die stops the test.
+priv const HANDLES: u64 = 0x1000
+
+priv fn channel_of(die: u64) -> u64 { 3 + 4 * die }
+
+/// The buffer that a file knows by this handle.
+priv fn object_of(d: Desk, die: u64, handle: u64) -> u64 {
+    let first = HANDLES * die
+    assert handle > first && handle - first <= d.chips[die].objects.len()
+    handle - first - 1
+}
+
+/// Buffer and place of an address that some buffer has.
+priv fn find(c: Chip, at: u64, bytes: u64) -> (u64, u64) {
+    for i in 0..c.objects.len() {
+        let o = c.objects[i]
+        if o.at != 0 && at >= o.at && at + bytes <= o.at + o.bytes.len() { return (i, at - o.at) }
+    }
+    assert false
+    (0, 0)
+}
+
+priv fn fetch(c: Chip, at: u64, count: u64) -> Vec<u32> {
+    let (i, from) = find(c, at, 4 * count)
+    [std.bytes.load_u32_le(c.objects[i].bytes, from + 4 * k) for k in 0..count]
+}
+
+priv fn put_words(mut c: Chip, at: u64, values: [u32]) {
+    let (i, from) = find(c, at, 4 * values.len())
+    for k in 0..values.len() { for b in 0..4 { c.objects[i].bytes[from + 4 * k + b] = (values[k] >> (8 * b).to_u32()).to_u8() } }
+}
+
+priv fn wide(high: u32, low: u32) -> u64 { high.to_u64() << 32 | low.to_u64() }
+
+/// What the methods of these commands were last given. A launch has one QMD and one fence.
+priv fn methods(c: Chip, at: u64, bytes: u64) -> Map<u64, u32> {
+    let all = fetch(c, at, bytes / 4)
+    let set: Map<u64, u32> = Map.new()
+    let i: u64 = 0
+    while i < all.len() {
+        let head = all[i]
+        let count = (head >> 16 & 0x1fff).to_u64()
+        let method = 4 * (head & 0xfff).to_u64()
+        i += 1
+        if head >> 29 == 4 { continue }
+        for k in 0..count { set.insert(if head >> 29 == 3 { method } else { method + 4 * k }, all[i + k]) }
+        i += count
+    }
+    assert i == all.len()
+    set
+}
+
+priv fn reg(set: Map<u64, u32>, method: u64) -> u32 { set.lookup(method) ?? 0 }
+
+priv fn bank_words(c: Chip, set: Map<u64, u32>) -> Vec<u32> {
+    let descriptor = fetch(c, reg(set, 0x2b4).to_u64() << 8, 64)
+    fetch(c, wide(descriptor[30] & 0xff, descriptor[29]), 128)
+}
+
+priv fn pointer(bank: Vec<u32>, k: u64) -> u64 { wide(bank[0x51 + 2 * k], bank[0x50 + 2 * k]) }
+
+/// Every buffer that a launch names.
+priv fn touched(c: Chip, at: u64, set: Map<u64, u32>) -> Vec<u64> {
+    let bank = bank_words(c, set)
+    let descriptor = fetch(c, reg(set, 0x2b4).to_u64() << 8, 64)
+    let places: Vec<u64> = [
+        at, reg(set, 0x2b4).to_u64() << 8, wide(descriptor[30] & 0xff, descriptor[29]), wide(reg(set, 0x1608), reg(set, 0x160c))
+        wide(reg(set, 0x790), reg(set, 0x794)), wide(reg(set, 0x10), reg(set, 0x14))
+    ]
+    for k in 0..8 { if pointer(bank, k) != 0 { places.push(pointer(bank, k)) } }
+    let out: Vec<u64> = []
+    for p in places {
+        let (i, _) = find(c, p, 4)
+        if !out.contains(i) { out.push(i) }
+    }
+    out
+}
+
+/// The program that lies there, and for how many vectors it is.
+priv fn program_at(c: Chip, code: Vec<Vec<u8>>, home: u64, from: u64) -> (fitq37.Kernel, u64) {
+    let all = c.objects[home].bytes.view_of()
+    for i in 0..code.len() {
+        if from + code[i].len() <= all.len() && all[from..from + code[i].len()] == code[i].view_of() {
+            return (fitq37.ALL[i % fitq37.ALL.len()], 1 + i / fitq37.ALL.len())
+        }
+    }
+    assert false
+    (.Input, 1)
+}
+
+priv fn perform(mut c: Chip, code: Vec<Vec<u8>>, die: u64, at: u64, bytes: u64, ill: Ill) -> Launch {
+    let set = methods(c, at, bytes)
+    let (stack, _) = find(c, wide(reg(set, 0x790), reg(set, 0x794)), 13 * 0x20000)
+    assert c.objects[stack].video
+    let bank = bank_words(c, set)
+    let rows = bank[0x60].to_u64()
+    let inputs = bank[0x61].to_u64()
+    let (home, from) = find(c, wide(reg(set, 0x1608), reg(set, 0x160c)), 64)
+    let (kernel, vectors) = program_at(c, code, home, from)
+    // A launch for two says so in c[0x0][0x18c], where the tag behind it is 0. Any other has 0 there.
+    assert bank[0x64] == 0 && bank[0x63] == (if vectors == 2 { 2 } else { 0 })
+    let input = kernel is .Input
+    // Every vector starts where the one before it ends, in x, y and scratch.
+    let to = if input { pointer(bank, 7) } else { pointer(bank, 6) }
+    let apart = if input { inputs + 128 } else { rows }
+    let out: Vec<Vec<u32>> = []
+    for v in 0..vectors {
+        let one: Vec<u32> = []
+        if input {
+            one = fitq37.rotate(fetch(c, pointer(bank, 2), inputs / 32), fetch(c, pointer(bank, 5) + 4 * v * inputs, inputs)) ?? []
+            one.truncate(inputs + inputs / 128)
+        }
+        if kernel is .Project(which) {
+            let mask: Vec<u8> = []
+            if pointer(bank, 4) != 0 { for w in fetch(c, pointer(bank, 4), rows / 4) { for b in 0u32..4 { mask.push((w >> (8 * b)).to_u8()) } } }
+            one = fitq37.project(fitq37.Job {
+                code: which, rows, inputs, streams: fetch(c, pointer(bank, 0), rows / 16 * (inputs / 16) * (fitq37.tile_bytes(which) / 4))
+                row_scales: fetch(c, pointer(bank, 1), rows), output_signs: fetch(c, pointer(bank, 3), rows / 32), mask
+                scratch: fetch(c, pointer(bank, 7) + 4 * v * (inputs + 128), inputs + 128)
+            }) ?? []
+        }
+        assert !one.is_empty()
+        out.push(one)
+    }
+    if ill is .Trap { if vectors == 2 { out.truncate(1) } else { out[0].truncate(out[0].len() / 2) } }
+    for v in 0..out.len() { put_words(mut c, to + 4 * v * apart, out[v]) }
+    if ill is .Word(place, value) { put_words(mut c, to + 4 * place, [value]) }
+    assert !c.numbers.contains(reg(set, 0x18))
+    c.numbers.push(reg(set, 0x18))
+    if !(ill is .Lost) { put_words(mut c, wide(reg(set, 0x10), reg(set, 0x14)), [reg(set, 0x18), 0, 7, 0]) }
+    Launch { die, input, vectors, rows, inputs, uses: c.uses.clone() }
+}
+
+/// A moment, for both dies.
+priv fn tick(mut d: Desk) {
+    d.now += 1
+    for die in 0..2 {
+        let ill = if d.chips[die].execs > 0 && d.chips[die].execs - 1 == d.chips[die].sick { d.chips[die].ill } else { Ill.None }
+        if !busy(d.chips[die]) || ill is .Stuck { continue }
+        if d.chips[die].runs > 0 {
+            d.chips[die].runs -= 1
+            if d.chips[die].runs == 0 && d.chips[die].job is .Some((at, bytes)) {
+                let done = perform(mut d.chips[die], d.code, die, at, bytes, ill)
+                d.launches.push(done)
+            }
+        } else { d.chips[die].tail -= 1 }
+        if busy(d.chips[die]) { continue }
+        if d.chips[die].job.is_some() { d.spans.push(Span { die, from: d.chips[die].since, to: d.now }) }
+        d.chips[die].uses = []
+        if ill is .Dies { d.chips[die].killed = true }
+    }
+}
+
+/// Counts the call. What it has to answer, if something is wrong with it.
+priv fn called(mut d: Desk, what: What, die: u64) -> Option<How> {
+    d.calls.push(Called { what, die, beside: busy(d.chips[1 - die]) })
+    let how: Option<How> = if d.fault is .Some((at, h)) && at == d.calls.len() - 1 { .Some(h) } else { .None }
+    tick(mut d)
+    how
+}
+
+priv fn kind(p: queue.Packet) -> What {
+    match p.record.shape {
+        .GemNew => .New, .GemClose => .Discard, .Exec => .Exec, .CpuPrep => .Look
+        .VmBind => {
+            let .Some(one) = queue.Record.from_bytes(.BindOp, p.bytes) else { return .Other }
+            if one.get("op") == queue.BIND_MAP.to_u64() { .Bind } else { .Unbind }
+        }
+        _ => .Other
+    }
+}
+
+priv fn exec(mut d: Desk, die: u64, p: queue.Packet) -> queue.Answer {
+    assert p.record.get("channel") == channel_of(die)
+    if d.chips[die].killed { return .Refused(19) }
+    // One EXEC for each die, with commands or without.
+    assert !busy(d.chips[die])
+    d.chips[die].job = .None
+    let pace = d.chips[die].pace
+    // Without commands there is only the kernel's own fence to write.
+    d.chips[die].runs = 1
+    d.chips[die].tail = 1
+    if p.record.get("push_count") == 1 {
+        let .Some(one) = queue.Record.from_bytes(.ExecPush, p.bytes) else { return .Refused(22) }
+        let (at, bytes) = (one.get("va"), one.get("va_len"))
+        d.chips[die].job = .Some((at, bytes))
+        d.chips[die].uses = touched(d.chips[die], at, methods(d.chips[die], at, bytes))
+        d.chips[die].runs = pace.0
+        d.chips[die].tail = pace.1
+    }
+    d.chips[die].since = d.now
+    d.chips[die].execs += 1
+    .Done(p.record.bytes.clone())
+}
+
+priv fn desk_ioctl(mut d: Desk, file: u64, p: queue.Packet) -> queue.Answer {
+    let die = die_of(file)
+    // The answer is that of the moment of the call.
+    let was = busy(d.chips[die])
+    match called(mut d, kind(p), die) {
+        .Some(.Refuse(errno)) => return .Refused(errno)
+        .Some(.Vanish) => return .Silent
+        .Some(.Hollow) | .None => {}
+    }
+    let r = queue.Record.new(p.record.shape)
+    r.bytes = p.record.bytes.clone()
+    match p.record.shape {
+        .GetParam => r.set("value", match r.get("param") {
+            queue.PARAM_VENDOR => 0x10de, queue.PARAM_DEVICE => 0x102d, queue.PARAM_CHIPSET => 0xf2, _ => 6 << 32 | 13 << 8 | 5
+        })
+        .GemNew => {
+            let video = r.get("info.domain") == queue.DOMAIN_VRAM.to_u64()
+            d.chips[die].objects.push(Object { bytes: Vec.filled(r.get("info.size"), 0xa7), at: 0, video, held: true })
+            let handle = HANDLES * die + d.chips[die].objects.len()
+            r.set("info.handle", handle)
+            r.set("info.domain", r.get("info.domain") & 6)
+            r.set("info.map_handle", handle << 32)
+        }
+        .VmBind => {
+            let .Some(one) = queue.Record.from_bytes(.BindOp, p.bytes) else { return .Refused(22) }
+            // Rule 3 of the scheduler, and that nothing goes while it may be in use.
+            assert !was && one.get("bo_offset") == 0
+            if one.get("op") == queue.BIND_MAP.to_u64() { d.chips[die].objects[object_of(d, die, one.get("handle"))].at = one.get("addr") } else {
+                let (i, from) = find(d.chips[die], one.get("addr"), one.get("range"))
+                assert from == 0 && one.get("range") == d.chips[die].objects[i].bytes.len()
+                d.chips[die].objects[i].at = 0
+            }
+        }
+        .GemClose => {
+            let i = object_of(d, die, r.get("handle"))
+            assert !was && d.chips[die].objects[i].at == 0
+            d.chips[die].objects[i].held = false
+        }
+        .CpuPrep => {
+            let _ = object_of(d, die, r.get("handle"))
+            if was { return .Refused(16) }
+        }
+        .Exec => return exec(mut d, die, p)
+        .ChannelAlloc => r.set("channel", channel_of(die))
+        .ChannelFree => assert !was && r.get("channel") == channel_of(die)
+        .GrobjAlloc => assert r.get("channel") == channel_of(die)
+        .VmInit => {}
+        .BindOp | .ExecPush => return .Refused(1)
+    }
+    .Done(r.bytes)
+}
+
+priv fn trouble(how: Option<How>) fails { queue.Trouble } {
+    match how { .Some(.Refuse(errno)) => fail .Refused(errno), .Some(.Vanish) => fail .Silent, .Some(.Hollow) | .None => {} }
+}
+
+priv fn desk_store(mut d: Desk, file: u64, window: u64, from: u64, bytes: [u8]) fails { queue.Trouble } {
+    let die = die_of(file)
+    let i = object_of(d, die, window >> 32)
+    let running = busy(d.chips[die]) && d.chips[die].job.is_some()
+    // Nothing that a running launch reads or writes may change under it.
+    assert !d.chips[die].objects[i].video && !d.chips[die].uses.contains(i)
+    let how = called(mut d, .Store, die)
+    trouble(how)?
+    if how is .Some(.Hollow) { return }
+    if running { d.chips[die].during += 1 }
+    for k in 0..bytes.len() { d.chips[die].objects[i].bytes[from + k] = bytes[k] }
+}
+
+priv fn desk_load(mut d: Desk, file: u64, window: u64, from: u64, bytes: u64) -> Vec<u8> fails { queue.Trouble } {
+    let die = die_of(file)
+    let got = d.chips[die].objects[object_of(d, die, window >> 32)].bytes.view_of()[from..from + bytes].to_vec()
+    trouble(called(mut d, .Load, die))?
+    got
+}
+
+priv layer Twins(at: view std.sync.Mutex<Desk>): queue.Kernel {
+    fn open_file(die: u64) -> u64 fails { queue.Trouble } {
+        match (at.with { mut d => try trouble(called(mut d, .Open, die)) }) { .Ok(_) => die + 1, .Err(why) => fail why }
+    }
+    fn ioctl(file: u64, p: queue.Packet) -> queue.Answer { at.with { mut d => desk_ioctl(mut d, file, p) } }
+    fn store(file: u64, window: u64, from: u64, bytes: [u8]) fails { queue.Trouble } {
+        match (at.with { mut d => try desk_store(mut d, file, window, from, bytes) }) { .Ok(_) => {}, .Err(why) => fail why }
+    }
+    fn load(file: u64, window: u64, from: u64, bytes: u64) -> Vec<u8> fails { queue.Trouble } {
+        match move (at.with { mut d => try desk_load(mut d, file, window, from, bytes) }) { .Ok(got) => got, .Err(why) => fail why }
+    }
+    fn close_file(file: u64) fails { queue.Trouble } {
+        match (at.with { mut d => try trouble(called(mut d, .Close, die_of(file))) }) { .Ok(_) => {}, .Err(why) => fail why }
+    }
+    fn sleep() { at.with { mut d => tick(mut d) } }
+}

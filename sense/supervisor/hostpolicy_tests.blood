@@ -1,0 +1,36 @@
+namespace supervisor
+
+test "HostPolicy policy requires all fields, both ordered caps and a cleared guard" {
+    let text = """
+    {"ok":true,"message":"ok","data":{"other":0,"thermal":{"fan_rpm":600},"gpu":{
+    "guard_stop":null,"monitored":true,"policy_ok":true,"cap_verified":true,"cap_accepted":true,
+    "thermal_cap_lowered":false,"power_limits_w":[103,117],"app_clock_mhz":562}}}
+    """
+    assert policy_ok(std.bytes.of_str(text).view_of()) ?? false
+    for (old, replacement) in [
+        ("600","599"), ("600","null"), ("562","563"), ("103,117","117,103"), ("103,117","103,117,0"),
+        ("guard_stop","missing"), ("null","42"), ("false","true"), ("ok","failed"),
+        ("policy_ok","missing"), ("monitored","missing"), ("cap_verified","missing"), ("cap_accepted","missing")
+    ] {
+        let bad = text.replace(old, replacement)
+        assert !(policy_ok(std.bytes.of_str(bad).view_of()) ?? false)
+    }
+    let extra = "$text{}"
+    assert !(policy_ok(std.bytes.of_str(extra).view_of()) ?? false)
+}
+
+test "HostPolicy policy expires at four seconds with no clock rollback" {
+    assert !fresh(0, 1)
+    assert !fresh(100, 99)
+    assert fresh(100, 4_000_000_099)
+    assert !fresh(100, 4_000_000_100)
+}
+
+test "HostPolicy query deadline stays strictly under one second with no rollback" {
+    assert !within_query(0, 1)
+    assert !within_query(100, 0)
+    assert !within_query(100, 99)
+    assert within_query(100, 100)
+    assert within_query(100, 1_000_000_099)
+    assert !within_query(100, 1_000_000_100)
+}

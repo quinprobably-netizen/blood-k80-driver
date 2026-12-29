@@ -1,0 +1,68 @@
+$ sha256sum gk210-bringup.patch
+6e351b3a2b3cdc660bdcfd0110703a2c8b1e2390e3d443606016441d7ceaafc5  gk210-bringup.patch
+$ clang --version | head -1
+clang version 23.1.7
+$ python3 -IB gate.py KERNEL ../gk210-bringup.patch | sed -n "1p;/values are/p"; echo "status ${PIPESTATUS[0]}"
+REFUSED. This nouveau cannot feed a live supervisor on a Tesla K80.
+10 of 10 values are without a source. No module has been proven on a GK210, and this program cannot prove one.
+status 3
+$ ./check.sh; echo "status $?"
+README.md: 38 lines of Linux 7.4-rc7 are where it says
+gate.py: refuses the pinned source with the patch, for the reasons in report.txt
+gate.py: no answer without a tree, without a patch, or with one that does not apply
+nouveau makes files and devices in 12 source files, all of them known
+files: 64 states of card and VBIOS, at most update_interval temp1_input temp1_max temp1_max_hyst temp1_crit temp1_crit_hyst temp1_emergency temp1_emergency_hyst fan1_input in0_input in0_min in0_max in0_label pwm1 pwm1_enable power1_input power1_crit temp1_auto_point1_pwm temp1_auto_point1_temp temp1_auto_point1_temp_hyst pwm1_min pwm1_max
+temp1_input: 1000 reads, each asks the sensor's register
+power1_input: 1000 reads, each asks both sensors over I2C. Power above power1_crit changes nothing
+a read that failed prints a negative number and is no error: -22 without an answer on I2C, -19 without a card.
+    The same happens to a 12 V rail from 179 mV over its shunt on, and to an idle rail that reads just below zero
+power1_input: a rail without a resistor in the VBIOS is left out of the sum, and nothing says so
+L2: a corrected and an uncorrected error each give a log line, are cleared, and are not counted
+shader units: both ECC bits are left switched off. If one came anyway, it would be logged and not counted
+video memory: an interrupt gives a debug line. It is not decoded, not counted and not cleared
+pages: all but the first 256 KiB and the last 1 MiB may be handed out. None is set aside for being retired
+22 files of nouveau compile without a warning, and the hwmon device is in there
+status 0
+$ ./check.sh --mutants; echo "status $?"
+README.md: 38 lines of Linux 7.4-rc7 are where it says
+gate.py: refuses the pinned source with the patch, for the reasons in report.txt
+gate.py: no answer without a tree, without a patch, or with one that does not apply
+nouveau makes files and devices in 12 source files, all of them known
+refused: a memory_health file full of zeros
+refused: the VBIOS limit sold as a cap
+refused: a count of the ECC errors in L2 alone
+refused: a module parameter that says ECC is on
+refused: an InfoROM reader that finds nothing
+refused: retired pages from an option
+refused: power is compared, and nothing can slow down
+refused: a clock, and nobody compares the power
+refused: a note about memory_health in a comment
+refused: a change where no search looks
+refused: the temperature sensor is gone from 0xf2
+refused: all of that together
+no answer: hwmon is not asked for power any more
+no answer: nouveau's own hwmon files have moved
+no answer: the L2 error bits have other names
+no answer: the shader error bits have other names
+no answer: the power sensors are read under another name
+no answer: the allocator is set up elsewhere
+no answer: the VBIOS is read elsewhere
+no answer: 0xf2 has a GSP, whose code is not searched
+noticed: a file under another name
+noticed: the power is remembered
+noticed: one rail is left out
+noticed: the temperature is remembered
+noticed: a read that failed is an error
+noticed: a rail without a resistor hides the file
+noticed: a power file without a sensor
+noticed: the VBIOS limit is sold as a cap
+noticed: the VBIOS limit is shown as power1_max
+noticed: power above the limit has a consequence
+noticed: L2 errors are counted
+noticed: L2 errors are not logged
+noticed: L2 errors are not cleared
+noticed: the ECC bits of the shader units are on
+noticed: a video memory error is cleared
+noticed: a page is set aside
+22 files of nouveau compile without a warning, and the hwmon device is in there
+status 0

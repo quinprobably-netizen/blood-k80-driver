@@ -1,0 +1,128 @@
+namespace drm_ffi
+
+// `queue.Kernel` over the real calls. drm_worker.c makes them on a thread of its own and gives up on one that does not come
+// back in time. After that every call here is `.Silent`, in the whole process and for good, and the device hears no more.
+
+/// drm_worker.c. Results are 0 or more, -errno, or `SILENT`.
+pub extern service DrmWorker {
+    fn open(path: [u8], timeout_ms: u32) -> i64 = "k80_drm_open"
+    fn open_peer(path: [u8], timeout_ms: u32) -> i64 = "k80_drm_open_peer"
+    /// `pointers` are pairs: where in the record a pointer is, and where in `arrays` it has to point.
+    fn ioctl(file: u64, request: u32, mut record: [u8], pointers: [u32], arrays: [u8], timeout_ms: u32) -> i64 = "k80_drm_ioctl"
+    fn store(file: u64, window: u64, size: u64, from: u64, data: [u8], timeout_ms: u32) -> i64 = "k80_drm_store"
+    fn load(file: u64, window: u64, size: u64, from: u64, mut data: [u8], timeout_ms: u32) -> i64 = "k80_drm_load"
+    fn unmap(file: u64, window: u64, timeout_ms: u32) -> i64 = "k80_drm_unmap"
+    fn close(file: u64, timeout_ms: u32) -> i64 = "k80_drm_close"
+    fn quarantined() -> i32 = "k80_drm_quarantined"
+    fn sleep(microseconds: u32) = "k80_drm_sleep"
+}
+
+const SILENT: i64 = -1000000
+const EINVAL: u32 = 22
+
+/// Longer than anything the kernel does by itself: it gives a job ten seconds (nouveau_sched.c) and waits for a fence for
+/// fifteen (nouveau_fence.c), which is what freeing a channel comes down to.
+pub const CALL_LIMIT_MS: u32 = 30000
+/// Between two looks at the fence.
+const MOMENT_US: u32 = 100
+/// So many looks take longer than the kernel gives a job, so it is the kernel that gives up first.
+pub const PATIENCE: u64 = 120000
+
+/// A buffer of a file, and where its CPU mapping is to be had.
+@derive(Copy)
+priv struct Window {
+    file: u64
+    handle: u64
+    at: u64
+    bytes: u64
+}
+
+/// The device file at `path`. It has to belong to nouveau, or it is closed again without another ioctl.
+pub layer LinuxKernel(move path: str, limit_ms: u32, move peer: Option<str>): queue.Kernel needs { DrmWorker } {
+    let windows: std.sync.Mutex<Vec<Window>> = std.sync.Mutex.new(no_windows())
+
+    fn open_file(die: u64) -> u64 fails { queue.Trouble } {
+        if die == 0 { return number(DrmWorker.open(std.bytes.of_str(path), limit_ms))? }
+        if die == 1 && peer is .Some(other) {
+            return number(DrmWorker.open_peer(std.bytes.of_str(other), limit_ms))?
+        }
+        fail .Refused(EINVAL)
+    }
+
+    fn ioctl(file: u64, p: queue.Packet) -> queue.Answer {
+        if DrmWorker.quarantined() != 0 { return .Silent }
+        let pointers: Vec<u32> = []
+        for a in p.arrays {
+            let (at, _) = p.record.place(a.pointer)
+            pointers.push(at.to_u32())
+            pointers.push(a.from.to_u32())
+        }
+        // The mapping keeps the memory, so it goes first. If the kernel then refuses, the next access maps it again.
+        if p.record.shape is .GemClose {
+            let handle = p.record.get("handle")
+            let .Some(w) = windows.with { mut all => of_handle(all, file, handle) } else { return .Refused(EINVAL) }
+            let gone = try number(DrmWorker.unmap(file, w.at, limit_ms))
+            if gone is .Err(why) { return refusal(why) }
+        }
+        let record = p.record.bytes.clone()
+        let done = try number(DrmWorker.ioctl(file, p.request, mut record, pointers, p.bytes, limit_ms))
+        if done is .Err(why) { return refusal(why) }
+        if p.record.shape is .GemNew && queue.Record.from_bytes(.GemNew, record) is .Some(r) {
+            let w = Window { file, handle: r.get("info.handle"), at: r.get("info.map_handle"), bytes: r.get("info.size") }
+            windows.with { mut all => all.push(w) }
+        }
+        if p.record.shape is .GemClose {
+            let handle = p.record.get("handle")
+            windows.with { mut all => all.retain { w => w.file != file || w.handle != handle } }
+        }
+        .Done(record)
+    }
+
+    fn store(file: u64, window: u64, from: u64, bytes: [u8]) fails { queue.Trouble } {
+        if DrmWorker.quarantined() != 0 { fail .Silent }
+        let .Some(w) = windows.with { mut all => at_window(all, file, window) } else { fail .Refused(EINVAL) }
+        let _ = number(DrmWorker.store(file, window, w.bytes, from, bytes, limit_ms))?
+    }
+
+    fn load(file: u64, window: u64, from: u64, bytes: u64) -> Vec<u8> fails { queue.Trouble } {
+        if DrmWorker.quarantined() != 0 { fail .Silent }
+        let .Some(w) = windows.with { mut all => at_window(all, file, window) } else { fail .Refused(EINVAL) }
+        // Before there is room for the answer.
+        if from > w.bytes || bytes > w.bytes - from { fail .Refused(EINVAL) }
+        let got: Vec<u8> = [0 for _ in 0..bytes]
+        let _ = number(DrmWorker.load(file, window, w.bytes, from, mut got, limit_ms))?
+        got
+    }
+
+    fn close_file(file: u64) fails { queue.Trouble } {
+        let got = try number(DrmWorker.close(file, limit_ms))
+        if !(got is .Err(.Silent)) { windows.with { mut all => all.retain { w => w.file != file } } }
+        let _ = got?
+    }
+
+    fn sleep() { DrmWorker.sleep(MOMENT_US) }
+}
+
+priv fn no_windows() -> Vec<Window> { [] }
+
+priv fn of_handle(all: Vec<Window>, file: u64, handle: u64) -> Option<Window> {
+    for w in all { if w.file == file && w.handle == handle { return .Some(w) } }
+    .None
+}
+
+priv fn at_window(all: Vec<Window>, file: u64, at: u64) -> Option<Window> {
+    for w in all { if w.file == file && w.at == at { return .Some(w) } }
+    .None
+}
+
+priv fn number(code: i64) -> u64 fails { queue.Trouble } {
+    if code >= 0 { return code.to_u64() }
+    if code == SILENT { fail .Silent }
+    // The worker gives nothing else back, and an errno has at most four digits.
+    if code < -4095 { fail .Odd }
+    fail .Refused((-code).to_u32())
+}
+
+priv fn refusal(why: queue.Trouble) -> queue.Answer {
+    match why { .Refused(errno) => .Refused(errno), .Silent => .Silent, .Odd => .Refused(EINVAL) }
+}

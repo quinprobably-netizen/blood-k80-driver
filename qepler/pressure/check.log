@@ -1,0 +1,76 @@
+check.sh --cost at b962433, with nothing else to do on the computer
+
+ok: built fitq37.main -> ../out/fitq37
+d69e05f92a48e4ade1376504d29bcb96ed1c308b577a4b018214fb02b7b8f2d5  fitq37.cubin
+fb0a8667de95eebae0db3bcfce37db763f6be771d9409f4182433af49294a2fb  libcuda.so.1
+ok: built qmodel.main -> ../qmodel-run
+ok: built decode.main -> ../scalar
+ok: check
+ok: 0 lint findings
+ok: built qmodel.main -> ../probe
+ok: check
+ok: 0 lint findings
+ok listed=0 picked=9 executed=9 passed=9 failed=0 skipped=0 refused=0
+ok: built qmodel.main -> ../qmodel-run
+test_commands (__main__.MadeUp.test_commands) ... ok
+test_every_forecast_holds (__main__.MadeUp.test_every_forecast_holds)
+To within a percent of the run. A record does not tell the formats of the experts, and they make a small difference. ... ok
+test_records_of_other_runs_are_refused (__main__.MadeUp.test_records_of_other_runs_are_refused) ... ok
+test_divisions (__main__.Program.test_divisions)
+What the replay adds to a run, for a matrix of each format. The rest of the program divides now and then, too. ... ok
+test_image (__main__.Program.test_image) ... ok
+test_places (__main__.Program.test_places) ... ok
+test_ring (__main__.Program.test_ring) ... ok
+test_small_model (__main__.Program.test_small_model)
+All nine formats, two layers with experts. The order of the stages, and the loads for banks of several sizes. ... ok
+test_bounds_of_loads (__main__.Published.test_bounds_of_loads) ... ok
+test_counts (__main__.Published.test_counts) ... ok
+test_growth (__main__.Published.test_growth) ... ok
+test_loads_of_the_recorded_run (__main__.Published.test_loads_of_the_recorded_run) ... ok
+test_records (__main__.Recorded.test_records) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 21.357s
+
+OK
+model name	: AMD Ryzen 5 8500G w/ Radeon 740M Graphics
+What the replay takes for a weight, on processor 0. The divider's column has the cycles in which it was busy
+                                                                 as it is                                with reference.patch
+format  rows x inputs    divisions  divider  instructions  cycles      ns    divisions  divider  instructions  cycles      ns
+fq1p5      4096 x 768         33.1      231          1684     527   114.1          0.0        0           200      55    12.1
+fq1p75     4096 x 768         33.1      231          1689     528   114.6          0.1        0           280      89    18.6
+fq2        4096 x 768         33.1      231          1713     548   118.9          0.1        0           300      84    18.3
+fq2p5      4096 x 768         33.1      231          1715     541   117.3          0.1        1           302      85    18.8
+fq4       9216 x 3072         35.1      245          1783     561   121.8          2.1       15           353     102    22.2
+fq4p5     9216 x 3072         35.1      245          1786     557   121.4          2.1       15           356     102    22.2
+fq5       4096 x 3072         33.2      232          1783     554   120.1          0.2        1           355      98    21.3
+fq5p5     3072 x 4096         27.2      190          1413     439    95.2          2.2       15           325      93    20.1
+fq6        768 x 3072         35.2      246          1817     568   123.0          2.2       15           382     113    25.7
+The replay of the trial at these rates, as it is: 3,712 s on this processor, and 1,745 instructions a weight
+The replay of the trial at these rates, with reference.patch: 634 s on this processor, and 323 instructions a weight
+
+check.sh --cost at 672e176 on another computer, beside other jobs. The rest of the check passed there too, without the counter of divisions
+
+model name	: Intel(R) Core(TM) i5-10400H CPU @ 2.60GHz
+What the replay takes for a weight, on processor 0. The divider's column has the cycles in which it was busy
+                                                                 as it is                                with reference.patch
+format  rows x inputs    divisions  divider  instructions  cycles      ns    divisions  divider  instructions  cycles      ns
+fq1p5      4096 x 768          nan      nan          1684     784   236.8          nan      nan           200     213    64.8
+fq1p75     4096 x 768          nan      nan          1689     775   234.8          nan      nan           280     235    69.3
+fq2        4096 x 768          nan      nan          1713     791   238.7          nan      nan           300     240    72.2
+fq2p5      4096 x 768          nan      nan          1715     781   238.1          nan      nan           302     245    75.8
+fq4       9216 x 3072          nan      nan          1783     840   255.4          nan      nan           353     302    91.9
+fq4p5     9216 x 3072          nan      nan          1786     838   254.9          nan      nan           356     304    92.2
+fq5       4096 x 3072          nan      nan          1783     788   240.1          nan      nan           355     241    73.2
+fq5p5     3072 x 4096          nan      nan          1413     697   212.0          nan      nan           325     288    87.6
+fq6        768 x 3072          nan      nan          1817     823   251.2          nan      nan           382     289    87.9
+The replay of the trial at these rates, as it is: 7,694 s on this processor, and 1,745 instructions a weight
+The replay of the trial at these rates, with reference.patch: 2,571 s on this processor, and 323 instructions a weight
+
+check.sh --routes at 765e92c. Nothing that it runs has changed since. The rest of the check passed
+
+model name	: Intel(R) Core(TM) i5-10400H CPU @ 2.60GHz
+346 stages and 2618 projections, in the order of pressure.py: True
+the experts of routes.txt: True
+the trace on record: 33812480 bytes, 5c1bf60585ac50c4991e6891f4dc38db179a906a6eeb21b37724db4bb611db6a
+the decoder's own work: 0.06 s a token. The reference: 447 s

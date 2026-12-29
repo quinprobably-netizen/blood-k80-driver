@@ -1,0 +1,148 @@
+2026-12-29, Blood 0.0.19, GCC 16.2.1, offline. No card took part, and nothing is timed.
+The tree is c838eeb with this folder, whose files have the SHA-256 at the end.
+
+$ check.sh --release
+ok: check
+ok listed=0 picked=37 executed=37 passed=37 failed=0 skipped=0 refused=0
+built
+140 checks of fitq_compat_input (520 instructions, 140 registers), fitq_compat_project_fq1p5 (484 instructions, 78 registers), fitq_compat_project_fq1p75 (500 instructions, 81 registers), fitq_compat_project_fq2 (532 instructions, 76 registers), fitq_compat_project_fq2p5 (542 instructions, 82 registers), fitq_compat_project_fq4 (577 instructions, 89 registers), fitq_compat_project_fq4p5 (587 instructions, 85 registers), fitq_compat_project_fq5 (642 instructions, 97 registers), fitq_compat_project_fq5p5 (645 instructions, 85 registers), fitq_compat_project_fq6 (668 instructions, 99 registers), fitq_compat_input2 (984 instructions, 146 registers), fitq_compat_project2_fq1p5 (703 instructions, 118 registers), fitq_compat_project2_fq1p75 (719 instructions, 117 registers), fitq_compat_project2_fq2 (751 instructions, 137 registers), fitq_compat_project2_fq2p5 (761 instructions, 132 registers), fitq_compat_project2_fq4 (796 instructions, 139 registers), fitq_compat_project2_fq4p5 (806 instructions, 142 registers), fitq_compat_project2_fq5 (861 instructions, 146 registers), fitq_compat_project2_fq5p5 (864 instructions, 136 registers), fitq_compat_project2_fq6 (887 instructions, 143 registers)
+SHA-256 of the image with the ten for one vector, in the order of `fitq37 compat`: 7f9d5f9f939a4f18bcac106b414783755603322f46f648df198abdbbdd946206
+SHA-256 of the image with the ten for two, in the order of `fitq37 compat`: 1e6e8a9ba62a67de4b5402823aa560d15d16f1a1ae5bfbf264b7951f8e18fece
+43 shapes of 28985 matrices, at most 2048 rows of each, random weights and normal inputs, against the C++ projection.
+Relative L2 and share of y that differs for the production kernels, how many of their input sums differ, relative L2 of the models `chain` and `fp64` in cpu.cc, and the words of these kernels that differ, scratch and y, of one vector and of two.
+code	rows	inputs	matrices	production	%	sums	chain	fp64	these kernels
+fq1p5	768	4096	4874	1.4e-06	97	19 of 32	2.7e-07	2.0e-07	0 of 14976
+fq1p5	4096	768	4874	1.1e-06	97	4 of 6	2.8e-07	2.0e-07	0 of 8832
+fq1p75	768	4096	4588	2.2e-06	98	20 of 32	2.7e-07	2.0e-07	0 of 14976
+fq1p75	4096	768	4588	9.1e-07	95	4 of 6	2.7e-07	1.8e-07	0 of 8832
+fq2	768	4096	3584	2.5e-06	98	21 of 32	3.0e-07	2.1e-07	0 of 14976
+fq2	4096	768	3584	1.2e-06	96	3 of 6	3.0e-07	2.1e-07	0 of 8832
+fq2p5	768	4096	1290	2.9e-06	98	17 of 32	3.4e-07	2.4e-07	0 of 14976
+fq2p5	4096	768	1290	1.1e-06	97	5 of 6	3.1e-07	2.2e-07	0 of 8832
+fq4	1536	3072	16	4.9e-06	99	16 of 24	3.4e-07	2.4e-07	0 of 14208
+fq4	3072	3072	16	1.9e-06	98	15 of 24	3.4e-07	2.4e-07	0 of 15744
+fq4	3072	4096	6	3.2e-06	99	23 of 32	3.4e-07	2.4e-07	0 of 18816
+fq4	3072	12288	2	6.4e-06	99	65 of 96	3.3e-07	2.3e-07	0 of 43392
+fq4	4096	3072	6	1.9e-06	98	15 of 24	3.4e-07	2.4e-07	0 of 15744
+fq4	4608	3072	16	1.9e-06	98	15 of 24	3.4e-07	2.4e-07	0 of 15744
+fq4	9216	3072	16	1.9e-06	98	15 of 24	3.4e-07	2.4e-07	0 of 15744
+fq4	12288	3072	2	1.9e-06	98	15 of 24	3.4e-07	2.4e-07	0 of 15744
+fq4p5	256	3072	4	2.0e-06	98	17 of 24	3.7e-07	2.4e-07	0 of 10368
+fq4p5	1536	3072	16	1.9e-06	98	12 of 24	3.2e-07	2.3e-07	0 of 14208
+fq4p5	3072	1536	8	3.8e-06	99	9 of 12	3.7e-07	2.5e-07	0 of 11136
+fq4p5	3072	3072	16	1.0e-05	99	15 of 24	3.6e-07	2.4e-07	0 of 15744
+fq4p5	3072	4096	10	2.4e-06	98	22 of 32	3.5e-07	2.4e-07	0 of 18816
+fq4p5	3072	12288	2	4.4e-06	99	63 of 96	3.5e-07	2.4e-07	0 of 43392
+fq4p5	4096	3072	10	1.0e-05	99	15 of 24	3.6e-07	2.4e-07	0 of 15744
+fq4p5	4608	3072	16	1.0e-05	99	15 of 24	3.6e-07	2.4e-07	0 of 15744
+fq4p5	9216	3072	16	1.0e-05	99	15 of 24	3.6e-07	2.4e-07	0 of 15744
+fq4p5	12288	3072	2	1.0e-05	99	15 of 24	3.6e-07	2.4e-07	0 of 15744
+fq5	256	3072	4	2.7e-06	97	17 of 24	3.1e-07	2.3e-07	0 of 10368
+fq5	768	3072	6	2.8e-06	99	15 of 24	3.3e-07	2.2e-07	0 of 11904
+fq5	3072	768	6	1.2e-06	96	5 of 6	3.3e-07	2.3e-07	0 of 8832
+fq5	3072	1536	8	1.9e-06	98	7 of 12	3.6e-07	2.6e-07	0 of 11136
+fq5	3072	4096	16	3.1e-06	99	18 of 32	3.5e-07	2.4e-07	0 of 18816
+fq5	4096	3072	16	3.1e-06	99	15 of 24	3.4e-07	2.4e-07	0 of 15744
+fq5p5	256	3072	8	3.7e-06	99	15 of 24	3.4e-07	2.3e-07	0 of 10368
+fq5p5	768	3072	8	2.2e-06	99	19 of 24	3.4e-07	2.4e-07	0 of 11904
+fq5p5	3072	768	8	8.0e-07	95	4 of 6	3.1e-07	2.3e-07	0 of 8832
+fq5p5	3072	1536	8	2.5e-06	99	9 of 12	3.7e-07	2.5e-07	0 of 11136
+fq5p5	3072	4096	2	5.0e-06	99	18 of 32	3.4e-07	2.4e-07	0 of 18816
+fq5p5	4096	3072	4	3.3e-06	98	20 of 24	3.5e-07	2.5e-07	0 of 15744
+fq6	768	3072	14	4.1e-06	99	14 of 24	3.8e-07	2.6e-07	0 of 11904
+fq6	3072	768	14	3.1e-06	99	3 of 6	3.8e-07	2.7e-07	0 of 8832
+fq6	3072	1536	8	2.1e-06	98	9 of 12	3.6e-07	2.6e-07	0 of 11136
+fq6	3072	4096	2	2.2e-06	98	21 of 32	4.0e-07	2.8e-07	0 of 18816
+fq6	262144	3072	1	7.0e-06	99	20 of 24	3.8e-07	2.6e-07	0 of 15744
+PASSED
+
+$ check.sh --decoder
+ok: load
+ok: built fitq37.main -> fitq37
+ok: built decode.main -> decode-run
+seed 7, 13 tokens, fitq_compat for 1: the same 37920 words. 1078 launches, rotated inputs from 2^-22 to below 2^4 and 0 zeros
+seed 7, 13 tokens, fitq_compat for 2: the same 37920 words. 1078 launches, rotated inputs from 2^-22 to below 2^4 and 0 zeros
+seed 7, 13 tokens, fitq for 1: 36503 words differ, relative L2 2.8e-06
+seed 7, 80 tokens, fitq_compat for 1: the same 56448 words. 6566 launches, rotated inputs from 2^-19 to below 2^4 and 0 zeros
+seed 7, 80 tokens, fitq_compat for 2: the same 56448 words. 6566 launches, rotated inputs from 2^-19 to below 2^4 and 0 zeros
+seed 7, 80 tokens, fitq for 1: 53580 words differ, relative L2 2.0e-06
+seed 1, 10 tokens, fitq_compat for 1: the same 36544 words. 828 launches, rotated inputs from 2^-14 to below 2^4 and 0 zeros
+seed 1, 10 tokens, fitq_compat for 2: the same 36544 words. 828 launches, rotated inputs from 2^-14 to below 2^4 and 0 zeros
+seed 1, 10 tokens, fitq for 1: 35242 words differ, relative L2 2.0e-06
+seed 1, 80 tokens, fitq_compat for 1: the same 56448 words. 6566 launches, rotated inputs from 2^-18 to below 2^4 and 0 zeros
+seed 1, 80 tokens, fitq_compat for 2: the same 56448 words. 6566 launches, rotated inputs from 2^-18 to below 2^4 and 0 zeros
+seed 1, 80 tokens, fitq for 1: 53875 words differ, relative L2 2.6e-06
+seed 23, 14 tokens, fitq_compat for 1: the same 37696 words. 1156 launches, rotated inputs from 2^-17 to below 2^4 and 0 zeros
+seed 23, 14 tokens, fitq_compat for 2: the same 37696 words. 1156 launches, rotated inputs from 2^-17 to below 2^4 and 0 zeros
+seed 23, 14 tokens, fitq for 1: 36412 words differ, relative L2 3.7e-06
+seed 23, 80 tokens, fitq_compat for 1: the same 56448 words. 6566 launches, rotated inputs from 2^-20 to below 2^4 and 0 zeros
+seed 23, 80 tokens, fitq_compat for 2: the same 56448 words. 6566 launches, rotated inputs from 2^-20 to below 2^4 and 0 zeros
+seed 23, 80 tokens, fitq for 1: 53658 words differ, relative L2 2.1e-06
+with the kernels of this folder the engine writes its own bytes, 281504 words for one vector and as many for two
+PASSED
+
+$ check.sh --published
+ok: load
+ok: built fitq37.main -> fitq37
+the original engine: 33812480 bytes, SHA-256 4fe7312660d05bcfbf96b0ad6030a9b929770a88c623a008c35eeb8f64b476ea
+fitq_compat for 1: SHA-256 4fe7312660d05bcfbf96b0ad6030a9b929770a88c623a008c35eeb8f64b476ea. 5266 launches, rotated inputs from 2^-21 to below 2^4 and 0 zeros
+fitq_compat for 2: SHA-256 4fe7312660d05bcfbf96b0ad6030a9b929770a88c623a008c35eeb8f64b476ea. 5266 launches, rotated inputs from 2^-21 to below 2^4 and 0 zeros
+fitq for 1: SHA-256 f963249b02a3351cdb9e44fd4b786418ae16760450f362afa5698218cc273e2c. 5266 launches, rotated inputs from 2^-23 to below 2^4 and 0 zeros
+  scores after run 1: distance 0.000171917, best token 224719 and 224719, best 20 the same
+  scores after run 2: distance 0.000157143, best token 38729 and 38729, best 20 the same
+  layer 25 state: distance 0.00010701 exceeds the limit
+  layer 26 state: distance 0.000112863 exceeds the limit
+  layer 28 state: distance 0.000115359 exceeds the limit
+  layer 29 state: distance 0.000129841 exceeds the limit
+  layer 30 state: distance 0.000130079 exceeds the limit
+  layer 31 state: distance 0.000132626 exceeds the limit
+  layer 33 state: distance 0.000141386 exceeds the limit
+  layer 34 state: distance 0.000149334 exceeds the limit
+  layer 34 filter: distance 0.000105767 exceeds the limit
+  layer 35 state: distance 0.000165355 exceeds the limit
+  layer 35 filter: distance 0.000117047 exceeds the limit
+  layer 36 keys: distance 0.000112247 exceeds the limit
+  layer 36 values: distance 0.000121017 exceeds the limit
+  layer 36 index: distance 0.000120283 exceeds the limit
+  layer 37 state: distance 0.000166051 exceeds the limit
+  layer 37 filter: distance 0.000118564 exceeds the limit
+  layer 38 state: distance 0.000199342 exceeds the limit
+  layer 38 filter: distance 0.000135307 exceeds the limit
+  layer 39 state: distance 0.000195707 exceeds the limit
+  layer 39 filter: distance 0.000133838 exceeds the limit
+  largest distance in scores: 0.000171917 (scores after run 1)
+  largest distance in state: 0.000199342 (layer 38 state)
+  largest distance in filter: 0.000135307 (layer 38 filter)
+  largest distance in keys: 0.000112247 (layer 36 keys)
+  largest distance in values: 0.000121017 (layer 36 values)
+  largest distance in index: 0.000120283 (layer 36 index)
+with the kernels of this folder the engine writes its own bytes at the published size
+PASSED
+
+$ CUDA_BIN=... check.sh --renew     # nvdisasm and cuobjdump 11.4, and programs.tsv stays the same
+NVIDIA's nvdisasm and cuobjdump read all 20 kernels as decode.py does
+
+$ check.sh --engine
+blood check: ok, blood lint: nothing new in execute and planner
+tests (release): 35 of 35 passed
+PASSED
+ok: check
+ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0
+slowest tests 3:
+  80170 ms  drm_ffi.the first trouble with pairs is the last call for both dies, no answer
+  79054 ms  drm_ffi.the first trouble with pairs is the last call for both dies, no device
+  73513 ms  drm_ffi.the first trouble with pairs is the last call for both dies, refused
+PASSED
+
+909bc8b5ef704aee16c8b6c4c5c275af399d9999f0d35e50dadc6112eacca0a7  check.sh
+e7aefa24658931c33734b3243f421cbec00a70196f2f79c29273381df16b7172  compiler.patch
+95340fc987b2c86c6589d16c5f462674434af3cfcbf2ce6ebd48b1947f0fae70  cpu.cc
+28a0a6805d85fdeef2f82ab4b1b6c63a1dff395839da6b2df2f996412d4aee2a  decoder.cc
+bb7239577d5f748ada701debe8d39e4b4ca693eb40c20714ea2a770467709f7e  decoder.py
+2ca4265b8581f671f229d061dea316c709890f30f7714c0e693e98b0f1616432  engine.patch
+ac347671ae2fe6e409a50cbb22873998383c2ff6c539e761ceaf2983c44cec08  fp64.cu
+34bb65dc07e3a8bac9cc4e125944cf8550b154eeb68908b34ca71b5b2e618703  fp64.py
+0275d5988c3c49920853f2345b305a7513bbb85388d4d51eaa3763ad7b44119c  fp64.tsv
+82975b24474b86bb24be0e8ae731f9ff18f066e5255dacd7e8dd20b57b9a571f  interpreter.patch
+5a95d4545682a7b764bd58772278a640310d942961dbb4719276ec1e355b48eb  parity.py
+a91fb0992e548b97893222d9ddf08b85096dbf941d8a47d3fb2b3a6d69d9e67b  programs.tsv

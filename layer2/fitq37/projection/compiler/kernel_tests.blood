@@ -1,0 +1,119 @@
+namespace fitq37
+
+test "every kernel builds, the same twice" {
+    for k in ALL {
+        let a = build(k)?
+        assert a.count > 100
+        assert a.words == build(k)?.words
+        assert a.words.len() % 8 == 0
+        assert a.registers <= 63
+        assert (try kernel(k.name())) is .Ok(_)
+        // No instruction that this compiler wrote sits in the place of a control word.
+        for n in 0..(a.words.len() / 8) { assert a.words[8 * n] >> 58 == 2 || 8 * n > a.count + a.count / 7 }
+    }
+    for name in ["", "fitq_project_fq3", "fitq_project_fq1p", "fitq_project_fq55", "fitq_project", "FITQ_INPUT", "fitq_input "] {
+        assert (try kernel(name)) is .Err(Refused.Name)
+    }
+}
+
+// Scheduling moves instructions and adds idle ones, and does nothing else.
+test "scheduling keeps every instruction" {
+    for vectors in 1u64..=2 { for k in ALL { for b in source(k, vectors).blocks {
+        let after = [i for i in arrange(b, if vectors > 1 { REACH_FUSED } else { REACH }) if i.op != .Idle]
+        assert after.len() == b.len()
+        let taken: Vec<bool> = Vec.filled(b.len(), false)
+        for i in after {
+            let found = false
+            for n in 0..b.len() { if !found && !taken[n] && b[n] == i {
+                taken[n] = true
+                found = true
+            } }
+            assert found
+        }
+    } } }
+}
+
+/// The registers for `n` values that are all alive at once.
+fn wide(n: u64, apart: bool) -> u64 fails { Refused } {
+    let block = [Inst { op: .MovImm, d: VIRTUAL + 4 * k, imm: k } for k in 0..(n + 1)]
+    let sum = VIRTUAL + 4 * n
+    for k in 0..n { block.push(Inst { op: .Add, d: sum, a: sum, b: VIRTUAL + 4 * k }) }
+    block.push(Inst { op: .Exit })
+    let blocks: Vec<Vec<Inst>> = [block]
+    place_values(mut blocks, n + 1, apart)?
+}
+
+test "too many values are refused" {
+    for apart in [false, true] {
+        assert wide(200, apart)? > 200
+        assert (try wide(300, apart)) is .Err(Refused.Registers)
+    }
+}
+
+test "what an instruction reads lies in different banks" {
+    // Each part of the first value is added to each part of the two others. So those belong in the banks that the first one
+    // leaves, and what lies between them stays empty.
+    let block: Vec<Inst> = []
+    for v in 0u64..3 { for r in 0..4 { block.push(Inst { op: .MovImm, d: VIRTUAL + 4 * v + r }) } }
+    for v in 1u64..3 { for n in 0..16 {
+        let sum = VIRTUAL + 4 * v + n / 4
+        block.push(Inst { op: .FAdd, d: sum, a: sum, b: VIRTUAL + n % 4 })
+    } }
+    block.push(Inst { op: .Exit })
+    for (apart, registers) in [(false, 16u64), (true, 20)] {
+        let blocks: Vec<Vec<Inst>> = [block.clone()]
+        assert place_values(mut blocks, 3, apart)? == registers
+        assert blocks[0].any({ i => i.op == .FAdd && bank(i.a) == bank(i.b) }) == !apart
+    }
+    for (reg, its) in [(0u64, 0u64), (2, 0), (1, 1), (3, 1), (4, 2), (6, 2), (5, 3), (7, 3), (8, 0), (253, 3)] { assert bank(reg) == its }
+}
+
+/// Two instructions that depend on each other, at the shortest distance the card may see.
+fn apart(first: Inst, second: Inst) -> u64 fails { Refused } {
+    let w = waits([[Inst { op: .MovBank, d: 1, imm: 0x44 }, first, second, Inst { op: .Exit }]])?
+    w[0][1]
+}
+
+test "waits cover each kind of dependency" {
+    let add = Inst { op: .Add, d: 5, a: 2, b: 3 }
+    assert apart(add, Inst { op: .Add, d: 6, a: 2, b: 3 })? == 1
+    assert apart(add, Inst { op: .Add, d: 6, a: 5, b: 3 })? == 10
+    assert apart(add, Inst { op: .Add, d: 5, a: 2, b: 3 })? == 10
+    assert apart(add, Inst { op: .Add, d: 2, a: 7, b: 3 })? == 1
+    assert apart(Inst { op: .TestNe, a: 2, b: 3, p: 1 }, Inst { op: .MovReg, d: 9, b: 8, when: 1 })? == 14
+    assert apart(Inst { op: .AddCarry, d: 5, a: 2, b: 3 }, Inst { op: .AddHigh, d: 6, a: 2, b: 3 })? == 14
+    let swap = Inst { op: .Swap, d: 5, a: 4, imm: 1 }
+    assert apart(swap, Inst { op: .FAdd, d: 6, a: 5, b: 4 })? == 26
+    assert apart(swap, Inst { op: .FAdd, d: 4, a: 2, b: 3 })? == 25
+    let fetch = Inst { op: .Fetch, d: 5, a: 4, b: 3 }
+    assert apart(fetch, Inst { op: .FAdd, d: 6, a: 5, b: 4 })? == 26
+    assert apart(fetch, Inst { op: .FAdd, d: 3, a: 2, b: 7 })? == 25
+    // The last word of a load, and the upper half of an address.
+    let load = Inst { op: .Load128, d: 8, a: 2 }
+    assert apart(load, Inst { op: .Add, d: 3, a: 12, b: 13 })? == 25
+    // Nothing stands between this load and its reader, and one wait is too short.
+    assert (try apart(load, Inst { op: .Add, d: 6, a: 11, b: 13 })) is .Err(Refused.Wait { .. })
+    assert apart(Inst { op: .Load32, d: 8, a: 2 }, Inst { op: .Add, d: 6, a: 12, b: 11 })? == 1
+    let pair = Inst { op: .Load64, d: 8, a: 2 }
+    assert apart(pair, Inst { op: .Add, d: 3, a: 12, b: 13 })? == 25
+    assert (try apart(pair, Inst { op: .Add, d: 6, a: 9, b: 13 })) is .Err(Refused.Wait { .. })
+    assert apart(pair, Inst { op: .Add, d: 6, a: 10, b: 13 })? == 1
+}
+
+// What a turn of a loop leaves under way is waited for at its start.
+test "waits go round a loop" {
+    let blocks: Vec<Vec<Inst>> = [
+        [Inst { op: .MovBank, d: 1, imm: 0x44 }, Inst { op: .MovImm, d: 5, imm: 9 }],
+        [
+            Inst { op: .FMul, d: 6, a: 7, b: 8 }, Inst { op: .Swap, d: 7, a: 9, imm: 1 },
+            Inst { op: .TestNe, a: 5, b: 255, p: 0 }, Inst { op: .Branch, imm: 1, when: 0 },
+        ],
+        [Inst { op: .Exit }],
+    ]
+    let w = waits(blocks)?
+    assert w.len() == 3
+    // From the exchange over the branch to the multiplication.
+    assert w[1][1] + w[1][2] + w[1][3] >= 26
+    assert w[1][2] == 14
+    assert w[0][1] >= INTO_LOOP
+}

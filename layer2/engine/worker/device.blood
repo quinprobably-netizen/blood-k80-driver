@@ -1,0 +1,280 @@
+namespace drm_ffi
+
+// A context, one memory owner, and the launch workspaces of each die.
+// No operation may follow a failure, even on the other die. The CLI exits
+// with the mappings intact. A fresh process gets a new VM and new fences.
+@derive(Copy, Show)
+priv enum Stop {
+    WrongCard(u64, queue.Facts)
+    Driver(queue.Trouble)
+    Bank(resident.Error)
+    Launch(execute.Error)
+    // With both dies at work, which of them it was.
+    Die(u64, execute.Error)
+    Invalid(Invalid)
+    Copy
+    Lost
+}
+
+priv fn absent() -> buffers.Mapping {
+    buffers.Mapping {
+        at: 0, buffer: queue.Buffer { handle: 0, window: 0, bytes: 0, name: 0, place: .System }
+    }
+}
+
+// The slots of a launch that the die keeps: x, y, scratch, code, bank,
+// descriptor, commands and fences. The weights in front of them change.
+priv const WEIGHTS: u64 = 5
+priv const X: u64 = 5
+priv const SCRATCH: u64 = 7
+priv const STACK: u64 = 14
+
+struct Die {
+    card: queue.Nouveau
+    bank: resident.Bank
+    // Between two stages nothing in it is in use.
+    work: Vec<buffers.Mapping>
+    // The same again, for a launch that is written while the one in `work`
+    // runs, and the other way round. Only the stack is shared: a die has one
+    // launch at a time. Empty if nobody asked for it.
+    spare: Vec<buffers.Mapping>
+    next: u64
+}
+
+struct Board {
+    dies: Vec<Die>
+    // Code does not depend on addresses, so both dies use the same.
+    cache: execute.Cache
+    lost: bool
+    // Whether two calls for one matrix may share a launch. See pairs.blood.
+    fused: bool = false
+    // Kernel rounding order and CPU replay oracle order, fixed when the board opens.
+    order: fitq37.Order = .Card
+}
+
+priv fn workspace(mut bank: resident.Bank, rows: u64, inputs: u64, stack: buffers.Mapping)
+    -> Vec<buffers.Mapping> needs { queue.Kernel } fails { Stop } {
+    let work: Vec<buffers.Mapping> = [absent() for _ in 0..WEIGHTS]
+    for i in WEIGHTS..execute.SLOTS {
+        if i == STACK {
+            work.push(stack)
+            continue
+        }
+        let bytes: u64 = match i {
+            5 => inputs * 4
+            6 => (rows + 128) * 4
+            7 => (inputs + 128) * 4
+            8 | 11 => 0x20000
+            _ => queue.PAGE
+        }
+        work.push(bank.allocate(bytes, .System) catch { why => fail .Bank(why) })
+    }
+    work
+}
+
+/// What goes to the memory of the cards beside the stacks. Nothing, unless somebody asks for it.
+@derive(Copy)
+struct Video {
+    /// The packed streams of all matrices. What goes with them stays in system memory.
+    weights: bool = false
+    /// Bytes on die 0 that the caller will allocate there afterwards, as the kernel rounds them.
+    kv: u64 = 0
+    /// Who fills that memory and reads it back: the card's copy engine, or else the CPU through a window on the card. Copies take
+    /// 2,101,248 bytes of system memory on each die that has something of the above. If one of them has no copy engine for us, the
+    /// worker stops. It does not change to the other way by itself.
+    copies: bool = false
+}
+
+fn Video.asked(v: Video) -> bool { v.weights || v.kv > 0 }
+
+/// Whether anything of it is for this die.
+priv fn Video.on(v: Video, side: u64) -> bool { v.weights || side == 0 && v.kv > 0 }
+
+/// What a board has to have room for. `rows` and `inputs` are the largest of any slab.
+@derive(Copy)
+priv struct Room { dies: u64, workspaces: u64, rows: u64, inputs: u64, video: Video = Video {}, order: fitq37.Order = .Card }
+
+/// The most that a die may have of either memory, or of both together if nobody asked for more of the card than its stack.
+priv const MOST: u64 = 11 << 30
+/// System memory of a die whose streams are on the card. The published index takes 444,657,664 bytes of scales, signs and masks.
+priv const BESIDE: u64 = 512 << 20
+/// System memory for what is allocated after the weights were admitted. On die 0 that is 2,232,320 bytes for math, 401,408 for the
+/// second vector of fused launches and 4,202,496 for picked rows of the cache.
+priv const LATER: u64 = 8 << 20
+/// Memory of the card that we leave alone. The driver has page tables and channels there, and counts neither.
+priv const SPARE: u64 = 64 << 20
+
+/// The owner of a die's memory. nouveau would take more than the card has and move other buffers out, so the limit has to be ours.
+priv fn owner(card: queue.Nouveau, video: Video, side: u64) -> resident.Bank needs { queue.Kernel } fails { Stop } {
+    if !video.asked() { return resident.Bank.new(card, MOST, side + 1) }
+    let there = card.video() catch { why => fail .Driver(why) }
+    let free = if there.all > there.used { there.all - there.used } else { 0 }
+    let bank = resident.Bank.with_limits(card, resident.Limits {
+        system: if video.weights { BESIDE } else { MOST }
+        video: std.num.min(MOST, if free > SPARE { free - SPARE } else { 0 })
+    }, side + 1)
+    // Before all other memory, and long before `admit` counts what is left for the weights.
+    if video.copies && video.on(side) { bank.start_copies() catch { why => fail .Bank(why) } }
+    bank
+}
+
+fn Board.open(room: Room) -> Board needs { queue.Kernel } fails { Stop } {
+    let cards: Vec<queue.Nouveau> = []
+    let count = room.dies
+    for side in 0..count {
+        let card = queue.Nouveau.open_on(side) catch { why => fail .Driver(why) }
+        let facts = card.facts() catch { why => fail .Driver(why) }
+        if facts.vendor != 0x10de || facts.device != 0x102d || facts.chipset != 0xf2 || facts.units != 13 {
+            fail .WrongCard(side, facts)
+        }
+        cards.push(card)
+    }
+    let dies: Vec<Die> = []
+    for side in 0..count {
+        let card = cards[side]
+        card.start() catch { why => fail .Driver(why) }
+        let bank = owner(card, room.video, side)?
+        let stack = bank.allocate(execute.stack_bytes(), .Video) catch { why => fail .Bank(why) }
+        let work = workspace(mut bank, room.rows, room.inputs, stack)?
+        let spare: Vec<buffers.Mapping> = if room.workspaces > 1 { workspace(mut bank, room.rows, room.inputs, stack)? } else { [] }
+        dies.push(Die { card, bank: move bank, work: move work, spare: move spare, next: 1 })
+    }
+    Board { dies: move dies, cache: execute.Cache.new(), lost: false, order: room.order }
+}
+
+fn Board.poison(mut b: Board) {
+    if b.lost { return }
+    b.lost = true
+    for die in mut b.dies { die.bank.poison() }
+}
+
+fn Board.finish(mut b: Board) needs { queue.Kernel } fails { Stop } {
+    if b.lost { fail .Lost }
+    b.lost = true
+    for i in 0..b.dies.len() {
+        b.dies[i].bank.close() catch { why => fail .Bank(why) }
+        b.dies[i].card.close() catch { why => fail .Driver(why) }
+    }
+}
+
+/// Weights of one role, 0 for the streams to 4 for the mask, whole and read back.
+fn Die.put(mut die: Die, role: u64, bytes: [u8]) -> buffers.Mapping needs { queue.Kernel } fails { Stop } {
+    if bytes.is_empty() { return absent() }
+    let load = die.bank.begin_weight(role, bytes.len()) catch { why => fail .Bank(why) }
+    die.bank.append(load, bytes) catch { why => fail .Bank(why) }
+    die.bank.commit(load) catch { why => fail .Bank(why) }
+}
+
+fn Die.load_part(mut die: Die, p: Part, data: [u8]) -> Vec<buffers.Mapping> needs { queue.Kernel } fails { Stop } {
+    let weights: Vec<buffers.Mapping> = []
+    for i in 0u64..5 {
+        let at = p.from[i]
+        weights.push(die.put(i, data[at..at+p.size[i]])?)
+    }
+    weights
+}
+
+/// The slots of a launch with these weights, if the bank stands by them.
+priv fn Die.slots(mut die: Die, lane: u64, weights: [buffers.Mapping]) -> Vec<buffers.Mapping> fails { Stop } {
+    if weights.len() != WEIGHTS || die.next >= std.u32.MAX.to_u64() { fail .Lost }
+    let count: u64 = if weights[4].at == 0 { 4 } else { 5 }
+    die.bank.ready(weights[..count]) catch { why => fail .Bank(why) }
+    let slots = weights.to_vec()
+    for m in (if lane == 0 { die.work.view_of() } else { die.spare.view_of() })[WEIGHTS..] { slots.push(m) }
+    slots
+}
+
+/// Both inputs one behind the other, written and read back.
+priv fn Die.send(die: Die, to: buffers.Mapping, x: [u8], twin: [u8]) needs { queue.Kernel } fails { Stop } {
+    let all = std.bytes.Bytes.with_capacity(x.len() + twin.len())
+    all.push_bytes(x)
+    all.push_bytes(twin)
+    die.card.write(to.buffer, 0, all.view_of()) catch { why => fail .Driver(why) }
+    let got = die.card.read(to.buffer, 0, all.len()) catch { why => fail .Driver(why) }
+    if got.view_of() != all.view_of() { fail .Copy }
+}
+
+/// The first of two numbers for fences that this die has not had yet.
+priv fn Die.numbers(mut die: Die) -> u32 {
+    let seq = die.next.to_u32()
+    die.next += 2
+    seq
+}
+
+/// Everything that a launch reads, written and read back, and no EXEC. Another
+/// launch of this die may be under way, in its other workspace: `lane` 0 is
+/// `work`, 1 is `spare`. `twin` is a second input for the same weights, or
+/// empty. Then y has a vector for each. `sent` says that both lie there already.
+fn Die.stage(mut die: Die, mut cache: execute.Cache, lane: u64, name: str, rows: u64, x: [u8], twin: [u8], sent: bool, weights: [buffers.Mapping], order: fitq37.Order = .Card)
+    -> execute.Flight needs { queue.Kernel } fails { Stop } {
+    if x.len() % 4 != 0 { fail .Lost }
+    let slots = die.slots(lane, weights)?
+    if !twin.is_empty() && twin.len() != x.len() || x.len() + twin.len() > slots[X].buffer.bytes { fail .Invalid(.Length) }
+    if !sent { die.send(slots[X], x, twin)? }
+    let seq = die.numbers()
+    if twin.is_empty() {
+        return execute.stage(mut cache, die.card, name, rows, x.len()/4, slots, seq, PATIENCE, order) catch { why => fail .Launch(why) }
+    }
+    execute.stage_pair(mut cache, die.card, name, rows, x.len()/4, slots, seq, PATIENCE, order) catch { why => fail .Launch(why) }
+}
+
+/// The same without the input transform, which the host has done. Either input
+/// is what the scratch has to hold for it, 128 words more than the matrix has
+/// inputs. It goes there and nothing goes to x.
+fn Die.stage_turned(mut die: Die, mut cache: execute.Cache, lane: u64, name: str, rows: u64, x: [u8], twin: [u8], sent: bool, weights: [buffers.Mapping], order: fitq37.Order = .Card)
+    -> execute.Flight needs { queue.Kernel } fails { Stop } {
+    let slots = die.slots(lane, weights)?
+    if x.len() % 4 != 0 || x.len() <= 4 * 128 || !twin.is_empty() && twin.len() != x.len() { fail .Invalid(.Length) }
+    if x.len() + twin.len() > slots[SCRATCH].buffer.bytes { fail .Invalid(.Length) }
+    if !sent { die.send(slots[SCRATCH], x, twin)? }
+    let seq = die.numbers()
+    let vectors: u64 = if twin.is_empty() { 1 } else { 2 }
+    execute.stage_turned(mut cache, die.card, name, rows, x.len()/4 - 128, vectors, slots, seq, PATIENCE, order) catch { why => fail .Launch(why) }
+}
+
+/// One launch pair from beginning to end. The die is idle again when it returns.
+fn Die.project(mut die: Die, mut cache: execute.Cache, name: str, rows: u64, x: [u8], weights: [buffers.Mapping])
+    -> Vec<u8> needs { queue.Kernel } fails { Stop } {
+    let f = die.stage(mut cache, 0, name, rows, x, [], false, weights)?
+    f.begin() catch { why => fail .Launch(why) }
+    loop {
+        match (f.poll() catch { why => fail .Launch(why) }) {
+            .Done => break
+            .Moved => {}
+            .Waiting => queue.Kernel.sleep()
+        }
+    }
+    execute.Flight.finish(move f) catch { why => fail .Launch(why) }
+}
+
+priv fn diagnose(mut board: Board, name: str, req: Request, data: [u8]) -> Vec<u8> needs { queue.Kernel } fails { Stop } {
+    let weights: Vec<Vec<buffers.Mapping>> = []
+    for side in 0..req.parts.len() {
+        weights.push(board.dies[side].load_part(req.parts[side], data)?)
+    }
+    let out: Vec<u8> = Vec.with_capacity(req.bytes)
+    for frame in 0..req.frames {
+        let at = req.x + frame * req.inputs * 4
+        let x = data[at..at + req.inputs * 4]
+        for side in 0..req.parts.len() {
+            let part = req.parts[side]
+            let y = board.dies[side].project(mut board.cache, name, part.rows, x, weights[side].view_of())?
+            compare(name, part, data, x, y.view_of()) catch { why => fail .Invalid(why) }
+            out.append_move(move y)
+        }
+    }
+    out
+}
+
+priv fn project_all(name: str, req: Request, data: [u8]) -> Vec<u8> needs { queue.Kernel } fails { Stop } {
+    let rows = req.parts[0].rows
+    for p in req.parts { if p.rows > rows { rows = p.rows } }
+    // One launch after the other, so one workspace will do.
+    let board = Board.open(Room { dies: req.parts.len(), workspaces: 1, rows, inputs: req.inputs })?
+    let output = diagnose(mut board, name, req, data) catch { why => {
+        board.poison()
+        fail why
+    } }
+    board.finish()?
+    output
+}

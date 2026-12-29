@@ -1,0 +1,152 @@
+namespace drm_ffi
+
+// Native render node worker. See probes/README.md for persistent and dual-die modes.
+//   drm_ffi ask DEVICE                                  what the driver says about the card. Four questions, nothing else
+//   drm_ffi run DEVICE KERNEL LANES --on-the-spare-k80  the output in hex
+//   drm_ffi verify DEVICE KERNEL --on-the-spare-k80     one fixed 256-lane Camp 2 vector, checked after close
+// DEVICE is a render node, best as /dev/dri/by-path/pci-...-render. KERNEL is dequant, offset, unsigned_weight or
+// unsigned_offset, LANES from 1 to 1024. nouveau-gk210/PATCH_SPEC.md says what has to be true before `run` is allowed.
+// Exit status 0 on success, 1 if nothing was published, 2 for a refusal, 3 if a call into the kernel did not come back. After 3
+// the process may not end, because its last call is still in the kernel.
+pub fn main() -> u8 {
+    provide { std.sys.Host, DrmWorker } { start(std.os.args().view_of()) }
+}
+
+priv fn start(args: [str]) -> u8 needs { std.sys.Stdio, DrmWorker } {
+    if args.len() == 6 && args[0] == "exchange" && args[5] == "--on-the-spare-k80" && args[1] != args[2] &&
+        bounded(args[4], 64) && edge_name(args[3]) is .Some(edge) {
+        return provide { LinuxKernel(args[1].clone(), CALL_LIMIT_MS, .Some(args[2].clone())) } {
+            exchange_cli(edge, std.num.parse_u64(args[4]) ?? 0)
+        }
+    }
+    if args.len() == 6 && args[0] == "pair" && args[5] == "--on-the-spare-k80" && args[1] != args[2] &&
+        bounded(args[4], 1024) && submission.camp2(args[3]).is_some() {
+        return provide { LinuxKernel(args[1].clone(), CALL_LIMIT_MS, .Some(args[2].clone())) } {
+            batch_cli(.Both, args[3], 640, std.num.parse_u64(args[4]) ?? 0)
+        }
+    }
+    if args.len() == 6 && args[0] == "batch" && args[5] == "--on-the-spare-k80" &&
+        bounded(args[3], 1024) && bounded(args[4], 1024) && submission.camp2(args[2]).is_some() {
+        return provide { LinuxKernel(args[1].clone(), CALL_LIMIT_MS, .None) } {
+            batch_cli(.Single, args[2], std.num.parse_u64(args[3]) ?? 0, std.num.parse_u64(args[4]) ?? 0)
+        }
+    }
+    if args.len() == 6 && (args[0] == "probe" || args[0] == "contexts") && args[5] == "--on-the-spare-k80" &&
+        bounded(args[3], 1024) && bounded(args[4], 100000) && submission.camp2(args[2]).is_some() {
+        let route: Route = if args[0] == "probe" { .Single } else { .SameDie }
+        return provide { LinuxKernel(args[1].clone(), CALL_LIMIT_MS, .None) } {
+            probe_cli(route, args[2], std.num.parse_u64(args[3]) ?? 0, std.num.parse_u64(args[4]) ?? 0)
+        }
+    }
+    if args.len() == 7 && args[0] == "dual" && args[6] == "--on-the-spare-k80" && args[1] != args[2] &&
+        bounded(args[4], 1024) && bounded(args[5], 100000) && submission.camp2(args[3]).is_some() {
+        return provide { LinuxKernel(args[1].clone(), CALL_LIMIT_MS, .Some(args[2].clone())) } {
+            probe_cli(.Both, args[3], std.num.parse_u64(args[4]) ?? 0, std.num.parse_u64(args[5]) ?? 0)
+        }
+    }
+    if args.len() == 2 && args[0] == "ask" {
+        return provide { LinuxKernel(args[1].clone(), CALL_LIMIT_MS, .None) } { ask() }
+    }
+    if args.len() == 4 && args[0] == "verify" && args[3] == "--on-the-spare-k80" {
+        if submission.camp2(args[2]) is .Some(request) {
+            return provide { LinuxKernel(args[1].clone(), CALL_LIMIT_MS, .None) } { verify(args[2], move request) }
+        }
+    }
+    if args.len() == 5 && args[0] == "run" && args[4] == "--on-the-spare-k80" {
+        let lanes = std.num.parse_u64(args[3]) ?? 0
+        if "$lanes" == args[3] && submission.fixture(args[2], lanes) is .Some(request) {
+            return provide { LinuxKernel(args[1].clone(), CALL_LIMIT_MS, .None) } { run(move request) }
+        }
+    }
+    std.sys.Stdio.eprintln("refused: expected ask, run, verify, probe, contexts, dual, batch, pair or exchange (see probes/README.md)")
+    2
+}
+
+/// The status after a failure.
+priv fn stuck() -> u8 needs { DrmWorker } { if DrmWorker.quarantined() != 0 { 3 } else { 1 } }
+
+priv fn ask() -> u8 needs { std.sys.Stdio, queue.Kernel, DrmWorker } {
+    let got = try {
+        let n = queue.Nouveau.open()?
+        let facts = n.facts()?
+        n.leave()?
+        facts
+    }
+    match got {
+        .Ok(f) => say("vendor 0x${hex(f.vendor)}, device 0x${hex(f.device)}, chipset 0x${hex(f.chipset)}, ${f.units} shader units")
+        .Err(why) => {
+            std.sys.Stdio.eprintln("no answer: $why")
+            stuck()
+        }
+    }
+}
+
+/// Replay the exact inputs of camp2/probe/pointwise.blood. Only publish a digest
+/// after comparison and a clean teardown. Keep 'run' for raw diagnostic output.
+priv fn verify(kernel: str, move r: submission.Request) -> u8 needs { std.sys.Stdio, queue.Kernel, DrmWorker } {
+    let expected = submission.expected(kernel, r)
+    let host = submission.Host.new()
+    let s = queue.Session.probe(PATIENCE)
+    let got = try {
+        s.open(mut host, 0, 1)?
+        let output = s.run(mut host, move r)?
+        s.close(mut host)?
+        output
+    }
+    match got {
+        .Err(why) => {
+            std.sys.Stdio.eprintln("verification failed: $why")
+            stuck()
+        }
+        .Ok(out) => {
+            if out.bytes.len() != 1024 || expected.len() != 1024 {
+                std.sys.Stdio.eprintln("wrong result length")
+                return 1
+            }
+            for j in 0..1024 {
+                if out.bytes[j] != expected[j] {
+                    std.sys.Stdio.eprintln("wrong output at lane ${j/4}")
+                    return 1
+                }
+            }
+            let hash = std.crypto.Sha256.new()
+            hash.update(out.bytes.view_of())
+            let sum: [u8; 32] = [0; 32]
+            hash.finish_into(mut sum)
+            say("$kernel 256 ${std.enc.hex_str(sum)}")
+        }
+    }
+}
+
+priv fn run(move request: submission.Request) -> u8 needs { std.sys.Stdio, queue.Kernel, DrmWorker } {
+    let host = submission.Host.new()
+    let s = queue.Session.probe(PATIENCE)
+    let got = try {
+        s.open(mut host, 0, 1)?
+        let out = s.run(mut host, move request)?
+        s.close(mut host)?
+        out
+    }
+    match got {
+        .Ok(o) => {
+            let out = std.bytes.Bytes.new()
+            for byte in o.bytes { out.push_hex(byte.to_u64(), 2, .Lower) }
+            say(out.to_str() ?? "")
+        }
+        .Err(why) => {
+            std.sys.Stdio.eprintln("nothing published: $why")
+            stuck()
+        }
+    }
+}
+
+priv fn hex(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(n, 1, .Lower)
+    out.to_str() ?? ""
+}
+
+priv fn say(line: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) catch { std.sys.IoError { .. } => return 1 }
+    0
+}

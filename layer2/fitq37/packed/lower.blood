@@ -1,0 +1,322 @@
+/// Compiler lowering from typed `KernelKind` specifications to GK210 (sm_37) instruction graphs.
+///
+/// Register budgets are exact multiples of 8 (16 regs for packed2_*, 32 regs for fq2_*/fq4_*),
+/// R1 is preserved as the ABI stack pointer, all 64-bit address pairs are even-aligned, all
+/// 128-bit vector loads/stores are 4-aligned, zero BFE instructions are emitted, and FFMA
+/// source operands avoid same-bank register clashes ({0,2} {1,3} {4,6} {5,7} mod 8).
+namespace fitq37
+
+/// Lower any supported kernel to its symbolic instruction sequence.
+pub fn lower(kind: KernelKind) -> Lowered {
+    match kind {
+        .Packed2Affine => lower_packed2_affine()
+        .Packed2Dot4 => lower_packed2_dot4()
+        .Fq2Partial => lower_fitq(.Fq2Partial, false, false)
+        .Fq4Partial => lower_fitq(.Fq4Partial, true, false)
+        .Fq2Affine => lower_fitq(.Fq2Affine, false, true)
+        .Fq4Affine => lower_fitq(.Fq4Affine, true, true)
+    }
+}
+
+/// Compile, assemble, and structurally validate one kernel end-to-end.
+pub fn compile_code(kind: KernelKind) -> Assembled fails { Error } {
+    let asm = assemble(lower(kind))?
+    validate_assembled(asm)?
+    asm
+}
+
+/// packed2_affine:
+///   q[i] (u8, 4 packed 2-bit codes) -> out[4*i + k] = fmaf(f32((q[i] >> 2k) & 3) - zp, scale, bias)
+/// Registers (16): R0=tid, R1=SP, R2..R3=q_ptr, R4..R7=out_vec(4-aligned),
+///   R8..R9=out_ptr, R10=q_byte, R11=16, R12=scale, R13=zp, R14=bias, R15=tmp.
+priv fn lower_packed2_affine() -> Lowered {
+    let g: Vec<Inst> = []
+    g.push(inst_d_bank(.MovBank, 1, 0x44))
+    g.push(inst_d_sr(0, SR_TID_X))
+    // q_ptr = q + tid
+    g.push(inst_da_bank(.AddBankCarry, 2, 0, 0x140))
+    g.push(inst_da_bank(.AddBankHigh, 3, RZ, 0x144))
+    g.push(inst_da_imm(.LoadU8, 10, 2, 0))
+    // out_ptr = out + tid * 16
+    g.push(inst_d_imm(.MovImm, 11, 16))
+    g.push(inst_dac_bank(.ScaleAddBankCarry, 8, 0, 0x158, 4))
+    g.push(inst_dac_bank(.UMulHighBank, 9, 0, 0x15c, 11))
+    // Launch scalar constants
+    g.push(inst_d_bank(.MovBank, 12, 0x148)) // scale
+    g.push(inst_d_bank(.MovBank, 13, 0x14c)) // zero_point
+    g.push(inst_d_bank(.MovBank, 14, 0x150)) // bias
+    // Extract 4 x 2-bit unsigned codes via shift + AND (no BFE) and apply affine fmaf
+    for k in 0u32..4 {
+        let dst = (4 + k).to_u8()
+        if k == 0 {
+            g.push(inst_da_imm(.AndImm, 15, 10, 3))
+        } else {
+            g.push(inst_da_imm(.UShrImm, 15, 10, 2 * k))
+            g.push(inst_da_imm(.AndImm, 15, 15, 3))
+        }
+        g.push(inst_d_reg(.I2fU16, dst, 15))
+        g.push(inst_da_reg(.Fsub, dst, dst, 13))
+        g.push(inst_dac_reg(.Ffma, dst, dst, 12, 14))
+    }
+    g.push(inst_da_imm(.Store128, 4, 8, 0))
+    g.push(inst_none(.Exit, GUARD_PT))
+    Lowered { kind: .Packed2Affine, insts: g, fixups: [] }
+}
+
+/// packed2_dot4:
+///   q[i] (u8, 4 packed 2-bit codes), x[4*i..4*i+3] -> out[i] = scale * sum_k (f32(q_k) - zp) * x_k
+/// Registers (16): R0=tid, R1=SP, R2..R3=q_ptr, R4..R7=x_vec(4-aligned),
+///   R8..R9=x_ptr/out_ptr, R10=q_byte, R11=stride, R12=acc, R13=zp, R14=w_f32, R15=tmp.
+priv fn lower_packed2_dot4() -> Lowered {
+    let g: Vec<Inst> = []
+    g.push(inst_d_bank(.MovBank, 1, 0x44))
+    g.push(inst_d_sr(0, SR_TID_X))
+    // q_ptr = q + tid
+    g.push(inst_da_bank(.AddBankCarry, 2, 0, 0x140))
+    g.push(inst_da_bank(.AddBankHigh, 3, RZ, 0x144))
+    g.push(inst_da_imm(.LoadU8, 10, 2, 0))
+    // x_ptr = x + tid * 16
+    g.push(inst_d_imm(.MovImm, 11, 16))
+    g.push(inst_dac_bank(.ScaleAddBankCarry, 8, 0, 0x150, 4))
+    g.push(inst_dac_bank(.UMulHighBank, 9, 0, 0x154, 11))
+    g.push(inst_da_imm(.Load128, 4, 8, 0))
+    // out_ptr = out + tid * 4
+    g.push(inst_d_imm(.MovImm, 11, 4))
+    g.push(inst_dac_bank(.ScaleAddBankCarry, 8, 0, 0x158, 2))
+    g.push(inst_dac_bank(.UMulHighBank, 9, 0, 0x15c, 11))
+    g.push(inst_d_bank(.MovBank, 13, 0x14c)) // zero_point
+    g.push(inst_d_reg(.MovReg, 12, RZ))      // acc = 0.0f
+    for k in 0u32..4 {
+        let x_reg = (4 + k).to_u8()
+        if k == 0 {
+            g.push(inst_da_imm(.AndImm, 15, 10, 3))
+        } else {
+            g.push(inst_da_imm(.UShrImm, 15, 10, 2 * k))
+            g.push(inst_da_imm(.AndImm, 15, 15, 3))
+        }
+        g.push(inst_d_reg(.I2fU16, 14, 15))
+        g.push(inst_da_reg(.Fsub, 14, 14, 13))
+        g.push(inst_dac_reg(.Ffma, 12, 14, x_reg, 12))
+    }
+    g.push(inst_da_bank(.FmulBank, 12, 12, 0x148)) // acc * scale
+    g.push(inst_da_imm(.Store32, 12, 8, 0))
+    g.push(inst_none(.Exit, GUARD_PT))
+    Lowered { kind: .Packed2Dot4, insts: g, fixups: [] }
+}
+
+/// Unified FITQ 2.0 `fq2` / `fq4` multi-tile row-partial (+ optional warp-reduced affine finalize).
+///
+/// Exact 32-register allocation (R0..R31, full 64-warp/SMX GK210 occupancy, R1 untouched):
+///   R0, R2, R3, R22 : inner-loop decode/mask scratch (zero FFMA Ra/Rb bank clashes)
+///   R1              : ABI stack pointer (c[0][0x44])
+///   R4..R7          : acc[0..3] (4-aligned, stored directly by ST.E.128)
+///   R8..R11         : w[1..4] coarse tile words (reused in affine epilogue for row_scales)
+///   R12..R15        : v[q].xyzw scaled float4 activations (reused in epilogue for warp_sum/ptrs)
+///   R16..R19        : f[0..3] packed 2-bit fine words (fq4 only)
+///   R20..R21        : x_ptr (64-bit, advances +64/tile; lands at scratch + n_in*4 after loop)
+///   R23             : row_quad_idx = (cta << 5) | lane
+///   R24..R25        : streams_ptr (64-bit, advances +stride/tile)
+///   R26             : k_tiles (loop bound)
+///   R27             : k (loop counter 0..k_tiles-1)
+///   R28..R29        : stride_lo / stride_hi (64-bit byte stride per K-tile)
+///   R30             : w[0] ring-borrow word from SHFL.IDX width-4
+///   R31             : prev_g = (lane + 3) & 3
+priv fn lower_fitq(kind: KernelKind, is_fq4: bool, affine: bool) -> Lowered {
+    let g: Vec<Inst> = []
+    let fixups: Vec<BranchFixup> = []
+
+    let tiles_out_off: u32 = if affine { 0x160 } else { 0x158 }
+    let k_tiles_off: u32 = if affine { 0x164 } else { 0x15c }
+    let out_off: u32 = if affine { 0x158 } else { 0x150 }
+
+    // --- Prologue
+    g.push(inst_d_bank(.MovBank, 1, 0x44))
+    g.push(inst_d_sr(22, SR_TID_X))   // lane (0..31)
+    g.push(inst_d_sr(23, SR_CTAID_X)) // cta (0..n_out/128 - 1)
+    g.push(inst_da_imm(.ShlImm, 0, 23, 5))
+    g.push(inst_da_reg(.OrReg, 23, 0, 22)) // R23 = row_quad_idx = (cta << 5) | lane
+
+    // prev_g = (lane + 3) & 3 for width-4 ring-borrow shuffle
+    g.push(inst_da_imm(.AddImm, 31, 22, 3))
+    g.push(inst_da_imm(.AndImm, 31, 31, 3))
+
+    // Initial streams_ptr (R24..R25)
+    g.push(inst_d_imm(.MovImm, 0, 16))
+    if !is_fq4 {
+        // fq2: 64 B/tile, 16 B/group -> offset = row_quad_idx * 16
+        g.push(inst_dac_bank(.ScaleAddBankCarry, 24, 23, 0x140, 4))
+        g.push(inst_dac_bank(.UMulHighBank, 25, 23, 0x144, 0))
+    } else {
+        // fq4: 128 B/tile, coarse at +g*16, fine at +64+g*16 -> offset = ((tile_idx << 3) | g) * 16
+        g.push(inst_da_imm(.UShrImm, 2, 23, 2))  // tile_idx = row_quad_idx >> 2
+        g.push(inst_da_imm(.ShlImm, 2, 2, 3))    // tile_idx * 8
+        g.push(inst_da_imm(.AndImm, 3, 22, 3))   // g = lane & 3
+        g.push(inst_da_reg(.OrReg, 2, 2, 3))     // offset in 16-byte chunks
+        g.push(inst_dac_bank(.ScaleAddBankCarry, 24, 2, 0x140, 4))
+        g.push(inst_dac_bank(.UMulHighBank, 25, 2, 0x144, 0))
+    }
+
+    // 64-bit per-K-tile byte stride = tiles_out * (64 for fq2, 128 for fq4)
+    g.push(inst_d_bank(.MovBank, 28, tiles_out_off))
+    let stride_shift: u32 = if is_fq4 { 7 } else { 6 }
+    g.push(inst_da_imm(.UShrImm, 29, 28, 32 - stride_shift))
+    g.push(inst_da_imm(.ShlImm, 28, 28, stride_shift))
+
+    // Initial x_ptr = scratch (R20..R21)
+    g.push(inst_d_bank(.MovBank, 20, 0x148))
+    g.push(inst_d_bank(.MovBank, 21, 0x14c))
+
+    // Loop bound k_tiles (R26), counter k = 0 (R27), zero accumulators R4..R7
+    g.push(inst_d_bank(.MovBank, 26, k_tiles_off))
+    g.push(inst_d_reg(.MovReg, 27, RZ))
+    g.push(inst_d_reg(.MovReg, 4, RZ))
+    g.push(inst_d_reg(.MovReg, 5, RZ))
+    g.push(inst_d_reg(.MovReg, 6, RZ))
+    g.push(inst_d_reg(.MovReg, 7, RZ))
+
+    // Uniform zero-tile guard: if k_tiles == 0, jump directly to after_loop
+    g.push(inst_da_reg(.IsetpEqReg, 0, 26, RZ))
+    let zero_bra_idx = g.len()
+    g.push(inst_none(.Nop, GUARD_PT)) // placeholder patched to @P0 BRA after_loop
+
+    // --- K-tile main loop
+    let loop_start_idx = g.len()
+    g.push(inst_da_imm(.Load128, 8, 24, 0)) // w[1..4] into R8..R11
+    if is_fq4 {
+        g.push(inst_da_imm(.Load128, 16, 24, 0x40)) // packed 2-bit f[0..3] into R16..R19
+    }
+    // w[0] = __shfl(w[4], (g + 3) & 3, 4)
+    g.push(inst_da_reg(.ShflIdxW4, 30, 11, 31))
+
+    for q in 0u64..4 {
+        // Load scaled float4 activation v[q] into R12..R15
+        g.push(inst_da_imm(.Load128, 12, 20, (q * 16).to_u32()))
+        let k0 = FITQ_K0[q]
+        let k1 = FITQ_K1[q]
+        for r in 0u64..4 {
+            let w_prev: u8 = if r == 0 { 30 } else { (8 + r - 1).to_u8() }
+            let w_cur: u8 = (8 + r).to_u8()
+            let acc_r: u8 = (4 + r).to_u8()
+
+            // State extraction (state5): PRMT for byte-aligned shifts, direct register at q == 3
+            let s_reg: u8 = if q == 0 {
+                g.push(inst_dac_imm(.Prmt, 0, w_cur, 0x6543, w_prev))
+                0
+            } else if q == 1 {
+                g.push(inst_dac_imm(.Prmt, 0, w_cur, 0x5432, w_prev))
+                0
+            } else if q == 2 {
+                g.push(inst_dac_imm(.Prmt, 0, w_cur, 0x4321, w_prev))
+                0
+            } else {
+                w_cur
+            }
+
+            // 3-nibble FITQ 2.0 trellis hash (level5): low(a) + low(b) + low(a >> 4)
+            g.push(inst_da_imm(.MulImm, 2, s_reg, k0))
+            g.push(inst_da_imm(.MulImm, 3, s_reg, k1))
+            g.push(inst_da_imm(.AndImm, 0, 2, 0x0f0f0f0f))
+            g.push(inst_da_imm(.AndImm, 3, 3, 0x0f0f0f0f))
+            g.push(inst_da_imm(.UShrImm, 2, 2, 4))
+            g.push(inst_da_reg(.Add, 0, 0, 3))
+            g.push(inst_da_imm(.AndImm, 2, 2, 0x0f0f0f0f))
+            g.push(inst_da_reg(.Add, 0, 0, 2))
+
+            // fq4 packed 2-bit fine refinement: level = c + 4 * fine (t = 4*r + q -> fw = f[r], m = q)
+            if is_fq4 {
+                let fw: u8 = (16 + r).to_u8()
+                if q == 0 {
+                    g.push(inst_da_imm(.ShlImm, 2, fw, 2))
+                    g.push(inst_da_imm(.AndImm, 2, 2, 0x0c0c0c0c))
+                } else if q == 1 {
+                    g.push(inst_da_imm(.AndImm, 2, fw, 0x0c0c0c0c))
+                } else if q == 2 {
+                    g.push(inst_da_imm(.UShrImm, 2, fw, 2))
+                    g.push(inst_da_imm(.AndImm, 2, 2, 0x0c0c0c0c))
+                } else {
+                    g.push(inst_da_imm(.UShrImm, 2, fw, 4))
+                    g.push(inst_da_imm(.AndImm, 2, 2, 0x0c0c0c0c))
+                }
+                g.push(inst_da_reg(.Add, 0, 0, 2))
+            }
+
+            // Subnormal-byte extraction + non-FTZ FFMA (R12/R2, R13/R3, R14/R0, R15/R22 -> 0 bank clashes)
+            g.push(inst_da_imm(.AndImm, 2, 0, 0x000000ff))
+            g.push(inst_da_imm(.AndImm, 3, 0, 0x0000ff00))
+            g.push(inst_dac_imm(.Prmt, 22, RZ, 0x0007, 0))
+            g.push(inst_da_imm(.AndImm, 0, 0, 0x00ff0000))
+            g.push(inst_dac_reg(.Ffma, acc_r, 12, 2, acc_r))
+            g.push(inst_dac_reg(.Ffma, acc_r, 13, 3, acc_r))
+            g.push(inst_dac_reg(.Ffma, acc_r, 14, 0, acc_r))
+            g.push(inst_dac_reg(.Ffma, acc_r, 15, 22, acc_r))
+        }
+    }
+
+    // Advance 64-bit streams_ptr += stride, x_ptr += 64, k += 1; branch back while k < k_tiles
+    g.push(inst_da_reg(.AddCarry, 24, 24, 28))
+    g.push(inst_da_reg(.AddHigh, 25, 25, 29))
+    g.push(inst_da_imm(.AddImmCarry, 20, 20, 0x40))
+    g.push(inst_da_reg(.AddHigh, 21, 21, RZ))
+    g.push(inst_da_imm(.AddImm, 27, 27, 1))
+    g.push(inst_da_reg(.IsetpGeU32Reg, 0, 27, 26))
+    let back_bra_idx = g.len()
+    g.push(inst_none(.Nop, GUARD_PT)) // placeholder patched to @!P0 BRA loop_start
+
+    // --- Epilogue
+    let after_loop_idx = g.len()
+    fixups.push(BranchFixup { from_idx: zero_bra_idx, to_idx: after_loop_idx, guard: guard_true(0) })
+    fixups.push(BranchFixup { from_idx: back_bra_idx, to_idx: loop_start_idx, guard: guard_false(0) })
+
+    // Exact unscale from 2^-85: acc[r] *= 0x1p85f
+    for r in 0u8..4 {
+        let acc_r = 4 + r
+        g.push(inst_da_imm(.FmulImm20, acc_r, acc_r, UNSCALE_2P85_TOP20))
+    }
+
+    if affine {
+        // Recover lane = row_quad_idx & 31, n_blocks = k_tiles >> 3 (supports n_in <= 4096)
+        g.push(inst_da_imm(.AndImm, 22, 23, 31))
+        g.push(inst_da_imm(.UShrImm, 10, 26, 3))
+        g.push(inst_d_reg(.MovReg, 12, RZ)) // default 0.0f for lanes >= n_blocks
+        g.push(inst_da_reg(.IsetpGtU32Reg, 0, 10, 22)) // P0 = (n_blocks > lane)
+        g.push(inst_da_imm(.ShlImm, 13, 22, 2)) // lane * 4
+        g.push(inst_da_reg(.AddCarry, 14, 20, 13)) // x_ptr == scratch + n_in * 4
+        g.push(inst_da_reg(.AddHigh, 15, 21, RZ))
+        let guarded_load = inst_da_imm(.Load32, 12, 14, 0)
+        g.push(Inst { guard: guard_true(0), ..guarded_load })
+
+        // 32-lane warp butterfly reduction (all 32 lanes active, zero divergence)
+        for mask in [1u32, 2, 4, 8, 16] {
+            g.push(inst_da_imm(.ShflBfly, 13, 12, mask))
+            g.push(inst_da_reg(.Fadd, 12, 12, 13))
+        }
+        let half_centre2 = if is_fq4 { FQ4_HALF_CENTRE2_BITS } else { FQ2_HALF_CENTRE2_BITS }
+        let unit_bits = if is_fq4 { FQ4_UNIT_BITS } else { FQ2_UNIT_BITS }
+        g.push(inst_da_imm(.FmulImm32, 12, 12, half_centre2))
+
+        // Load row_scales[row_quad_idx] into R8..R11
+        g.push(inst_d_imm(.MovImm, 13, 16))
+        g.push(inst_dac_bank(.ScaleAddBankCarry, 14, 23, 0x150, 4))
+        g.push(inst_dac_bank(.UMulHighBank, 15, 23, 0x154, 13))
+        g.push(inst_da_imm(.Load128, 8, 14, 0))
+
+        // (acc[r] - centre) * (row_scale[r] * Unit)
+        for r in 0u8..4 {
+            let acc_r = 4 + r
+            let scl_r = 8 + r
+            g.push(inst_da_reg(.Fsub, acc_r, acc_r, 12))
+            g.push(inst_da_imm(.FmulImm32, scl_r, scl_r, unit_bits))
+            g.push(inst_da_reg(.Fmul, acc_r, acc_r, scl_r))
+        }
+    } else {
+        g.push(inst_d_imm(.MovImm, 13, 16))
+    }
+
+    // Store out[row_quad_idx] = R4..R7
+    g.push(inst_dac_bank(.ScaleAddBankCarry, 14, 23, out_off, 4))
+    g.push(inst_dac_bank(.UMulHighBank, 15, 23, out_off + 4, 13))
+    g.push(inst_da_imm(.Store128, 4, 14, 0))
+    g.push(inst_none(.Exit, GUARD_PT))
+
+    Lowered { kind, insts: g, fixups }
+}

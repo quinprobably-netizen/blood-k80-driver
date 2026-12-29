@@ -1,0 +1,7 @@
+Package {
+    name: "ways_out"
+    version: "0.1.0"
+    entry: "ways_out.main"
+    ffi: Ffi { symbols: ["k80_test_crash"], linux: Link { c_sources: ["crash.c"] } }
+    deps: [Dep { name: "supervisor", source: .Path { path: "../supervisor" }, allow_ffi: true }]
+}

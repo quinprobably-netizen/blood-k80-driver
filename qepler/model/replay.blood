@@ -1,0 +1,107 @@
+namespace qmodel
+
+// Our kernels have never run on a card. A wait that is too short would give finite numbers that are wrong, and nothing but
+// a comparison would notice. So every answer is compared with the CPU reference unless the caller asks for less.
+
+/// Little-endian words from anywhere. The signs of a published file can start in the middle of a word.
+fn words(b: [u8]) -> Vec<u32> { [std.bytes.load_u32_le(b, 4 * i) for i in 0..b.len() / 4] }
+
+/// What the reference needs of a matrix besides its weights.
+priv struct Reference {
+    code: fitq37.Code
+    /// The format as k80 counts them.
+    format: u64
+    /// Words of 128 rows and 16 inputs.
+    slab: u64
+    rows: u64
+    inputs: u64
+    exact: bool
+    scales: Vec<u32>
+    signs: Vec<u32>
+    mask: Vec<u8>
+    scratch: Vec<u32>
+}
+
+/// For an answer of `rows` rows to `x`.
+priv fn reference(w: decode.Weights, id: u64, x: Vec<u32>, rows: u64, exact: bool = false) -> Reference fails { Stop } {
+    let t = w.index.tensors[id]
+    let .Packed(f) = t.kind else { fail .Unusable("not a packed matrix") }
+    let .Some(code) = decode.projection(f) else { fail .Unusable("no reference for ${f.name()}") }
+    if rows != t.rows { fail .Unusable("an answer of $rows rows") }
+    let signs = words(w.input_signs(id))
+    let scratch = try {
+        if exact { fitq37.rotate_compat(signs, x)? } else { fitq37.rotate(signs, x)? }
+    } catch { _ => fail .Unusable("a vector that the reference refuses") }
+    Reference {
+        code, format: f.code, slab: 8 * f.words(), rows, inputs: t.inputs, exact
+        scales: words(w.row_scales(id)), signs: words(w.output_signs(id)), mask: w.mask(id).to_vec(), scratch
+    }
+}
+
+/// What 128 rows have to be. `source` has the weights of the whole matrix as they are stored.
+priv fn expected(r: Reference, source: [u8], group: u64) -> Vec<u32> fails { Stop } {
+    let streams: Vec<u32> = Vec.with_capacity(r.slab * (r.inputs / 16))
+    for column in 0..r.inputs / 16 {
+        let from = (column * (r.rows / 128) + group) * r.slab
+        for i in 0..r.slab { streams.push(std.bytes.load_u32_le(source, 4 * (from + i))) }
+    }
+    k80.reorder_streams(mut streams, 128, r.inputs, r.format) catch { why => fail .Driver(why) }
+    let row = 128 * group
+    let job = fitq37.Job {
+        code: r.code, rows: 128, inputs: r.inputs, streams: move streams
+        row_scales: r.scales.slice(row, row + 128)
+        output_signs: r.signs.slice(row / 32, row / 32 + 4)
+        mask: if r.mask.is_empty() { [] } else { r.mask.slice(row, row + 128) }
+        scratch: r.scratch.clone()
+    }
+    try {
+        if r.exact { fitq37.project_compat(job)? } else { fitq37.project(job)? }
+    } catch { _ => fail .Unusable("weights that the reference refuses") }
+}
+
+/// Ends at the first wrong row of a group.
+priv fn agree(id: u64, group: u64, want: Vec<u32>, y: [u32]) fails { Stop } {
+    for i in 0..128 { if y[128 * group + i] != want[i] { fail .Mismatch { matrix: id, row: 128 * group + i } } }
+}
+
+/// Bit for bit, 128 rows at a time, so that the largest matrix is never unpacked as a whole.
+fn compare(w: decode.Weights, id: u64, x: Vec<u32>, y: [u32], mut meter: Meter, exact: bool = false) needs { Recorder } fails { Stop } {
+    let r = reference(w, id, x, y.len(), exact)?
+    let source = w.data(id)
+    for group in 0..r.rows / 128 {
+        meter.step(128 * group)
+        agree(id, group, expected(r, source, group)?, y)?
+    }
+}
+
+/// Groups for each thread between two looks at the answers. With one, all would wait for the slowest every time.
+priv const ROUND: u64 = 4
+
+/// Runs one bounded parallel round of `ROUND * Tasks.width()` groups, checking answers in row order so the first wrong
+/// row and progress count match serial `compare`.
+fn compare_round(r: Reference, source: [u8], id: u64, mut done: u64, groups: u64, y: [u32], mut meter: Meter)
+    needs { Recorder, std.tasks.Tasks } fails { Stop } {
+    meter.step(128 * done)
+    let round = [group for group in done..std.num.min(done + ROUND * std.tasks.Tasks.width(), groups)]
+    let answers = std.tasks.par_map_dynamic(round, 1) { group => try expected(r, source, group) }
+    for answer in answers {
+        // If this group is wrong, the record has to tell as many rows as with `compare`.
+        meter.step(128 * done)
+        agree(id, done, answer.clone()?, y)?
+        done += 1
+    }
+}
+
+/// The same comparison on all processors that this process may use (`--parallel-replay`, tests, and replay_bench.blood).
+///
+/// The threads share the weights as they are mapped, and each unpacks one group at a time. The answers are looked at in the
+/// order of the rows, so the outcome is that of `compare`, down to the row that it names. BLOOD_THREADS limits the threads.
+priv fn compare_wide(w: decode.Weights, id: u64, x: Vec<u32>, y: [u32], mut meter: Meter, exact: bool = false) needs { Recorder, std.tasks.Tasks } fails { Stop } {
+    let r = reference(w, id, x, y.len(), exact)?
+    let source = w.data(id)
+    let groups = r.rows / 128
+    let done: u64 = 0
+    while done < groups {
+        compare_round(r, source, id, mut done, groups, y, mut meter)?
+    }
+}

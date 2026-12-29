@@ -1,0 +1,14 @@
+Package {
+    name: "resident_worker"
+    entry: "resident_worker.main"
+    // Blood links C code only for the package of the program, and only from its own folder. check.py puts copies of these from
+    // ../../../drm_ffi here. The second is the fake: this program is for the check alone and reaches no device.
+    ffi: Ffi {
+        symbols: ["k80_drm_*"]
+        linux: Link { c_sources: ["drm_worker.c", "fake_drm.c"], libs: ["pthread"] }
+    }
+    deps: [
+        Dep { name: "resident", caps: [] }, Dep { name: "buffers", caps: [] }, Dep { name: "queue", caps: [] }, Dep { name: "submission", caps: [] }
+        Dep { name: "drm_ffi" }
+    ]
+}

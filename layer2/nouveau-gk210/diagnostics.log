@@ -1,0 +1,23 @@
+GK210 link profile: diagnostics
+linux.tar.gz: OK
+7aee38a0da3f29c704d2e6a86cc956e6ff383721906b993ecf11fdae7384c2bb  gk210-bringup.patch
+CONFIG_DETECT_HUNG_TASK=y
+CONFIG_PROVE_LOCKING=y
+CONFIG_LOCKDEP=y
+CONFIG_KASAN=y
+CONFIG_KASAN_GENERIC=y
+CONFIG_NETCONSOLE=y
+CONFIG_DRM_NOUVEAU=m
+CONFIG_DRM_TTM=m
+CONFIG_DRM_EXEC=m
+CONFIG_DRM_GPUVM=m
+CONFIG_DRM_SCHED=m
+5bd7232f2f3a0898a4786cfb5ee38afa46622b1e34294dbf6ac352afd41f5b25  .config
+Linking the test kernel and modules with strict modpost
+000000000004abe0 r nvf2_chipset
+resolved imports: 581
+7.4.0-rc7 preempt 
+firmware_class,i2c-algo-bit,wmi,video,ttm,drm_ttm_helper,drm_gpuvm,drm_exec,gpu-sched,drm_display_helper,backlight,button
+6181c50deaff0185b7a57d2be356146ea80058f806ccd4c75b9d1a1d235ef067  drivers/gpu/drm/nouveau/nouveau.ko
+440b57cab2ccf56ad69ad5c5feef79cda88f8561c85947cbc15885e9ea5289b6  vmlinux
+PASS linked GK210 nouveau against the test kernel, no module loaded

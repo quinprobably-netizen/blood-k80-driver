@@ -1,0 +1,56 @@
+/// Lossless S30 row metadata for GK210, matching scale-space/scale30.h.
+namespace k80
+
+const S30_BYTES: u64 = 480
+const S30_SHA256: str = "d4690718bad0eaffbf43a4f5aea160a7eae5d9f7aef2eb3338570a6f6d8d3076"
+
+fn image_sha256(image: [u8]) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(image)
+    let sum: [u8; 32] = [0; 32]
+    hash.finish_into(mut sum)
+    std.enc.hex_str(sum)
+}
+
+/// v4c keeps its existing file and byte loaders. A distinct variant binds
+/// S30 row storage and symbol names to the exact cubin that consumes them.
+fn row_format(source: ModuleSource) -> RowFormat fails { Fault } {
+    if source is .S30(image) {
+        if image_sha256(image.view_of()) != S30_SHA256 { fail .BadDevice("S30 cubin digest mismatch") }
+        return .S30
+    }
+    .V4c
+}
+
+/// Check the entire part before the first metadata DMA, including rows marked for removal.
+fn check_metadata(format: RowFormat, scales: [u32], mask: [u8]) fails { Fault } {
+    if format == .S30 {
+        for u in scales {
+            if u >> 28 != 3 { fail .Bounds("scale outside S30 range") }
+        }
+    } else if !all_finite_words(scales) { fail .Bounds("bad scales") }
+    for b in mask { if b > 1 { fail .Bounds("mask byte must be 0 or 1") } }
+}
+
+/// One validated group of 128 local rows. Every byte is overwritten on each call.
+fn pack_s30(scales: [u32], signs: [u32], mask: [u8], mut block: [u8; 480]) {
+    for r in 0..128 {
+        let u = scales[r]
+        block[2*r] = (u & 255).to_u8()
+        block[2*r+1] = ((u >> 8) & 255).to_u8()
+        block[256+r] = ((u >> 16) & 255).to_u8()
+    }
+    for i in 0..64 {
+        let lo = (scales[2*i] >> 24) & 15
+        let hi = (scales[2*i+1] >> 24) & 15
+        block[384+i] = (lo | (hi << 4)).to_u8()
+    }
+    for lane in 0..32 {
+        let flags = (signs[lane/8] >> ((lane%8)*4).to_u32()) & 15
+        let at = 4 * lane
+        let keep: u8 = if mask.len() == 0 { 15 } else {
+            mask[at] | (mask[at+1] << 1) | (mask[at+2] << 2) | (mask[at+3] << 3)
+        }
+        block[448+lane] = flags.to_u8() | (keep << 4)
+    }
+}

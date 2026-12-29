@@ -1,0 +1,62 @@
+namespace k80
+
+/// One of the two GK210 dies on a Tesla K80.
+@derive(Copy, Eq, Show)
+pub enum Die { Zero, One }
+
+pub fn Die.index(d: Die) -> u64 { if d == .Zero { 0 } else { 1 } }
+pub fn Die.ordinal(d: Die) -> i32 { if d == .Zero { 0 } else { 1 } }
+pub fn Die.peer(d: Die) -> Die { if d == .Zero { .One } else { .Zero } }
+
+/// 32-bit words per 16 x 16 tile by FITQ2 code:
+/// 0:fq1p5 1:fq1p75 2:fq2 3:fq2p5 4:fq4 5:fq4p5 6:fq5 7:fq5p5 8:fq6.
+pub const TILE_WORDS: [u64; 9] = [12, 14, 16, 20, 32, 36, 40, 44, 48]
+
+@derive(Eq, Show)
+pub enum Fault {
+    Quarantined
+    Driver { step: str, code: i32 }
+    HollowHandle(str)
+    BadDevice(str)
+    OutOfMemory { die: Die, need: u64, free: u64 }
+    Bounds(str)
+    LeaseExpired { pace: u32, age_ms: u32 }
+    Timeout(str)
+    Order(str)
+    OutputInvalid(str)
+}
+
+pub fn code_name(code: u64) -> str fails { Fault } {
+    match code {
+        0 => "fq1p5"
+        1 => "fq1p75"
+        2 => "fq2"
+        3 => "fq2p5"
+        4 => "fq4"
+        5 => "fq4p5"
+        6 => "fq5"
+        7 => "fq5p5"
+        8 => "fq6"
+        _ => fail .Bounds("unknown FITQ2 code")
+    }
+}
+
+pub fn project_kernel_name(code: u64) -> str fails { Fault } {
+    let name = code_name(code)?
+    "fitq_project_$name"
+}
+
+pub fn pair_project_kernel_name(code: u64) -> str fails { Fault } {
+    let name = code_name(code)?
+    "fitq_project2_$name"
+}
+
+pub fn compat_project_kernel_name(code: u64) -> str fails { Fault } {
+    let name = code_name(code)?
+    "fitq_compat_project_$name"
+}
+
+pub fn compat_pair_project_kernel_name(code: u64) -> str fails { Fault } {
+    let name = code_name(code)?
+    "fitq_compat_project2_$name"
+}

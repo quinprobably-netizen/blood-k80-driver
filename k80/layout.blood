@@ -1,0 +1,413 @@
+/// Dual-die GK210 (Tesla K80, sm_37) geometry, memory planning, exchange edge layouts,
+/// lease policy, and error types.
+///
+/// Unlike the earlier fake-trait prototype, there is no 16 MiB cap: device banks plan up to
+/// full GK210 VRAM (checked against `cuMemGetInfo_v2` minus headroom), while host pinned memory
+/// stays fixed-size (`STAGE` + scalar/batch exchange slots) and transfers large matrices such as
+/// `lm_head` (289.04 MiB / 303.1 MB per die) in lease-gated chunks.
+namespace k80
+
+/// The 6 inter-die exchange edges of the dual-die FITQ2 worker (forward.hpp / reader.hpp).
+@derive(Copy, Eq, Show)
+pub enum Edge {
+    Router
+    Mixer
+    MixerExperts
+    Attention(Die)
+    Dense
+    Shared
+}
+
+@derive(Copy, Eq, Show)
+pub struct Region {
+    pub offset: u64
+    pub bytes: u64
+}
+
+/// 12 GiB nominal per-die GK210 ceiling (actual capacity is verified live via cuMemGetInfo_v2).
+pub const MAX_DIE_VRAM: u64 = 12884901888
+
+/// Default VRAM headroom reserved on each die (64 MiB, matching grouped/device.hpp).
+pub const DEFAULT_HEADROOM: u64 = 67108864
+
+/// Default per-die pinned staging window (8 MiB, matching grouped/device.hpp::STAGE).
+pub const DEFAULT_STAGE_BYTES: u64 = 8388608
+
+/// Scalar and batch exchange slot sizes (bytes), matching grouped/device.hpp.
+pub const SCALAR_SLOT_BYTES: u64 = 32768
+pub const BATCH_SLOT_BYTES: u64 = 2097152
+
+/// Frank lease staleness limit and GPU wait timeout (milliseconds).
+pub const MAX_LEASE_AGE_MS: u32 = 480
+pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10000
+
+/// NaN sentinel written to `y` and `scratch` before every projection round so unwritten
+/// rows cannot silently pass as valid output.
+pub const UNWRITTEN: u32 = 0x7fc0dead
+
+pub fn align16(bytes: u64) -> u64 fails { Fault } {
+    if bytes > std.u64.MAX - 15 { fail .Bounds("alignment overflow") }
+    (bytes + 15) / 16 * 16
+}
+
+/// Fixed-size pinned host memory geometry per die.
+/// Decouples pinned memory (~14.1 MiB) from device VRAM bank size (up to ~11.3 GiB).
+@derive(Copy, Eq, Show)
+pub struct PinnedLayout {
+    pub stage_off: u64
+    pub stage_bytes: u64
+    pub scalar_out_off: u64
+    pub scalar_in_off: u64
+    pub batch_out_off: u64
+    pub batch_in_off: u64
+    pub batch_enabled: bool
+    pub total_bytes: u64
+}
+
+pub fn PinnedLayout.new(stage_bytes: u64, batch_enabled: bool) -> PinnedLayout fails { Fault } {
+    if stage_bytes < 4096 || stage_bytes % 16 != 0 || stage_bytes > 67108864 {
+        fail .Bounds("stage_bytes must be 4 KiB..64 MiB and 16-byte aligned")
+    }
+    let stage_off: u64 = 0
+    let scalar_out_off = stage_bytes
+    let scalar_in_off = scalar_out_off + SCALAR_SLOT_BYTES
+    let batch_out_off = scalar_in_off + 2 * SCALAR_SLOT_BYTES
+    let batch_in_off = if batch_enabled { batch_out_off + BATCH_SLOT_BYTES } else { batch_out_off }
+    let total_bytes = if batch_enabled { batch_in_off + 2 * BATCH_SLOT_BYTES } else { batch_out_off }
+    PinnedLayout {
+        stage_off, stage_bytes,
+        scalar_out_off, scalar_in_off,
+        batch_out_off, batch_in_off,
+        batch_enabled, total_bytes
+    }
+}
+
+/// The module determines whether row scales, signs and keep bits are separate or packed.
+@derive(Copy, Eq, Show)
+pub enum RowFormat { V4c, S30 }
+
+/// Byte offsets of one packed FITQ2 matrix half inside a die's VRAM bank.
+/// Offset 0 means absent (used for optional `mask`).
+@derive(Eq, Show)
+pub struct PartPlan {
+    pub format: RowFormat
+    pub code: u64
+    pub rows: u64
+    pub cols: u64
+    pub split: u64
+    pub streams: u64
+    pub streams_bytes: u64
+    pub scales: u64
+    pub scales_bytes: u64
+    pub input_signs: u64
+    pub input_signs_bytes: u64
+    pub output_signs: u64
+    pub output_signs_bytes: u64
+    pub mask: u64
+    /// Host keep bytes to consume. S30 stores them inside scales and has mask offset zero.
+    pub mask_bytes: u64
+    pub x: u64
+    pub x_bytes: u64
+    pub y: u64
+    pub y_bytes: u64
+    pub scratch: u64
+    pub scratch_bytes: u64
+    pub end_offset: u64
+}
+
+priv fn bump(mut cursor: u64, bytes: u64) -> u64 fails { Fault } {
+    let aligned = align16(bytes)?
+    if aligned > MAX_DIE_VRAM || cursor > MAX_DIE_VRAM - aligned {
+        fail .Bounds("part exceeds GK210 die VRAM")
+    }
+    let at = cursor
+    cursor += aligned
+    at
+}
+
+/// Plans one FITQ2 matrix half starting at `start_offset` (must be >= 16 and 16-byte aligned).
+/// Supports arbitrary shapes up to full GK210 VRAM (including lm_head 131,072 x 3,072 fq6).
+pub fn plan_part(
+    code: u64,
+    rows: u64,
+    cols: u64,
+    split: u64,
+    masked: bool,
+    start_offset: u64
+) -> PartPlan fails { Fault } {
+    plan_rows(.V4c, code, rows, cols, split, masked, start_offset)?
+}
+
+fn plan_rows(
+    format: RowFormat, code: u64, rows: u64, cols: u64, split: u64, masked: bool, start_offset: u64
+) -> PartPlan fails { Fault } {
+    if code >= 9 { fail .Bounds("invalid FITQ2 code") }
+    if rows == 0 || rows % 128 != 0 || rows > 1048576 { fail .Bounds("invalid rows") }
+    if cols == 0 || cols % 128 != 0 || cols > 16384 { fail .Bounds("invalid cols") }
+    if split > 32 { fail .Bounds("invalid split") }
+    if start_offset < 16 || start_offset % 16 != 0 { fail .Bounds("unaligned bank offset") }
+
+    let tiles_r = rows / 16
+    let tiles_c = cols / 16
+    let streams_bytes = tiles_r * tiles_c * TILE_WORDS[code] * 4
+    let packed = format == .S30
+    let scales_bytes = if packed { rows / 128 * S30_BYTES } else { rows * 4 }
+    let input_signs_bytes = cols / 8
+    let output_signs_bytes: u64 = if packed { 0 } else { rows / 8 }
+    let mask_bytes: u64 = if masked { rows } else { 0 }
+    let x_bytes = cols * 4
+    let y_bytes = rows * 4
+    let scratch_bytes = (cols + 128) * 4
+
+    let cursor = start_offset
+    let streams = bump(mut cursor, streams_bytes)?
+    let scales = bump(mut cursor, scales_bytes)?
+    let input_signs = bump(mut cursor, input_signs_bytes)?
+    let output_signs = if packed { 0 } else { bump(mut cursor, output_signs_bytes)? }
+    let mask = if masked && !packed { bump(mut cursor, mask_bytes)? } else { 0 }
+    let x = bump(mut cursor, x_bytes)?
+    let y = bump(mut cursor, y_bytes)?
+    let scratch = bump(mut cursor, scratch_bytes)?
+
+    PartPlan {
+        format, code, rows, cols, split,
+        streams, streams_bytes,
+        scales, scales_bytes,
+        input_signs, input_signs_bytes,
+        output_signs, output_signs_bytes,
+        mask, mask_bytes,
+        x, x_bytes,
+        y, y_bytes,
+        scratch, scratch_bytes,
+        end_offset: cursor
+    }
+}
+
+/// A PartPlan describes the packed reservation made by plan_part. Checking each
+/// field against the bank alone would let, for example, y overlap the scales.
+pub fn validate_part_plan(p: PartPlan, bank_bytes: u64) fails { Fault } {
+    let expected = plan_rows(p.format, p.code, p.rows, p.cols, p.split, p.mask_bytes != 0, p.streams)?
+    if p != expected || p.end_offset > bank_bytes {
+        fail .Bounds("invalid FITQ2 part layout or bank extent")
+    }
+}
+
+/// Weights-only byte offsets of one packed FITQ2 matrix half inside a die's VRAM bank.
+/// Input, output, and scratch live in a separate `WorkspaceSlot`.
+@derive(Eq, Show)
+pub struct WeightPlan {
+    pub format: RowFormat
+    pub code: u64
+    pub rows: u64
+    pub cols: u64
+    pub split: u64
+    pub streams: u64
+    pub streams_bytes: u64
+    pub scales: u64
+    pub scales_bytes: u64
+    pub input_signs: u64
+    pub input_signs_bytes: u64
+    pub output_signs: u64
+    pub output_signs_bytes: u64
+    pub mask: u64
+    pub mask_bytes: u64
+    pub end_offset: u64
+}
+
+/// Plans one weights-only FITQ2 matrix half starting at `start_offset` (>= 16, 16-byte aligned).
+pub fn plan_weights(
+    code: u64,
+    rows: u64,
+    cols: u64,
+    split: u64,
+    masked: bool,
+    start_offset: u64
+) -> WeightPlan fails { Fault } {
+    plan_weight_rows(.V4c, code, rows, cols, split, masked, start_offset)?
+}
+
+fn plan_weight_rows(
+    format: RowFormat, code: u64, rows: u64, cols: u64, split: u64, masked: bool, start_offset: u64
+) -> WeightPlan fails { Fault } {
+    if code >= 9 { fail .Bounds("invalid FITQ2 code") }
+    if rows == 0 || rows % 128 != 0 || rows > 1048576 { fail .Bounds("invalid rows") }
+    if cols == 0 || cols % 128 != 0 || cols > 16384 { fail .Bounds("invalid cols") }
+    if split > 32 { fail .Bounds("invalid split") }
+    if start_offset < 16 || start_offset % 16 != 0 { fail .Bounds("unaligned bank offset") }
+
+    let tiles_r = rows / 16
+    let tiles_c = cols / 16
+    let streams_bytes = tiles_r * tiles_c * TILE_WORDS[code] * 4
+    let packed = format == .S30
+    let scales_bytes = if packed { rows / 128 * S30_BYTES } else { rows * 4 }
+    let input_signs_bytes = cols / 8
+    let output_signs_bytes: u64 = if packed { 0 } else { rows / 8 }
+    let mask_bytes: u64 = if masked { rows } else { 0 }
+
+    let cursor = start_offset
+    let streams = bump(mut cursor, streams_bytes)?
+    let scales = bump(mut cursor, scales_bytes)?
+    let input_signs = bump(mut cursor, input_signs_bytes)?
+    let output_signs = if packed { 0 } else { bump(mut cursor, output_signs_bytes)? }
+    let mask = if masked && !packed { bump(mut cursor, mask_bytes)? } else { 0 }
+
+    WeightPlan {
+        format, code, rows, cols, split,
+        streams, streams_bytes,
+        scales, scales_bytes,
+        input_signs, input_signs_bytes,
+        output_signs, output_signs_bytes,
+        mask, mask_bytes,
+        end_offset: cursor
+    }
+}
+
+/// Verifies that a `WeightPlan` matches `plan_weight_rows` and fits inside `bank_bytes`.
+pub fn validate_weight_plan(p: WeightPlan, bank_bytes: u64) fails { Fault } {
+    let expected = plan_weight_rows(p.format, p.code, p.rows, p.cols, p.split, p.mask_bytes != 0, p.streams)?
+    if p != expected || p.end_offset > bank_bytes {
+        fail .Bounds("invalid FITQ2 weight layout or bank extent")
+    }
+}
+
+/// Shared per-die activation workspace for 1 or 2 vectors (`x`, `y`, `scratch`).
+@derive(Eq, Show)
+pub struct WorkspaceSlot {
+    pub max_rows: u64
+    pub max_cols: u64
+    pub vectors: u64
+    pub x: u64
+    pub x_bytes: u64
+    pub y: u64
+    pub y_bytes: u64
+    pub scratch: u64
+    pub scratch_bytes: u64
+    pub end_offset: u64
+}
+
+/// Plans one shared activation workspace slot starting at `start_offset` (>= 16, 16-byte aligned).
+pub fn plan_workspace(
+    max_rows: u64,
+    max_cols: u64,
+    vectors: u64,
+    start_offset: u64
+) -> WorkspaceSlot fails { Fault } {
+    if vectors != 1 && vectors != 2 { fail .Bounds("workspace vectors must be 1 or 2") }
+    if max_rows == 0 || max_rows % 128 != 0 || max_rows > 1048576 { fail .Bounds("invalid workspace max_rows") }
+    if max_cols == 0 || max_cols % 128 != 0 || max_cols > 16384 { fail .Bounds("invalid workspace max_cols") }
+    if start_offset < 16 || start_offset % 16 != 0 { fail .Bounds("unaligned workspace offset") }
+
+    let x_bytes = vectors * max_cols * 4
+    let y_bytes = vectors * max_rows * 4
+    let scratch_bytes = vectors * (max_cols + 128) * 4
+
+    let cursor = start_offset
+    let x = bump(mut cursor, x_bytes)?
+    let y = bump(mut cursor, y_bytes)?
+    let scratch = bump(mut cursor, scratch_bytes)?
+
+    WorkspaceSlot {
+        max_rows, max_cols, vectors,
+        x, x_bytes,
+        y, y_bytes,
+        scratch, scratch_bytes,
+        end_offset: cursor
+    }
+}
+
+/// Verifies that a `WorkspaceSlot` matches `plan_workspace` and fits inside `bank_bytes`.
+pub fn validate_workspace(ws: WorkspaceSlot, bank_bytes: u64) fails { Fault } {
+    let expected = plan_workspace(ws.max_rows, ws.max_cols, ws.vectors, ws.x)?
+    if ws != expected || ws.end_offset > bank_bytes {
+        fail .Bounds("invalid workspace layout or bank extent")
+    }
+}
+
+fn ranges_overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> bool { a0 < b1 && b0 < a1 }
+
+/// Computes warps per block for `fitq_project_<code>`, matching fitq_projection.h and device.hpp.
+pub fn choose_warps(rows: u64, cols: u64, requested_split: u64, max_threads: u32) -> u32 fails { Fault } {
+    if max_threads < 32 { fail .BadDevice("kernel max threads < 32") }
+    let usual: u64 = if rows >= 8192 { 4 } else if rows >= 3072 { 8 } else if rows >= 1536 { 16 } else { 32 }
+    let target = if requested_split != 0 { requested_split } else { usual }
+    let by_cols = std.num.min(target, cols / 16)
+    let clamped = std.num.min(by_cols, (max_threads / 32).to_u64())
+    if clamped == 0 { fail .Bounds("zero warps") }
+    clamped.to_u32()
+}
+
+/// Returns `(first_word, word_count, pitch_words)` for one source die on an inter-die exchange edge.
+pub fn edge_layout(edge: Edge, source: Die, batch: bool) -> (u64, u64, u64) {
+    let left = source == .Zero
+    let pitch: u64 = if batch { 9216 } else { 7680 }
+    match edge {
+        .Router => (if left { 0 } else { 640 }, 640, 1280)
+        .Mixer => (if left { 0 } else { 4608 }, 3072, pitch)
+        .MixerExperts => (if left { 0 } else { 3840 }, 3840, pitch)
+        .Attention(owner) => {
+            let first: u64 = if !left { 3840 } else if source == owner { 0 } else { 3072 }
+            (first, if source == owner { 3840 } else { 768 }, pitch)
+        }
+        .Dense => (if left { 0 } else { 6144 }, 3072, 9216)
+        .Shared => (if left { 0 } else { 4608 }, 4608, 9216)
+    }
+}
+
+/// Checks that every IEEE-754 f32 word in `words` is finite (catches NaN / UNWRITTEN / Inf).
+pub fn all_finite_words(words: [u32]) -> bool {
+    for w in words {
+        if w & 0x7f800000 == 0x7f800000 { return false }
+    }
+    true
+}
+
+/// Checks that every IEEE-754 f32 word in a little-endian byte buffer is finite.
+pub fn all_finite_le_bytes(bytes: [u8]) -> bool {
+    if bytes.len() % 4 != 0 { return false }
+    let n = bytes.len() / 4
+    for i in 0..n {
+        let b2 = bytes[4 * i + 2].to_u32()
+        let b3 = bytes[4 * i + 3].to_u32()
+        let hi = (b3 << 24) | (b2 << 16)
+        if hi & 0x7f800000 == 0x7f800000 { return false }
+    }
+    true
+}
+
+/// Lease source checked before every upload chunk, kernel launch, exchange copy, and poll.
+@derive(Copy)
+pub enum LeaseSource {
+    /// Borrow the mapping until the last user of the device is released.
+    ControlPage(view cuda.ControlPage)
+    /// Explicit snapshot for offline deterministic tests.
+    Snapshot { pace: u32, age_ms: u32 }
+}
+
+/// Module source for loading FITQ2 kernels onto both dies.
+pub enum ModuleSource {
+    /// Load via `cuModuleLoad(path)` (matching grouped/device.hpp).
+    File(str)
+    /// Load via `cuModuleLoadData(bytes)` (validated by `cuda.is_whole_elf`).
+    Bytes(Vec<u8>)
+    /// Only the reviewed 24-entry fitq_s30_* module. The owner pins these bytes before cuInit.
+    S30(Vec<u8>)
+}
+
+/// Opening configuration for the unified dual-die K80 device owner.
+pub struct Config {
+    pub generation: u64
+    pub bank_bytes: [u64; 2]
+    pub headroom_bytes: u64
+    pub stage_bytes: u64
+    pub batch_enabled: bool
+    pub two_streams: bool
+    pub check_pci_bus: bool
+    pub wait_timeout_ms: u64
+    pub ctx_flags: u32
+    pub lease: LeaseSource
+    pub fitq_module: ModuleSource
+    /// Optional secondary module (e.g. embedded resident cubin) loaded via `cuModuleLoadData`.
+    pub resident_cubin: Option<Vec<u8>>
+    /// Which FITQ2 projection codes (0..8) to resolve and query max_threads for at open.
+    pub codes: Vec<u64>
+}

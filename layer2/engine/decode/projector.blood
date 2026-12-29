@@ -1,0 +1,114 @@
+namespace decode
+
+// The boundary between the decoder and whatever computes y = W x for the packed matrices, and the plain math around them
+// that a device can do as well. Everything else of a token stays with the decoder. A device plugs in here with a layer of
+// its own.
+
+/// One projection. `matrix` counts in `Index.tensors`, `input` in the inputs of the stage.
+@derive(Copy, Eq)
+pub struct Call { pub matrix: u64, pub input: u64 }
+
+/// Projections that don't need each other's results. Calls that read the same vector name the same input. Their input
+/// signs may still differ.
+pub struct Stage { pub inputs: Vec<Vec<f32>>, pub calls: Vec<Call> }
+
+/// Projections whose inputs are turned already. Each has the words that the input kernel leaves for the projection: one for
+/// each input, and then 128 of which the first are the sums of each 128 inputs.
+pub struct Turned { pub inputs: Vec<Vec<u32>>, pub calls: Vec<Call> }
+
+@derive(Copy, Eq, std.Show)
+pub enum Fault {
+    /// This provider cannot run it: a format, a size or a matrix that it doesn't have. Nothing has run.
+    Refused
+    /// It may have run, and what came out cannot be trusted.
+    Lost
+}
+
+/// Rows of an attention layer that the decoder looks through for one token after the other. The first three have a row for each
+/// position. The picked ones are what the last Gather from the keys and the one from the values gave.
+@derive(Copy, Eq, std.Show)
+pub enum Part { Keys, Values, Index, PickedKeys, PickedValues }
+
+@derive(Copy, Eq, std.Show)
+pub struct Table { pub layer: u64, pub part: Part }
+
+pub service Projector {
+    /// One vector for each call, in the order of the calls and with the rows of the matrix, or a fault and nothing.
+    /// It must not remember anything of a stage that a later one could notice: the decoder may run any stage again.
+    fn run(stage: Stage) -> Vec<Vec<f32>> fails { Fault };
+    /// The same from the projection kernel alone. Only a model in parity asks for it, see parity.blood. It wants both parts of
+    /// a projection one after the other, as two calls for one matrix. After `Refused` the step fails: nobody else does it.
+    fn turned(stage: Turned) -> Vec<Vec<f32>> fails { Fault } { fail .Refused }
+    /// One operation as `math_ref` defines it, bit for bit. It is only asked for what `math_fits` allows. After `Refused`
+    /// the decoder does this one on the host and goes on. After `Lost` it drops the step.
+    fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { Fault };
+    /// `math` for a Dot, Mix or Gather over the first rows of a table. `a` is all of these rows, and only `a` says what the answer
+    /// is. `from` is a name under which a provider may have kept rows of an earlier call. It may use those that are the same, bit
+    /// for bit. Rows change without notice: after a clear, a step that was given up, or when another session goes on.
+    fn recall(from: Table, op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32]) -> Vec<u32> fails { Fault } {
+        Projector.math(op, rows, width, a, b, NO_FACTOR)?
+    }
+}
+
+/// The CPU reference of the kernels, one projection after the other. Slow, and bit for bit what the compiled kernels give.
+pub layer Projector.Scalar(w: view Weights): Projector {
+    fn run(stage: Stage) -> Vec<Vec<f32>> fails { Fault } { scalar(w, stage)? }
+    fn turned(stage: Turned) -> Vec<Vec<f32>> fails { Fault } { scalar_turned(w, stage)? }
+    fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { Fault } { math_ref(op, rows, width, a, b, k)? }
+}
+
+priv struct Rotation { input: u64, signs: Vec<u32>, scratch: Vec<u32> }
+
+priv fn words(b: [u8]) -> Vec<u32> { [std.bytes.load_u32_le(b, 4 * i) for i in 0..(b.len() / 4)] }
+
+/// The projection code of a format, if this fitq37 has it.
+pub fn projection(f: Format) -> Option<fitq37.Code> {
+    let known = try fitq37.kernel("fitq_project_${f.name()}")
+    if known is .Ok(.Project(code)) { .Some(code) } else { .None }
+}
+
+pub fn scalar(w: Weights, stage: Stage) -> Vec<Vec<f32>> fails { Fault } {
+    let turned: Vec<Rotation> = []
+    let out: Vec<Vec<f32>> = []
+    for c in stage.calls {
+        if c.matrix >= w.index.tensors.len() || c.input >= stage.inputs.len() { fail .Refused }
+        let t = w.index.tensors[c.matrix]
+        if stage.inputs[c.input].len() != t.inputs { fail .Refused }
+        if !(t.kind is .Packed(_)) { fail .Refused }
+        let signs = words(w.input_signs(c.matrix))
+        let place = turned.find_index { r => r.input == c.input && r.signs == signs } ?? turned.len()
+        if place == turned.len() {
+            let x = [v.to_bits() for v in stage.inputs[c.input]]
+            let scratch = fitq37.rotate(signs, x) catch { _ => fail .Refused }
+            turned.push(Rotation { input: c.input, signs, scratch })
+        }
+        out.push(projection_ref(w, c.matrix, turned[place].scratch)?)
+    }
+    out
+}
+
+pub fn scalar_turned(w: Weights, stage: Turned) -> Vec<Vec<f32>> fails { Fault } {
+    let out: Vec<Vec<f32>> = []
+    for c in stage.calls {
+        if c.matrix >= w.index.tensors.len() || c.input >= stage.inputs.len() { fail .Refused }
+        out.push(projection_ref(w, c.matrix, stage.inputs[c.input])?)
+    }
+    out
+}
+
+/// The projection kernel for one matrix, from what the input kernel leaves for it.
+priv fn projection_ref(w: Weights, matrix: u64, scratch: Vec<u32>) -> Vec<f32> fails { Fault } {
+    let t = w.index.tensors[matrix]
+    let .Packed(f) = t.kind else { fail .Refused }
+    let .Some(code) = projection(f) else { fail .Refused }
+    if scratch.len() != t.inputs + 128 { fail .Refused }
+    // The kernels read the order of version 4, the file has the one before it.
+    let streams = words(w.data(matrix))
+    k80.reorder_streams(mut streams, t.rows, t.inputs, f.code) catch { _ => fail .Refused }
+    let job = fitq37.Job {
+        code, rows: t.rows, inputs: t.inputs, streams, row_scales: words(w.row_scales(matrix)), output_signs: words(w.output_signs(matrix))
+        mask: std.slice.to_vec(w.mask(matrix)), scratch: scratch.clone()
+    }
+    let y = fitq37.project(job) catch { _ => fail .Refused }
+    [std.f32.from_bits(v) for v in y]
+}

@@ -1,0 +1,110 @@
+sm37/code.blood: OK
+sm37/image.blood: OK
+sm37/program.blood: OK
+frank_guard.py: OK
+pace2.py: OK
+out/v4c.cubin: OK
+out/s30.cubin: OK
+fitq_projection.h: OK
+fitq_core.h: OK
+fitq_cpu.cpp: OK
+SHA256SUMS: OK
+vectors/fq1p5.txt: OK
+vectors/fq1p75.txt: OK
+vectors/fq2p5.txt: OK
+vectors/fq2.txt: OK
+vectors/fq4p5.txt: OK
+vectors/fq4.txt: OK
+vectors/fq5p5.txt: OK
+vectors/fq5.txt: OK
+vectors/fq6.txt: OK
+ok   sysroot is Debian 11's glibc 2.31
+ok   31 CUDA and 24 NVML symbols pinned
+ok   supervisor.main libnvidia-ml.so.1, libpthread.so.0, libc.so.6, newest GLIBC_2.17, 24 driver symbols 
+ok   probe.main libcuda.so.1, libpthread.so.0, libc.so.6, newest GLIBC_2.17, 27 driver symbols 
+ok   admission verified owners, exit 0 
+ok   admission missing executable, exit 3 breach: PID 4242 on a die has missing /owners/4242/exe
+ok   admission still on one die, exit 3 breach: PID 4242 on a die has missing /owners/4242/exe
+ok   admission left both dies, exit 4 not yet: PID 4242 exited during process check
+ok   vacant board ['vacancy'], exit 0 
+ok   vacant board ['vacancy', '--corrected', '0,0,0,1281'], exit 0 
+ok   vacant board ['admission', '--engine', '/engine/llama-server.bin'], exit 4 not yet: 0 processes on die 0 and 0 on die 1
+ok   preflight 1.acorr=1280: exit 3 breach: die 1 lifetime corrected DRAM ECC 1280
+ok   preflight 1.acorr=1282: exit 3 breach: die 1 lifetime corrected DRAM ECC 1282
+ok   preflight 1.aunc=162: exit 3 breach: die 1 lifetime uncorrected DRAM ECC 162
+ok   preflight 1.sbe=2: exit 3 breach: die 1 retired pages 2 and 7
+ok   preflight 1.dbe=8: exit 3 breach: die 1 retired pages 1 and 8
+ok   preflight 1.pending=1: exit 3 breach: die 1 has a page waiting to be retired
+ok   preflight 1.vcorr=1: exit 3 breach: die 1 corrected ECC 1
+ok   preflight 0.vcorr=1: exit 3 breach: die 0 corrected ECC 1
+ok   preflight 0.vunc=1: exit 3 breach: die 0 uncorrected ECC 1
+ok   preflight 1.vunc=1: exit 3 breach: die 1 uncorrected ECC 1
+ok   preflight 1.uuid=GPU-foreign: exit 3 breach: die 1 is Tesla K80 GPU-foreign
+ok   preflight 0.uuid=GPU-foreign: exit 3 breach: die 0 is Tesla K80 GPU-foreign
+ok   withhold 97 W row 1, published 0, exit 3 breach: die 0 power 97000 mW
+ok   withhold 97 W row 8, published 7, exit 3 breach: die 0 power 97000 mW
+ok   volatile SBE on row eight, published 7, exit 3 breach: die 1 corrected ECC 1
+{"utc": 1798410426.1858902, "event": "pace", "sample": 1, "pace": 30}
+{"utc": 1798410426.185912, "event": "sample", "n": 1, "pace": 30, "maxima": [49, 42, 82000, 95000, 177000], "rows": [[49, 82000, 103000, 562, 2505, 0, 0, 0], [42, 95000, 117000, 562, 2505, 0, 0, 0]]}
+ok   duplicate guard timestamp cannot renew the revoked lease
+ok   vectors exit=2 CUDA calls=0  
+ok   no fd guard prevents CUDA initialization
+ok   vectors exit=3 CUDA calls=0  probe vectors fault Fault.LeaseExpired { pace: 0, age_ms: 8 } quarantine=false
+ok   revoked guard prevents CUDA initialization
+ok   vectors exit=3 CUDA calls=0  probe vectors fault Fault.LeaseExpired { pace: 30, age_ms: 485 } quarantine=false
+ok   stale guard prevents CUDA initialization
+ok   vectors exit=3 CUDA calls=0  probe vectors fault Fault.LeaseExpired { pace: 101, age_ms: 6 } quarantine=false
+ok   invalid guard prevents CUDA initialization
+{"utc": 1798410426.227354, "event": "pace", "sample": 1, "pace": 30}
+{"utc": 1798410426.2273898, "event": "sample", "n": 1, "pace": 30, "maxima": [49, 42, 82000, 95000, 177000], "rows": [[49, 82000, 103000, 562, 2505, 0, 0, 0], [42, 95000, 117000, 562, 2505, 0, 0, 0]]}
+ok   eight validated samples, initial pace 30
+ok   vectors exit=2 CUDA calls=0  
+ok   refused vectors {'CUDA_AUTO_BOOST': '1'} before cuInit
+ok   vectors exit=2 CUDA calls=0  
+ok   refused vectors {'CUDA_DEVICE_ORDER': 'FASTEST_FIRST'} before cuInit
+ok   other exit=2 CUDA calls=0  
+ok   refused other {} before cuInit
+ok   reject-s30 exit=3 CUDA calls=0  probe reject-s30 fault Fault.Bounds { 0: unexpected digest s30.cubin } quarantine=false
+ok   wrong s30.cubin refused before cuInit
+ok   vectors exit=3 CUDA calls=0  probe vectors fault Fault.Bounds { 0: unexpected digest v4c.cubin } quarantine=false
+ok   wrong v4c.cubin refused before cuInit
+ok   vectors exit=3 CUDA calls=0  probe vectors fault Fault.Bounds { 0: unexpected digest vectors.bin } quarantine=false
+ok   wrong vectors.bin refused before cuInit
+ok   reject-s30 exit=0 CUDA calls=12 {"camp":2,"probe":"reject-s30","ok":true,"quarantined":false,"lookup":"fitq_input","cuda":500} 
+ok   only nonzero CUDA return was 500
+ok   S30 missing fitq_input, no allocations or launches, clean rollback ['cuInit', 'cuDeviceGetCount', 'cuDeviceGet', 'cuDeviceGetAttribute', 'cuDeviceGetAttribute', 'cuDeviceGetAttribute', 'cuCtxCreate_v2', 'cuModuleLoadData', 'cuModuleGetFunction', 'cuCtxSetCurrent', 'cuModuleUnload', 'cuCtxDestroy_v2']
+ok   reject-s30 exit=3 CUDA calls=12  probe reject-s30 fault Fault.Quarantined quarantine=true
+ok   cuModuleUnload rollback failure disqualifies CUDA 500
+ok   reject-s30 exit=3 CUDA calls=12  probe reject-s30 fault Fault.Quarantined quarantine=true
+ok   cuCtxDestroy_v2 rollback failure disqualifies CUDA 500
+ok   reject-s30 exit=3 CUDA calls=10  probe reject-s30 fault Fault.Driver { step: cuModuleLoadData, code: 500 } quarantine=false
+ok   refused unrelated error cuModuleLoadData 500
+ok   reject-s30 exit=3 CUDA calls=12  probe reject-s30 fault Fault.Driver { step: cuModuleGetFunction, code: 719 } quarantine=false
+ok   refused unrelated error cuModuleGetFunction 719
+ok   vectors exit=0 CUDA calls=922 {"camp":2,"probe":"vectors","ok":true,"quarantined":false,"relative_l2_squared":[[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0]],"halves":18,"rows":2432,"masked":215} 
+ok   9 vectors, two halves each
+ok   vectors exit=3 CUDA calls=162  probe vectors fault Fault.OutputInvalid { 0: relative L2 above 1e-4 } quarantine=false
+ok   finite but wrong CPU output detected
+ok   exchange exit=0 CUDA calls=530 {"camp":2,"probe":"exchange","ok":true,"quarantined":false,"dies":2,"rows":3,"scatter":true} 
+ok   pitched copies ['cuMemcpy2DAsync_v2 die=0 srcType=2 dstType=1 w=12288 h=3 sp=36864 dp=12288 stream=0x57ea000000000003', 'cuMemcpy2DAsync_v2 die=1 srcType=2 dstType=1 w=12288 h=3 sp=36864 dp=12288 stream=0x57ea00000000000a', 'cuMemcpy2DAsync_v2 die=1 srcType=1 dstType=2 w=12288 h=3 sp=12288 dp=36864 stream=0x57ea00000000000a', 'cuMemcpy2DAsync_v2 die=0 srcType=1 dstType=2 w=12288 h=3 sp=12288 dp=36864 stream=0x57ea000000000003', 'cuMemcpy2DAsync_v2 die=0 srcType=2 dstType=2 w=12288 h=3 sp=36864 dp=12800 stream=0x57ea000000000003', 'cuMemcpy2DAsync_v2 die=1 srcType=2 dstType=2 w=12288 h=3 sp=36864 dp=12800 stream=0x57ea00000000000a']
+ok   dequant exit=0 CUDA calls=96 {"camp":2,"probe":"dequant","ok":true,"quarantined":false,"dies":2,"words_per_die":256} 
+ok   both dies, dequant, exact results
+ok   offset exit=0 CUDA calls=96 {"camp":2,"probe":"offset","ok":true,"quarantined":false,"dies":2,"words_per_die":256} 
+ok   both dies, offset, exact results
+ok   unsigned_weight exit=0 CUDA calls=96 {"camp":2,"probe":"unsigned_weight","ok":true,"quarantined":false,"dies":2,"words_per_die":256} 
+ok   both dies, unsigned_weight, exact results
+ok   unsigned_offset exit=0 CUDA calls=96 {"camp":2,"probe":"unsigned_offset","ok":true,"quarantined":false,"dies":2,"words_per_die":256} 
+ok   both dies, unsigned_offset, exact results
+ok   unsigned_offset exit=3 CUDA calls=96  probe unsigned_offset fault Fault.Driver { step: teardown, code: 719 } quarantine=true
+ok   explicit close failure suppresses success
+ok   dequant exit=3 CUDA calls=92  probe dequant fault Fault.OutputInvalid { 0: pointwise 0 0 } quarantine=false
+ok   wrong pointwise operation detected
+ok   vectors exit=3 CUDA calls=0  probe vectors fault Fault.LeaseExpired { pace: 0, age_ms: 99 } quarantine=false
+ok   revoked lease after leave prevents cuInit
+ok   sense 10 + Guard, samples=100 exit=0 
+PASS Camp 2 Debian 11 offline gate, 0 failed
+supervisor: OK
+k80: OK
+v4c.cubin: OK
+s30.cubin: OK
+vectors.bin: OK

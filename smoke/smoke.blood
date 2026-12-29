@@ -1,0 +1,787 @@
+/// End-to-end offline driver verification binary (locked to fake/libcuda.so.1 via `k80_fake_driver`).
+/// Exercises ALL 31 CUDA Driver API symbols through both `cuda` and the unified dual-die `k80` owner:
+///   smoke pointwise IMAGE ENTRY N         pointwise compatibility check (cuCtxSynchronize, cuMemcpyDtoH_v2)
+///   smoke lookup IMAGE ENTRY              one direct cuModuleGetFunction, without any upload or launch
+///   smoke widths                          full-width argument checks across 32-bit/64-bit boundaries
+///   smoke dual-proj CUBIN_PATH CODE R C   dual-die FITQ2 projection via cuModuleLoad + chunked async upload
+///   smoke lm-head CUBIN_PATH STAGE_BYTES  real 289 MiB/die lm_head (131072x3072 fq6) chunked upload + projection
+///   smoke exchange CUBIN_PATH ROWS        dual-die scalar (rows=1) or 2D batch (rows=2..64) exchange + scatter_2d
+///   smoke pipelined CUBIN_PATH [MODE]     mixed batch->scalar overlap and interleaved main-stream work
+///   smoke fork-join CUBIN_PATH RES_PATH   inter-stream fork/join (cuEventRecord + cuStreamWaitEvent) + secondary module
+///   smoke lease-page CUBIN_PATH FD        real 4 KiB NANO_GUARD_FD mmap lease enforcement & pace readout
+///   smoke quarantine CUBIN_PATH           verifies live fault latches quarantine with 0 teardown & 0 follow-up calls
+///   smoke timeout CUBIN_PATH              verifies wait_timeout_ms triggers Timeout + quarantine
+namespace smoke
+
+/// Only the fake exports this symbol. The loader binds it before main() (`-z now`), so this binary
+/// can never accidentally start against a real NVIDIA driver.
+priv extern service Lock {
+    fn fake() -> i32 = "k80_fake_driver"
+}
+
+const SCALE: f32 = 0.5
+const WRONG_VALUE: i32 = -2
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, cuda.Api, Lock } {
+        if Lock.fake() != 1 { return 4 }
+        let args = std.os.args()
+        if args.len() == 0 { return 2 }
+        let cmd = args[0]
+        if cmd == "widths" { return run_widths() }
+        if cmd == "lookup" && args.len() == 3 {
+            lookup(args[1], args[2]) catch {
+                cuda.Refused { code } => {
+                    std.sys.Stdio.eprintln("lookup $code")
+                    return 3
+                }
+            }
+            return 0
+        }
+        if cmd == "pointwise" && args.len() == 4 { return run_pointwise(args[1], args[2], args[3]) }
+        if cmd == "dual-proj" && args.len() == 5 {
+            let .Some(code) = parse_u64_or(args[2]) else { return 2 }
+            let .Some(rows) = parse_u64_or(args[3]) else { return 2 }
+            let .Some(cols) = parse_u64_or(args[4]) else { return 2 }
+            if std.sys.Env.var("NANO_GUARD_FD") is .Some(fd_s) {
+                let .Some(fd) = parse_u64_or(fd_s) else { return 2 }
+                if fd < 3 || fd > 2147483647 { return 2 }
+                let page = cuda.ControlPage.map_fd(fd.to_i32()) catch { cuda.Refused { .. } => return 3 }
+                let rc = run_dual_proj(args[1], code, rows, cols, .ControlPage(page))
+                cuda.ControlPage.unmap(move page) catch { cuda.Refused { .. } => return 3 }
+                return rc
+            }
+            return run_dual_proj(args[1], code, rows, cols, .Snapshot { pace: 80, age_ms: 10 })
+        }
+        if cmd == "lm-head" && args.len() == 3 { return run_lm_head(args[1], args[2]) }
+        if cmd == "exchange" && args.len() == 3 { return run_exchange(args[1], args[2]) }
+        if cmd == "pipelined" && (args.len() == 2 || args.len() == 3) {
+            return run_pipelined(args[1], if args.len() == 3 { args[2] } else { "plain" })
+        }
+        if cmd == "fork-join" && args.len() == 3 { return run_fork_join(args[1], args[2]) }
+        if cmd == "lease-page" && args.len() == 3 { return run_lease_page(args[1], args[2]) }
+        if cmd == "quarantine" && args.len() == 2 { return run_quarantine_persist(args[1]) }
+        if cmd == "timeout" && (args.len() == 2 || args.len() == 3) {
+            return run_timeout(args[1], if args.len() == 3 { args[2] } else { "single" })
+        }
+        return 2
+    }
+    0
+}
+
+priv fn parse_u64_or(s: str) -> Option<u64> {
+    let v = std.num.parse_u64(s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(v)
+}
+
+priv fn report_fault(f: k80.Fault) -> u8 needs { std.sys.Stdio } {
+    let msg = std.text.show(f)
+    std.sys.Stdio.eprintln("fault $msg")
+    3
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8)
+        | (bytes[off + 2].to_u32() << 16)
+        | (bytes[off + 3].to_u32() << 24)
+}
+
+// --- 1. Pointwise compatibility (exercises cuCtxSynchronize, cuMemcpyHtoD_v2, cuMemcpyDtoH_v2) ---
+
+priv fn close_pw(
+    move result: Result<Vec<u8>, cuda.Refused>,
+    move closed: Result<(), cuda.Refused>
+) -> Vec<u8> needs { std.sys.Stdio } fails { cuda.Refused } {
+    match move result {
+        .Err(first) => {
+            if closed is .Err(later) { std.sys.Stdio.eprintln("cleanup ${later.code}") }
+            fail first
+        }
+        .Ok(ys) => {
+            match move closed {
+                .Err(late) => fail late
+                .Ok(_) => ys
+            }
+        }
+    }
+}
+
+priv fn some_handle(handle: u64) -> u64 fails { cuda.Refused } {
+    if handle == 0 { fail cuda.Refused { code: WRONG_VALUE } }
+    handle
+}
+
+// A direct projection client never resolves fitq_input. Exercise its actual
+// lookup path independently of K80.open, including cleanup on a missing entry.
+priv fn lookup(path: str, name: str) needs { cuda.Api } fails { cuda.Refused } {
+    cuda.init()?
+    let dev = cuda.device(0)?
+    let ctx = some_handle(cuda.create_context(dev, cuda.CTX_SCHED_AUTO)?)?
+    let result = try lookup_in_context(path, name)
+    cuda.destroy_context(ctx)?
+    if result is .Err(e) { fail e }
+}
+
+priv fn lookup_in_context(path: str, name: str) needs { cuda.Api } fails { cuda.Refused } {
+    let module = some_handle(cuda.load_module_file(path)?)?
+    let found = try cuda.find_function(module, name)
+    cuda.unload_module(module)?
+    match found {
+        .Err(e) => fail e
+        .Ok(handle) => { let _ = some_handle(handle)? }
+    }
+}
+
+priv fn run_pointwise(path: str, entry: str, n_str: str) -> u8 needs { cuda.Api, std.sys.Fs, std.sys.Stdio } {
+    let .Some(n) = parse_u64_or(n_str) else { return 2 }
+    let image = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 2 }
+    let ys = pw_request(image.view_of(), entry, n) catch {
+        cuda.Refused { code } => {
+            std.sys.Stdio.eprintln("fault $code")
+            return 3
+        }
+    }
+    let text = std.bytes.Bytes.new()
+    for i in 0..n {
+        let y = ys[4 * i].to_u64()
+            | (ys[4 * i + 1].to_u64() << 8)
+            | (ys[4 * i + 2].to_u64() << 16)
+            | (ys[4 * i + 3].to_u64() << 24)
+        text.push_u64(y)
+        text.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(text.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn pw_request(image: [u8], name: str, n: u64) -> Vec<u8> needs { cuda.Api, std.sys.Stdio } fails { cuda.Refused } {
+    cuda.init()?
+    let dev = cuda.device(0)?
+    let major = if dev < 0 { -1 } else { cuda.attribute(dev, cuda.COMPUTE_CAPABILITY_MAJOR)? }
+    let minor = if major != 3 { -1 } else { cuda.attribute(dev, cuda.COMPUTE_CAPABILITY_MINOR)? }
+    let limit = if minor != 7 { -1 } else { cuda.attribute(dev, cuda.MAX_BLOCK_DIM_X)? }
+    if limit < n.to_i32() { fail cuda.Refused { code: WRONG_VALUE } }
+    let ctx = some_handle(cuda.create_context(dev, cuda.CTX_SCHED_AUTO)?)?
+    let res = try pw_in_ctx(image, name, n)
+    close_pw(move res, try cuda.destroy_context(ctx))?
+}
+
+priv fn pw_in_ctx(image: [u8], name: str, n: u64) -> Vec<u8> needs { cuda.Api, std.sys.Stdio } fails { cuda.Refused } {
+    let module = some_handle(cuda.load_module(image)?)?
+    let res = try pw_in_mod(module, name, n)
+    close_pw(move res, try cuda.unload_module(module))?
+}
+
+priv fn pw_in_mod(module: u64, name: str, n: u64) -> Vec<u8> needs { cuda.Api, std.sys.Stdio } fails { cuda.Refused } {
+    let function = some_handle(cuda.find_function(module, name)?)?
+    let owned: Vec<u64> = []
+    let res = try pw_transfer(function, n, mut owned)
+    while (try owned.pop()).ok() is .Some(address) {
+        res = try close_pw(move res, try cuda.free(address))
+    }
+    match move res {
+        .Ok(ys) => ys
+        .Err(first) => fail first
+    }
+}
+
+priv fn pw_buf(bytes: u64, mut owned: Vec<u64>) -> u64 needs { cuda.Api } fails { cuda.Refused } {
+    let address = some_handle(cuda.alloc(bytes)?)?
+    owned.push(address)
+    address
+}
+
+priv fn pw_transfer(function: u64, n: u64, mut owned: Vec<u64>) -> Vec<u8> needs { cuda.Api } fails { cuda.Refused } {
+    let q: Vec<u8> = [((0xfd + 37 * i) % 256).to_u8() for i in 0..n]
+    let x = std.bytes.Bytes.new()
+    for i in 0..n { x.push_u32_le((2.0 - 0.25 * (i % 32).to_f32()).to_bits()) }
+    let q_at = pw_buf(n, mut owned)?
+    let x_at = pw_buf(4 * n, mut owned)?
+    let out_at = pw_buf(4 * n, mut owned)?
+    cuda.copy_in(q_at, q.view_of())?
+    cuda.copy_in(x_at, x.view_of())?
+    cuda.launch_pointwise(function, [1, 1, 1], [n.to_u32(), 1, 1], 0, q_at, SCALE, x_at, out_at)?
+    cuda.synchronize()?
+    let ys: Vec<u8> = Vec.filled(4 * n, 0u8)
+    cuda.copy_out(mut ys, out_at)?
+    let back: Vec<u8> = Vec.filled(n, 0u8)
+    cuda.copy_out(mut back, q_at)?
+    if back != q { fail cuda.Refused { code: WRONG_VALUE } }
+    ys
+}
+
+// --- 2. Width checks ---
+
+priv fn run_widths() -> u8 needs { cuda.Api, std.sys.Stdio } {
+    let big = std.ffi.CSize.from_u64(0x100000004)
+    let context: u64 = 0
+    let dev: i32 = -1
+    let count: i32 = -1
+    let huge: u64 = 0
+    let at: u64 = 0
+    let free_b = std.ffi.CSize.from_u64(0)
+    let total_b = std.ffi.CSize.from_u64(0)
+    let four: Vec<u8> = Vec.filled(4, 0u8)
+    let five: Vec<u8> = Vec.filled(5, 0u8)
+    let codes: Vec<i32> = [
+        cuda.Api.init(0x80000001),
+        cuda.Api.init(0),
+        cuda.Api.device_count(mut count),
+        cuda.Api.device(mut dev, -5),
+        cuda.Api.device(mut dev, 0),
+        cuda.Api.create_context(mut context, 0x80000004, dev),
+        cuda.Api.create_context(mut context, 4, dev),
+        cuda.Api.mem_info(mut free_b, mut total_b),
+        cuda.Api.alloc(mut huge, std.ffi.CSize.from_u64(0x1000000000)),
+        cuda.Api.alloc(mut at, std.ffi.CSize.from_u64(4)),
+        cuda.Api.copy_in(at, five.view_of()),
+        cuda.Api.copy_out(mut four, at, big),
+        cuda.Api.launch_pointwise(0xf00000000000000f, 2, 3, 4, 5, 6, 0x80000007, 0, 11, -0.125, 12, 13),
+        cuda.Api.free(at),
+        cuda.Api.destroy_context(context)
+    ]
+    let text = std.bytes.Bytes.new()
+    for code in codes {
+        text.push_i64(code.to_i64())
+        text.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(text.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+// --- 3. Unified dual-die FITQ2 projection ---
+
+priv fn pattern_word(die_i: u64, idx: u64) -> u32 {
+    let v = (idx * 2654435761 + die_i * 97 + 17) & 0xffffffff
+    v.to_u32()
+}
+
+priv fn build_part_data(die_i: u64, plan: k80.PartPlan, masked: bool) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u8>) {
+    let stream_words = plan.streams_bytes / 4
+    let streams: Vec<u32> = Vec.with_capacity(stream_words)
+    for k in 0..stream_words { streams.push(pattern_word(die_i, k)) }
+
+    let scales: Vec<u32> = Vec.with_capacity(plan.rows)
+    for r in 0..plan.rows {
+        let s: f32 = 0.25 + ((r + die_i * 7) % 16).to_f32() * 0.0625
+        scales.push(s.to_bits())
+    }
+
+    let in_signs: Vec<u32> = Vec.with_capacity(plan.cols / 32)
+    for k in 0..(plan.cols / 32) { in_signs.push((0xa5a55a5a ^ (k * 13)).to_u32()) }
+
+    let out_signs: Vec<u32> = Vec.with_capacity(plan.rows / 32)
+    for k in 0..(plan.rows / 32) { out_signs.push((0x3c3cc3c3 ^ (k * 19 + die_i)).to_u32()) }
+
+    let mask: Vec<u8> = []
+    if masked {
+        for r in 0..plan.rows { mask.push(if (r + die_i) % 5 == 0 { 0u8 } else { 1u8 }) }
+    }
+    (streams, scales, in_signs, out_signs, mask)
+}
+
+// The fake computation samples two words per row. Read the complete packed matrix
+// back as well and undo v4 ordering independently of how the upload was chunked.
+priv fn verify_upload(mut dev: k80.K80, die: k80.Die, p: k80.PartPlan) needs { cuda.Api } fails { k80.Fault } {
+    let bytes = dev.download_chunked(die, p.streams, p.streams_bytes)?
+    let words: Vec<u32> = Vec.with_capacity(p.streams_bytes / 4)
+    for j in 0..(p.streams_bytes / 4) { words.push(read_u32_le(bytes.view_of(), j * 4)) }
+    k80.reorder_streams_inverse(mut words, p.rows, p.cols, p.code)?
+    for j in 0..words.len() {
+        if words[j] != pattern_word(die.index(), j) { fail .OutputInvalid("v4 upload mismatch") }
+    }
+}
+
+priv fn run_dual_proj(
+    cubin_path: str, code: u64, rows: u64, cols: u64, lease: k80.LeaseSource
+) -> u8 needs { cuda.Api, std.sys.Stdio } {
+    let masked = true
+    let p0 = k80.plan_part(code, rows, cols, 0, masked, 16) catch { f => return report_fault(f) }
+    let cfg = k80.Config {
+        generation: 1,
+        bank_bytes: [p0.end_offset + 4096, p0.end_offset + 4096],
+        headroom_bytes: k80.DEFAULT_HEADROOM,
+        stage_bytes: if lease is .ControlPage(_) { k80.DEFAULT_STAGE_BYTES } else { 4096 },
+        batch_enabled: false,
+        two_streams: false,
+        check_pci_bus: true,
+        wait_timeout_ms: k80.DEFAULT_WAIT_TIMEOUT_MS,
+        ctx_flags: cuda.CTX_SCHED_SPIN,
+        lease,
+        fitq_module: .File(cubin_path.clone()),
+        resident_cubin: .None,
+        codes: [code]
+    }
+    let dev = k80.K80.open(cfg) catch { f => return report_fault(f) }
+    defer k80.K80.release(move dev)
+    let plan0 = dev.reserve_part(.Zero, code, rows, cols, 0, masked) catch { f => return report_fault(f) }
+    let plan1 = dev.reserve_part(.One, code, rows, cols, 0, masked) catch { f => return report_fault(f) }
+    let plans = [plan0, plan1]
+
+    for die in [k80.Die.Zero, .One] {
+        let i = die.index()
+        let (streams, scales, in_signs, out_signs, mask) = build_part_data(i, plans[i], masked)
+        dev.upload_stored_streams(die, plans[i], streams.view_of()) catch { f => return report_fault(f) }
+        if plans[i].streams_bytes <= 1048576 {
+            verify_upload(mut dev, die, plans[i]) catch { f => return report_fault(f) }
+        }
+        dev.upload_part_metadata(die, plans[i], scales.view_of(), in_signs.view_of(), out_signs.view_of(), mask.view_of()) catch {
+            f => return report_fault(f)
+        }
+    }
+
+    let x: Vec<u32> = Vec.with_capacity(cols)
+    for j in 0..cols {
+        let v: f32 = 1.0 - ((j % 32).to_f32() * 0.0625)
+        x.push(v.to_bits())
+    }
+    let y = dev.run_dual_projection(plans, x.view_of()) catch { f => return report_fault(f) }
+    let up0 = dev.chunks_uploaded(.Zero)
+    let up1 = dev.chunks_uploaded(.One)
+    dev.close() catch { f => return report_fault(f) }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("chunks $up0 $up1\n")
+    for w in y {
+        out.push_u64(w.to_u64())
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+// --- 4. Real 289 MiB / 303 MB per die lm_head (131,072 x 3,072 fq6) chunked upload + projection ---
+
+priv fn run_lm_head(cubin_path: str, stage_s: str) -> u8 needs { cuda.Api, std.sys.Stdio } {
+    let .Some(stage_bytes) = parse_u64_or(stage_s) else { return 2 }
+    let code: u64 = 8
+    let rows: u64 = 131072
+    let cols: u64 = 3072
+    let p_check = k80.plan_part(code, rows, cols, 0, false, 16) catch { f => return report_fault(f) }
+    let cfg = k80.Config {
+        generation: 2,
+        bank_bytes: [p_check.end_offset + 65536, p_check.end_offset + 65536],
+        headroom_bytes: k80.DEFAULT_HEADROOM,
+        stage_bytes,
+        batch_enabled: false,
+        two_streams: false,
+        check_pci_bus: true,
+        wait_timeout_ms: k80.DEFAULT_WAIT_TIMEOUT_MS,
+        ctx_flags: cuda.CTX_SCHED_SPIN,
+        lease: .Snapshot { pace: 75, age_ms: 20 },
+        fitq_module: .File(cubin_path.clone()),
+        resident_cubin: .None,
+        codes: [code]
+    }
+    let dev = k80.K80.open(cfg) catch { f => return report_fault(f) }
+    defer k80.K80.release(move dev)
+    let plan0 = dev.reserve_part(.Zero, code, rows, cols, 0, false) catch { f => return report_fault(f) }
+    let plan1 = dev.reserve_part(.One, code, rows, cols, 0, false) catch { f => return report_fault(f) }
+    let plans = [plan0.clone(), plan1.clone()]
+
+    let piece_bytes = stage_bytes
+    let piece = std.bytes.Bytes.with_capacity(piece_bytes)
+    let piece_words = piece_bytes / 4
+    for k in 0..piece_words { piece.push_u32_le((0x11223344 ^ (k * 7)).to_u32()) }
+    let piece_alt = std.bytes.Bytes.with_capacity(piece_bytes)
+    for k in 0..piece_words { piece_alt.push_u32_le((0x55667788 ^ (k * 11)).to_u32()) }
+
+    let in_signs: Vec<u32> = Vec.with_capacity(cols / 32)
+    for k in 0..(cols / 32) { in_signs.push((0xa5a55a5a ^ (k * 13)).to_u32()) }
+    let out_signs: Vec<u32> = Vec.with_capacity(rows / 32)
+    for k in 0..(rows / 32) { out_signs.push((0x3c3cc3c3 ^ (k * 19)).to_u32()) }
+    let scales: Vec<u32> = Vec.with_capacity(rows)
+    for r in 0..rows {
+        let s: f32 = 0.5 + (r % 8).to_f32() * 0.125
+        scales.push(s.to_bits())
+    }
+    let empty_mask: Vec<u8> = []
+
+    for die in [k80.Die.Zero, .One] {
+        let i = die.index()
+        let p = plans[i].clone()
+        let sent: u64 = 0
+        while sent < p.streams_bytes {
+            let n = std.num.min(piece_bytes, p.streams_bytes - sent)
+            let src = if i == 0 { piece.view_of()[0..n] } else { piece_alt.view_of()[0..n] }
+            dev.upload_chunked(die, p.streams + sent, src) catch { f => return report_fault(f) }
+            sent += n
+        }
+        dev.upload_part_metadata(die, p, scales.view_of(), in_signs.view_of(), out_signs.view_of(), empty_mask.view_of()) catch {
+            f => return report_fault(f)
+        }
+    }
+
+    let x: Vec<u32> = Vec.with_capacity(cols)
+    for j in 0..cols {
+        let v: f32 = 0.5 - (j % 16).to_f32() * 0.0625
+        x.push(v.to_bits())
+    }
+    let y = dev.run_dual_projection(plans, x.view_of()) catch { f => return report_fault(f) }
+    let up0 = dev.chunks_uploaded(.Zero)
+    let up1 = dev.chunks_uploaded(.One)
+    let dn0 = dev.chunks_downloaded(.Zero)
+    let dn1 = dev.chunks_downloaded(.One)
+    dev.close() catch { f => return report_fault(f) }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("lm_head rows=${y.len()} bank=${plan0.end_offset} up=$up0,$up1 dn=$dn0,$dn1\n")
+    let probes: [u64; 6] = [0, 1, 131071, 131072, 131073, 262143]
+    for idx in probes {
+        out.push_u64(y[idx].to_u64())
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+// --- 5. Unified dual-die exchange (scalar 1D async & batch 2D async + scatter_2d) ---
+
+priv fn run_exchange(cubin_path: str, rows_s: str) -> u8 needs { cuda.Api, std.sys.Stdio } {
+    let .Some(rows) = parse_u64_or(rows_s) else { return 2 }
+    let batch = rows > 1
+    let (_, _, pitch_w) = k80.edge_layout(.Mixer, .Zero, batch)
+    let buf_bytes = rows * pitch_w * 4
+    let cfg = k80.Config {
+        generation: 3,
+        bank_bytes: [buf_bytes * 2 + 65536, buf_bytes * 2 + 65536],
+        headroom_bytes: k80.DEFAULT_HEADROOM,
+        stage_bytes: 65536,
+        batch_enabled: batch,
+        two_streams: false,
+        check_pci_bus: true,
+        wait_timeout_ms: k80.DEFAULT_WAIT_TIMEOUT_MS,
+        ctx_flags: cuda.CTX_SCHED_SPIN,
+        lease: .Snapshot { pace: 90, age_ms: 5 },
+        fitq_module: .File(cubin_path.clone()),
+        resident_cubin: .None,
+        codes: [4]
+    }
+    let dev = k80.K80.open(cfg) catch { f => return report_fault(f) }
+    defer k80.K80.release(move dev)
+    let r0 = dev.reserve_bank(.Zero, buf_bytes) catch { f => return report_fault(f) }
+    let r1 = dev.reserve_bank(.One, buf_bytes) catch { f => return report_fault(f) }
+    let dst0 = dev.reserve_bank(.Zero, buf_bytes) catch { f => return report_fault(f) }
+
+    let init0 = std.bytes.Bytes.with_capacity(buf_bytes)
+    let init1 = std.bytes.Bytes.with_capacity(buf_bytes)
+    for row in 0..rows {
+        for col in 0..pitch_w {
+            let v0: u32 = if col < 3072 { (0x10000000 + row * 10000 + col).to_u32() } else { 0 }
+            let v1: u32 = if col >= 4608 && col < 7680 { (0x20000000 + row * 10000 + col).to_u32() } else { 0 }
+            init0.push_u32_le(v0)
+            init1.push_u32_le(v1)
+        }
+    }
+    dev.upload_chunked(.Zero, r0.offset, init0.view_of()) catch { f => return report_fault(f) }
+    dev.upload_chunked(.One, r1.offset, init1.view_of()) catch { f => return report_fault(f) }
+
+    dev.exchange_complete(.Mixer, rows, [r0, r1]) catch { f => return report_fault(f) }
+    dev.exchange_complete(.Mixer, rows, [r0, r1]) catch { f => return report_fault(f) }
+    dev.scatter_2d(.Zero, dst0.offset, pitch_w * 4, r0.offset, pitch_w * 4, 3072 * 4, rows) catch {
+        f => return report_fault(f)
+    }
+    dev.sync_both() catch { f => return report_fault(f) }
+
+    let back0 = dev.download_chunked(.Zero, r0.offset, buf_bytes) catch { f => return report_fault(f) }
+    let back1 = dev.download_chunked(.One, r1.offset, buf_bytes) catch { f => return report_fault(f) }
+    let scat0 = dev.download_chunked(.Zero, dst0.offset, buf_bytes) catch { f => return report_fault(f) }
+    dev.close() catch { f => return report_fault(f) }
+
+    for row in 0..rows {
+        for col in 0..3072 {
+            let off_a = (row * pitch_w + col) * 4
+            let want_a = (0x10000000 + row * 10000 + col).to_u32()
+            let got_on_1 = read_u32_le(back1.view_of(), off_a)
+            let got_scat = read_u32_le(scat0.view_of(), off_a)
+            if got_on_1 != want_a || got_scat != want_a { return 5 }
+
+            let c2 = 4608 + col
+            let off_b = (row * pitch_w + c2) * 4
+            let want_b = (0x20000000 + row * 10000 + c2).to_u32()
+            let got_on_0 = read_u32_le(back0.view_of(), off_b)
+            if got_on_0 != want_b { return 6 }
+        }
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("exchange ok rows=$rows\n").view_of()) catch {
+        std.sys.IoError { .. } => return 1
+    }
+    0
+}
+
+// --- 6. Pipelined mixed batch->scalar exchange (`prior` + `next_side` + all 6 edges + foreign ticket) ---
+
+priv fn poll_until_done(mut dev: k80.K80, t: k80.ExchangeTicket) needs { cuda.Api } fails { k80.Fault } {
+    loop {
+        if dev.exchange_poll(t)? == .Complete { return }
+    }
+}
+
+priv fn run_pipelined(cubin_path: str, mode: str) -> u8 needs { cuda.Api, std.sys.Stdio } {
+    let rows: u64 = 4
+    let buf_bytes: u64 = rows * 9216 * 4
+    let cfg = k80.Config {
+        generation: 6,
+        bank_bytes: [buf_bytes * 2 + 65536, buf_bytes * 2 + 65536],
+        headroom_bytes: k80.DEFAULT_HEADROOM,
+        stage_bytes: 65536,
+        batch_enabled: true,
+        two_streams: false,
+        check_pci_bus: true,
+        wait_timeout_ms: k80.DEFAULT_WAIT_TIMEOUT_MS,
+        ctx_flags: cuda.CTX_SCHED_SPIN,
+        lease: .Snapshot { pace: 85, age_ms: 5 },
+        fitq_module: .File(cubin_path.clone()),
+        resident_cubin: .None,
+        codes: [4]
+    }
+    let dev = k80.K80.open(cfg) catch { f => return report_fault(f) }
+    defer k80.K80.release(move dev)
+    let r0 = dev.reserve_bank(.Zero, buf_bytes) catch { f => return report_fault(f) }
+    let r1 = dev.reserve_bank(.One, buf_bytes) catch { f => return report_fault(f) }
+    dev.zero_bank(.Zero, r0.offset, buf_bytes) catch { f => return report_fault(f) }
+    dev.zero_bank(.One, r1.offset, buf_bytes) catch { f => return report_fault(f) }
+
+    // 1. Exercise all 6 exchange edges end-to-end.
+    let edges: [k80.Edge; 7] = [.Router, .Mixer, .MixerExperts, .Attention(.Zero), .Attention(.One), .Dense, .Shared]
+    for e in edges {
+        dev.exchange_complete(e, 2, [r0, r1]) catch { f => return report_fault(f) }
+    }
+
+    // 2. Pipelined mixed batch (rows=4) -> scalar (rows=1) while batch uploads are still `.Uploading`!
+    // Under FAKE_CUDA_PENDING=2, this directly tests `k.xchg.prior` + single `next_side` non-aliasing.
+    let b_downs = dev.exchange_start(.Mixer, 4, [r0, r1]) catch { f => return report_fault(f) }
+    poll_until_done(mut dev, b_downs[0]) catch { f => return report_fault(f) }
+    // Batch must NOT forward while Die 1 download is still in flight.
+    let early = dev.exchange_forward(.Zero) catch { f => return report_fault(f) }
+    if early.is_some() { return 7 }
+    poll_until_done(mut dev, b_downs[1]) catch { f => return report_fault(f) }
+    let .Some(b_up0) = (dev.exchange_forward(.Zero) catch { f => return report_fault(f) }) else { return 8 }
+    let .Some(b_up1) = (dev.exchange_forward(.One) catch { f => return report_fault(f) }) else { return 8 }
+
+    // Immediately start a scalar exchange BEFORE polling b_up0 / b_up1 to completion!
+    // b_up0 targets Die 1 (`prior[1]`), b_up1 targets Die 0 (`prior[0]`).
+    let s_downs = dev.exchange_start(.Router, 1, [r0, r1]) catch { f => return report_fault(f) }
+    // Some callers rely on the next download to fence the previous upload.
+    let late = mode == "retired" || mode == "unclaimed" || mode == "replay"
+        || mode == "too-old" || mode == "wrong-generation"
+    if !late { poll_until_done(mut dev, b_up1) catch { f => return report_fault(f) } }
+    // Poll Die 0's scalar download and immediately forward s_up0 onto Die 1 while `prior[1]` (b_up0)
+    // is STILL actively pending on Die 1 — proves single `next_side` avoids event-handle aliasing!
+    poll_until_done(mut dev, s_downs[0]) catch { f => return report_fault(f) }
+    let .Some(s_up0) = (dev.exchange_forward(.Zero) catch { f => return report_fault(f) }) else { return 9 }
+    // Work on die 1 after its upload event is outside that event's fence.
+    let dst = dev.reserve_bank(.One, 512) catch { f => return report_fault(f) }
+    if mode == "queued" || mode == "sync" {
+        dev.scatter_2d(.One, dst.offset, 256, r1.offset, 256, 128, 2) catch { f => return report_fault(f) }
+    }
+    // Now poll `prior[1]` (b_up0 on Die 1) and finish the remaining scalar tickets.
+    if !late { poll_until_done(mut dev, b_up0) catch { f => return report_fault(f) } }
+    poll_until_done(mut dev, s_downs[1]) catch { f => return report_fault(f) }
+    let .Some(s_up1) = (dev.exchange_forward(.One) catch { f => return report_fault(f) }) else { return 10 }
+    poll_until_done(mut dev, s_up0) catch { f => return report_fault(f) }
+    if mode == "arrived" {
+        dev.scatter_2d(.One, dst.offset, 256, r1.offset, 256, 128, 2) catch { f => return report_fault(f) }
+    }
+    if mode == "in-flight" {
+        dev.close() catch { f => return report_fault(f) }
+        return 11
+    }
+    poll_until_done(mut dev, s_up1) catch { f => return report_fault(f) }
+    if mode == "retired" || mode == "replay" {
+        for t in [b_up0, b_up1] {
+            let got = dev.exchange_poll(t) catch { f => return report_fault(f) }
+            if got != .Complete { return 12 }
+        }
+    }
+    if mode == "too-old" {
+        dev.exchange_complete(.Router, 1, [r0, r1]) catch { f => return report_fault(f) }
+    }
+    if mode == "wrong-generation" { b_up1.generation += 1 }
+    if mode == "replay" || mode == "too-old" || mode == "wrong-generation" {
+        let _ = dev.exchange_poll(b_up1) catch { f => return report_fault(f) }
+        return 13
+    }
+    if mode == "sync" { dev.sync_both() catch { f => return report_fault(f) } }
+    dev.close() catch { f => return report_fault(f) }
+    std.sys.Stdio.write_out(std.bytes.of_str("pipelined ok\n").view_of()) catch {
+        std.sys.IoError { .. } => return 1
+    }
+    0
+}
+
+// --- 7. Inter-stream fork/join + secondary resident module via cuModuleLoadData ---
+
+priv fn run_fork_join(cubin_path: str, res_path: str) -> u8 needs { cuda.Api, std.sys.Fs, std.sys.Stdio } {
+    let res_img = std.sys.Fs.read(res_path) catch { std.sys.IoError { .. } => return 2 }
+    let cfg = k80.Config {
+        generation: 4,
+        bank_bytes: [65536, 65536],
+        headroom_bytes: k80.DEFAULT_HEADROOM,
+        stage_bytes: 4096,
+        batch_enabled: false,
+        two_streams: true,
+        check_pci_bus: true,
+        wait_timeout_ms: k80.DEFAULT_WAIT_TIMEOUT_MS,
+        ctx_flags: cuda.CTX_SCHED_SPIN,
+        lease: .Snapshot { pace: 80, age_ms: 5 },
+        fitq_module: .File(cubin_path.clone()),
+        resident_cubin: .Some(res_img),
+        codes: [4]
+    }
+    let dev = k80.K80.open(cfg) catch { f => return report_fault(f) }
+    defer k80.K80.release(move dev)
+    let out = std.bytes.Bytes.new()
+    for die in [k80.Die.Zero, .One] {
+        let r = dev.reserve_bank(die, 16) catch { f => return report_fault(f) }
+        dev.zero_bank(die, r.offset, 16) catch { f => return report_fault(f) }
+        let fn_side = dev.find_function(die, "side_mark", true) catch { f => return report_fault(f) }
+        let fn_main = dev.find_function(die, "main_combine", true) catch { f => return report_fault(f) }
+        let addr = dev.bank_base(die) + r.offset
+        let base_val = 100 + die.index() * 50
+        dev.fork_begin(die) catch { f => return report_fault(f) }
+        dev.launch_u64(die, true, fn_side, [1, 1, 1], [32, 1, 1], 0, [addr, base_val]) catch {
+            f => return report_fault(f)
+        }
+        dev.fork_join(die) catch { f => return report_fault(f) }
+        dev.launch_u64(die, false, fn_main, [1, 1, 1], [32, 1, 1], 0, [addr, 23]) catch {
+            f => return report_fault(f)
+        }
+        dev.wait_die(die) catch { f => return report_fault(f) }
+        let got = dev.download_chunked(die, r.offset, 4) catch { f => return report_fault(f) }
+        let val = read_u32_le(got.view_of(), 0)
+        out.push_u64(val.to_u64())
+        out.push_byte('\n')
+    }
+    dev.close() catch { f => return report_fault(f) }
+    std.sys.Stdio.write_out(out.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+// --- 8. Real 4 KiB NANO_GUARD_FD mmap lease page test + pace readout ---
+
+priv fn run_lease_page(cubin_path: str, fd_s: str) -> u8 needs { cuda.Api, std.sys.Stdio } {
+    let .Some(fd_u) = parse_u64_or(fd_s) else { return 2 }
+    let page = cuda.ControlPage.map_fd(fd_u.to_i32()) catch {
+        cuda.Refused { code } => {
+            std.sys.Stdio.eprintln("fault map $code")
+            return 3
+        }
+    }
+    let result = use_lease_page(cubin_path, page)
+    cuda.ControlPage.unmap(move page) catch { cuda.Refused { code } => {
+        std.sys.Stdio.eprintln("unmap $code")
+        return 3
+    } }
+    result
+}
+
+priv fn use_lease_page(cubin_path: str, page: cuda.ControlPage) -> u8 needs { cuda.Api, std.sys.Stdio } {
+    let cfg = k80.Config {
+        generation: 5,
+        bank_bytes: [65536, 65536],
+        headroom_bytes: k80.DEFAULT_HEADROOM,
+        stage_bytes: 4096,
+        batch_enabled: false,
+        two_streams: false,
+        check_pci_bus: true,
+        wait_timeout_ms: k80.DEFAULT_WAIT_TIMEOUT_MS,
+        ctx_flags: cuda.CTX_SCHED_SPIN,
+        lease: .ControlPage(page),
+        fitq_module: .File(cubin_path.clone()),
+        resident_cubin: .None,
+        codes: [4]
+    }
+    let dev = k80.K80.open(cfg) catch { f => return report_fault(f) }
+    defer k80.K80.release(move dev)
+    let pace = dev.lease_pace() catch { f => return report_fault(f) }
+    let r = dev.reserve_bank(.Zero, 64) catch { f => return report_fault(f) }
+    dev.zero_bank(.Zero, r.offset, 64) catch { f => return report_fault(f) }
+    dev.sync_both() catch { f => return report_fault(f) }
+    dev.close() catch { f => return report_fault(f) }
+    std.sys.Stdio.write_out(std.bytes.of_str("lease ok pace=$pace\n").view_of()) catch {
+        std.sys.IoError { .. } => return 1
+    }
+    0
+}
+
+// --- 9. Quarantine persistence (live fault -> 0 teardown + follow-up refused with 0 driver calls) ---
+
+priv fn run_quarantine_persist(cubin_path: str) -> u8 needs { cuda.Api, std.sys.Stdio } {
+    let cfg = k80.Config {
+        generation: 7,
+        bank_bytes: [65536, 65536],
+        headroom_bytes: k80.DEFAULT_HEADROOM,
+        stage_bytes: 4096,
+        batch_enabled: false,
+        two_streams: false,
+        check_pci_bus: true,
+        wait_timeout_ms: k80.DEFAULT_WAIT_TIMEOUT_MS,
+        ctx_flags: cuda.CTX_SCHED_SPIN,
+        lease: .Snapshot { pace: 80, age_ms: 5 },
+        fitq_module: .File(cubin_path.clone()),
+        resident_cubin: .None,
+        codes: [4]
+    }
+    let dev = k80.K80.open(cfg) catch { f => return report_fault(f) }
+    defer k80.K80.release(move dev)
+    let r = dev.reserve_bank(.Zero, 64) catch { f => return report_fault(f) }
+    // First live operation succeeds, making `live = true`.
+    dev.zero_bank(.Zero, r.offset, 64) catch { f => return report_fault(f) }
+    // Trigger a live fault via a foreign exchange ticket -> must latch quarantine without freeing.
+    let bogus = k80.ExchangeTicket { generation: 999, serial: 42, die: .Zero, op: .Download, slot: 0 }
+    let first_err = match (try dev.exchange_poll(bogus)) {
+        .Ok(_) => return 11
+        .Err(f) => std.text.show(f)
+    }
+    // Any subsequent operation on `dev` OR a fresh `K80.open` must fail with `Quarantined` and 0 driver calls.
+    let second_err = match (try dev.close()) {
+        .Ok(_) => return 12
+        .Err(f) => std.text.show(f)
+    }
+    let third_err = match (try k80.K80.open(cfg)) {
+        .Ok(unexpected) => {
+            k80.K80.release(move unexpected)
+            return 13
+        }
+        .Err(f) => std.text.show(f)
+    }
+    std.sys.Stdio.eprintln("q1=$first_err\nq2=$second_err\nq3=$third_err")
+    3
+}
+
+// --- 10. GPU wait timeout enforcement ---
+
+priv fn run_timeout(cubin_path: str, which: str) -> u8 needs { cuda.Api, std.sys.Stdio } {
+    let cfg = k80.Config {
+        generation: 8,
+        bank_bytes: [65536, 65536],
+        headroom_bytes: k80.DEFAULT_HEADROOM,
+        stage_bytes: 4096,
+        batch_enabled: false,
+        two_streams: false,
+        check_pci_bus: true,
+        wait_timeout_ms: 25,
+        ctx_flags: cuda.CTX_SCHED_SPIN,
+        lease: .Snapshot { pace: 80, age_ms: 5 },
+        fitq_module: .File(cubin_path.clone()),
+        resident_cubin: .None,
+        codes: [4]
+    }
+    let dev = k80.K80.open(cfg) catch { f => return report_fault(f) }
+    defer k80.K80.release(move dev)
+    let r = dev.reserve_bank(.Zero, 5120) catch { f => return report_fault(f) }
+    if which == "exchange" {
+        let s = dev.reserve_bank(.One, 5120) catch { f => return report_fault(f) }
+        dev.exchange_complete(.Router, 1, [r, s]) catch { f => return report_fault(f) }
+    } else if which == "sync" {
+        dev.scatter_2d(.Zero, r.offset + 256, 64, r.offset, 64, 64, 1) catch { f => return report_fault(f) }
+        dev.sync_both() catch { f => return report_fault(f) }
+    } else if which == "single" || which == "defer" {
+        dev.zero_bank(.Zero, r.offset, 64) catch { f => return report_fault(f) }
+        if which == "defer" { return 0 }
+    } else { return 2 }
+    dev.close() catch { f => return report_fault(f) }
+    0
+}

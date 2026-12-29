@@ -1,0 +1,173 @@
+/// Strict parsers for Linux PCI and hwmon sysfs text attributes.
+///
+/// Verified against Linux 7.4-rc7:
+/// - `drivers/pci/pci-sysfs.c`: `vendor` and `device` emit `"0x%04x\n"`.
+/// - `drivers/hwmon/hwmon.c`: `name` emits `"%s\n"`, `HWMON_ID_FORMAT` is `"hwmon%d"`,
+///   and numeric attributes emit `"%lld\n"`.
+/// - `drivers/gpu/drm/nouveau/nouveau_hwmon.c` and `Documentation/ABI/testing/sysfs-class-hwmon`:
+///   `name` is `"nouveau"`, `temp1_input` is millidegrees Celsius, and optional `power1_input`
+///   is microwatts (`nvkm_iccsense_read_all`). `power1_cap` is microwatts too, and nouveau has none yet.
+namespace hwmon
+
+/// NVIDIA PCI vendor ID (`0x10de`).
+pub const PCI_VENDOR_NVIDIA: u16 = 0x10de
+
+/// Tesla K80 (GK210) PCI device ID (`0x102d`, `nvkm/engine/device/pci.c`).
+pub const PCI_DEVICE_K80: u16 = 0x102d
+
+/// Expected hwmon chip driver name (`nouveau_hwmon.c`).
+pub const HWMON_DRIVER_NAME: str = "nouveau"
+
+/// Hard upper bound for a single Linux sysfs attribute (`PAGE_SIZE`, `sysfs_emit`).
+pub const MAX_SYSFS_BYTES: u64 = 4096
+
+/// Physical and unit-sanity bounds for GK210 `temp1_input` in millidegrees Celsius.
+/// Lower bound (1.000 C) rejects 0, leaked negative nouveau errnos, and raw Celsius (< 1000).
+/// Upper bound (150.000 C) allows reading overheating dies above the 135 C shutdown default
+/// while rejecting 0xff (255 C) dead registers and microdegree unit mistakes.
+pub const TEMP_MIN_MILLICELSIUS: u32 = 1_000
+pub const TEMP_MAX_MILLICELSIUS: u32 = 150_000
+
+/// Physical and unit-sanity bounds for GK210 `power1_input` in microwatts.
+/// Lower bound (1.000 W) rejects 0 (never fake unsupported power), leaked negative errnos from
+/// `nvkm_iccsense_read_all`, and watt/milliwatt unit mistakes.
+/// Upper bound (300.000 W/die) allows observing real over-cap spikes while rejecting impossible
+/// shunt readings or nanowatt unit mistakes.
+pub const POWER_MIN_MICROWATTS: u64 = 1_000_000
+pub const POWER_MAX_MICROWATTS: u64 = 300_000_000
+
+/// Linux `ida_alloc` hwmon class IDs are non-negative `int` (`0 ..= i32::MAX`).
+const HWMON_ID_MAX: u64 = 2_147_483_647
+
+@derive(Eq, Show)
+pub enum ParseError {
+    Empty,
+    MissingNewline,
+    Malformed { detail: str },
+    OutOfRange { value: i64, min: i64, max: i64 },
+}
+
+/// Strips the single trailing `\n` emitted by Linux `sysfs_emit`, rejecting empty input,
+/// missing trailing newline, `\r`, extra lines, NUL bytes, and surrounding whitespace.
+priv fn strip_sysfs_line(raw: str) -> str fails { ParseError } {
+    let n = raw.len()
+    if n == 0 { fail .Empty }
+    if raw.byte(n - 1) != '\n' { fail .MissingNewline }
+    let body = raw[0..n - 1]
+    if body.len() == 0 { fail .Empty }
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b == '\n' || b == '\r' || b == 0 {
+            fail .Malformed { detail: "unexpected control byte or multiple lines" }
+        }
+    }
+    body.clone()
+}
+
+priv fn lower_hex_nibble(b: u8) -> u16 fails { ParseError } {
+    if b >= '0' && b <= '9' { return (b - '0').to_u16() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10).to_u16() }
+    fail .Malformed { detail: "expected lowercase hex digit" }
+}
+
+/// Parses a Linux PCI sysfs 16-bit hex ID formatted as exact `"0x%04x\n"`.
+pub fn parse_pci_id(raw: str) -> u16 fails { ParseError } {
+    let body = strip_sysfs_line(raw)?
+    if body.len() != 6 || body.byte(0) != '0' || body.byte(1) != 'x' {
+        fail .Malformed { detail: "expected 0x followed by 4 lowercase hex digits" }
+    }
+    let d0 = lower_hex_nibble(body.byte(2))?
+    let d1 = lower_hex_nibble(body.byte(3))?
+    let d2 = lower_hex_nibble(body.byte(4))?
+    let d3 = lower_hex_nibble(body.byte(5))?
+    (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+}
+
+/// Parses a Linux hwmon `name` attribute formatted as `"%s\n"`.
+/// Rejects whitespace, dashes, `*`, and non-printable bytes per `sysfs-class-hwmon`.
+pub fn parse_hwmon_name(raw: str) -> str fails { ParseError } {
+    let body = strip_sysfs_line(raw)?
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b <= ' ' || b >= 127 || b == '-' || b == '*' {
+            fail .Malformed { detail: "invalid character in hwmon name" }
+        }
+    }
+    body
+}
+
+/// Parses a Linux hwmon class directory name formatted as `"hwmon%d"` with canonical
+/// non-negative decimal ID (`hwmon0`, `hwmon1`, ..., no leading zeros like `hwmon01`).
+pub fn parse_hwmon_chip_id(entry_name: str) -> u32 fails { ParseError } {
+    if !entry_name.starts_with("hwmon") || entry_name.len() <= 5 {
+        fail .Malformed { detail: "expected hwmon<N>" }
+    }
+    let suffix = entry_name[5..entry_name.len()]
+    if suffix.len() == 1 && suffix.byte(0) == '0' {
+        return 0
+    }
+    if suffix.byte(0) < '1' || suffix.byte(0) > '9' {
+        fail .Malformed { detail: "non-canonical hwmon index" }
+    }
+    for i in 1..suffix.len() {
+        let b = suffix.byte(i)
+        if b < '0' || b > '9' {
+            fail .Malformed { detail: "non-digit in hwmon index" }
+        }
+    }
+    let id = std.num.parse_u64(suffix) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Malformed { detail: "hwmon index overflow" }
+    }
+    if id > HWMON_ID_MAX {
+        fail .Malformed { detail: "hwmon index exceeds Linux int range" }
+    }
+    id.to_u32()
+}
+
+/// Parses a canonical base-10 signed integer formatted by Linux `hwmon_attr_show` (`"%lld\n"`).
+/// Rejects leading `+`, leading zeros (`045000`, `-0`), whitespace, floats, and overflow.
+pub fn parse_linux_i64(raw: str) -> i64 fails { ParseError } {
+    let body = strip_sysfs_line(raw)?
+    if body.len() == 1 && body.byte(0) == '0' {
+        return 0
+    }
+    let start: u64 = if body.byte(0) == '-' { 1 } else { 0 }
+    if start >= body.len() {
+        fail .Malformed { detail: "dangling minus sign" }
+    }
+    let first = body.byte(start)
+    if first < '1' || first > '9' {
+        fail .Malformed { detail: "non-canonical integer syntax" }
+    }
+    for i in (start + 1)..body.len() {
+        let b = body.byte(i)
+        if b < '0' || b > '9' {
+            fail .Malformed { detail: "non-digit in integer" }
+        }
+    }
+    std.num.parse_i64(body) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Malformed { detail: "integer out of i64 range" }
+    }
+}
+
+/// Parses `temp1_input` in millidegrees Celsius and checks physical/unit bounds.
+pub fn parse_temp_millicelsius(raw: str) -> u32 fails { ParseError } {
+    let v = parse_linux_i64(raw)?
+    let lo = TEMP_MIN_MILLICELSIUS.to_i64()
+    let hi = TEMP_MAX_MILLICELSIUS.to_i64()
+    if v < lo || v > hi {
+        fail .OutOfRange { value: v, min: lo, max: hi }
+    }
+    v.to_u32()
+}
+
+/// Parses `power1_input` or `power1_cap` in microwatts and checks physical/unit bounds.
+pub fn parse_power_microwatts(raw: str) -> u64 fails { ParseError } {
+    let v = parse_linux_i64(raw)?
+    let lo = POWER_MIN_MICROWATTS.to_i64()
+    let hi = POWER_MAX_MICROWATTS.to_i64()
+    if v < lo || v > hi {
+        fail .OutOfRange { value: v, min: lo, max: hi }
+    }
+    v.to_u64()
+}

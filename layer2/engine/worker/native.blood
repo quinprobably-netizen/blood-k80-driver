@@ -1,0 +1,232 @@
+namespace drm_ffi
+
+// The storage order is input group, output tile, word. Splitting a file
+// contiguously would give each die half the inputs. Slice the rows inside
+// each group of 16 inputs, then reorder whole 128-row slabs for v4.
+fn Die.stream(mut die: Die, w: decode.Weights, id: u64, f: decode.Format, first: u64, rows: u64)
+    -> buffers.Mapping needs { queue.Kernel } fails { Stop } {
+    let t = w.index.tensors[id]
+    let code = f.code
+    let tile = 4 * f.words()
+    let groups = resident.CHUNK / (tile * 8)
+    let src = w.data(id)
+    let load = die.bank.begin_weight(0, rows / 16 * (t.inputs / 16) * tile) catch { why => fail .Bank(why) }
+    for col in 0..t.inputs/16 {
+        let at = (col * (t.rows/16) + first/16) * tile
+        let left = rows / 128
+        while left > 0 {
+            let count = std.num.min(groups, left)
+            let n = count * 8 * tile
+            let part = src[at..at+n]
+            if code != 2 && code != 4 && code != 8 {
+                let values = words(part)
+                k80.reorder_streams(mut values, count*128, 16, code) catch { _ => fail .Invalid(.Format) }
+                let packed = std.bytes.Bytes.with_capacity(n)
+                for v in values { packed.push_u32_le(v) }
+                die.bank.append(load, packed.view_of()) catch { why => fail .Bank(why) }
+            } else {
+                die.bank.append(load, part) catch { why => fail .Bank(why) }
+            }
+            at += n
+            left -= count
+        }
+    }
+    die.bank.commit(load) catch { why => fail .Bank(why) }
+}
+
+priv struct Slab { rows: u64, weights: Vec<buffers.Mapping> }
+
+fn Die.slab(mut die: Die, w: decode.Weights, id: u64, f: decode.Format, first: u64, rows: u64)
+    -> Slab needs { queue.Kernel } fails { Stop } {
+    let end = first + rows
+    let mask = w.mask(id)
+    let scales = w.row_scales(id)[4*first..4*end]
+    if !finite(scales) { fail .Invalid(.Number) }
+    let weights: Vec<buffers.Mapping> = [
+        die.stream(w, id, f, first, rows)?,
+        die.put(1, scales)?,
+        die.put(2, w.input_signs(id))?,
+        die.put(3, w.output_signs(id)[first/8..end/8])?,
+        if mask.is_empty() { absent() } else { die.put(4, mask[first..end])? },
+    ]
+    Slab { rows, weights }
+}
+
+// Scope this cache to one immutable set of mapped files and one pair of
+// contexts. It carries no token history. An expert need not be touched at all.
+struct Native {
+    board: Board
+    slabs: Vec<Vec<Slab>>
+    why: Option<Stop>
+    math_work: MathWork
+}
+
+fn Native.new(w: decode.Weights, dual: bool, order: fitq37.Order = .Card) -> Native needs { queue.Kernel } fails { Stop } { Native.open(w, dual, Video {}, order)? }
+
+/// The same with more in the memory of the cards. Whether all of it fits is settled here, before any weight is read. After that
+/// `n.board.dies[0].bank` has room for `video.kv` bytes in `Visible`. A result does not say where its weights were.
+fn Native.open(w: decode.Weights, dual: bool, video: Video, order: fitq37.Order = .Card) -> Native needs { queue.Kernel } fails { Stop } {
+    let rows: u64 = 0
+    let inputs: u64 = 0
+    for t in w.index.tensors {
+        if t.kind is .Packed(f) {
+            let size = planner.layout(f.name(), t.rows, t.inputs, false) catch { _ => fail .Invalid(.Format) }
+            if size[0] != t.bytes() { fail .Invalid(.Length) }
+            if rows < t.rows { rows = t.rows }
+            if inputs < t.inputs { inputs = t.inputs }
+        }
+    }
+    if rows == 0 { fail .Invalid(.Shape) }
+    let board = Board.open(Room { dies: if dual { 2 } else { 1 }, workspaces: 2, rows, inputs, video, order })?
+    expect(mut board, w, video) catch { why => {
+        board.poison()
+        fail why
+    } }
+    Native { board: move board, slabs: [[] for _ in 0..w.index.tensors.len()], why: .None, math_work: MathWork.new() }
+}
+
+/// First row and rows of each die's slab. Whole groups of 128, and a matrix of one group stays on die 0.
+priv fn split(rows: u64, dies: u64) -> Vec<(u64, u64)> {
+    if dies != 2 || rows < 256 { return [(0, rows)] }
+    let left = rows / 256 * 128
+    [(0, left), (left, rows - left)]
+}
+
+/// Tells the banks what may come, so that they can make their pools as large as it takes. No weights are read or loaded here:
+/// a matrix still comes with the first stage that needs it. Only blocks on the card are taken at once.
+priv fn expect(mut board: Board, w: decode.Weights, video: Video) needs { queue.Kernel } fails { Stop } {
+    if video.weights { for die in mut board.dies { die.bank.place_role(0, .Visible) catch { why => fail .Bank(why) } } }
+    for id in 0..w.index.tensors.len() {
+        let t = w.index.tensors[id]
+        let .Packed(f) = t.kind else { continue }
+        let masked = !w.mask(id).is_empty()
+        let parts = split(t.rows, board.dies.len())
+        for side in 0..parts.len() {
+            let size = planner.layout(f.name(), parts[side].1, t.inputs, masked) catch { _ => fail .Invalid(.Format) }
+            for role in 0..(if masked { 5u64 } else { 4 }) {
+                board.dies[side].bank.expect_weight(role, size[role]) catch { why => fail .Bank(why) }
+            }
+        }
+    }
+    if !video.asked() { return }
+    for side in 0..board.dies.len() {
+        let later = resident.Limits { system: LATER, video: if side == 0 { video.kv } else { 0 } }
+        board.dies[side].bank.admit(later) catch { why => fail .Bank(why) }
+    }
+}
+
+/// Puts what a call needs on the dies, if it isn't there.
+priv fn Native.place(mut n: Native, w: decode.Weights, id: u64) needs { queue.Kernel } fails { Stop } {
+    if !n.slabs[id].is_empty() { return }
+    let t = w.index.tensors[id]
+    let .Packed(f) = t.kind else { fail .Invalid(.Format) }
+    let parts = split(t.rows, n.board.dies.len())
+    for side in 0..parts.len() {
+        let slab = n.board.dies[side].slab(w, id, f, parts[side].0, parts[side].1)?
+        n.slabs[id].push(move slab)
+    }
+}
+
+/// What the inputs of a stage are: vectors for the input kernel, or what that would leave of them for the projection.
+@derive(Copy, Eq)
+priv enum Form { Plain, Turned }
+
+/// All calls of a stage, in their order, on both dies at once. Both are idle again when it returns. After a failure neither
+/// is ever asked for anything again.
+fn Native.stage(mut n: Native, w: decode.Weights, stage: decode.Stage) -> Vec<Vec<f32>> needs { queue.Kernel } fails { Stop } {
+    n.launch(w, stage, .Plain)?
+}
+
+/// The same for inputs that the host has turned. The input kernel doesn't run.
+fn Native.turned(mut n: Native, w: decode.Weights, stage: decode.Turned) -> Vec<Vec<f32>> needs { queue.Kernel } fails { Stop } {
+    let inputs = [[f32.from_bits(v) for v in x] for x in stage.inputs]
+    n.launch(w, decode.Stage { inputs, calls: stage.calls.clone() }, .Turned)?
+}
+
+fn Native.launch(mut n: Native, w: decode.Weights, stage: decode.Stage, form: Form) -> Vec<Vec<f32>> needs { queue.Kernel } fails { Stop } {
+    if n.board.lost { fail .Lost }
+    n.attempt(w, stage, form) catch { why => {
+        n.board.poison()
+        if n.why.is_none() { n.why = .Some(why) }
+        fail why
+    } }
+}
+
+priv fn Native.attempt(mut n: Native, w: decode.Weights, stage: decode.Stage, form: Form) -> Vec<Vec<f32>> needs { queue.Kernel } fails { Stop } {
+    // Refuse all of it before the first call of any of it.
+    for c in stage.calls {
+        if c.matrix >= n.slabs.len() || c.input >= stage.inputs.len() { fail .Invalid(.Frame) }
+        let t = w.index.tensors[c.matrix]
+        if !(t.kind is .Packed(_)) { fail .Invalid(.Format) }
+        // The projection finds 128 words for sums behind its inputs.
+        let long = match form { .Plain => t.inputs, .Turned => t.inputs + 128 }
+        if stage.inputs[c.input].len() != long || !decode.finite(stage.inputs[c.input].view_of()) { fail .Invalid(.Number) }
+    }
+    for c in stage.calls { n.place(w, c.matrix)? }
+    n.board.fly(w, n.slabs, stage, form)?
+}
+
+layer OnCard(w: view decode.Weights, state: view std.sync.Mutex<Native>): decode.Projector needs { queue.Kernel } {
+    fn run(stage: decode.Stage) -> Vec<Vec<f32>> fails { decode.Fault } {
+        let result = state.with { mut n =>
+            try n.stage(w, stage)
+        }
+        match move result { .Ok(v) => v, .Err(_) => fail .Lost }
+    }
+    fn turned(stage: decode.Turned) -> Vec<Vec<f32>> fails { decode.Fault } {
+        let result = state.with { mut n => try n.turned(w, stage) }
+        match move result { .Ok(v) => v, .Err(_) => fail .Lost }
+    }
+    fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { decode.Fault } {
+        offload(state, op, rows, width, a, b, k)?
+    }
+    fn recall(from: decode.Table, op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32]) -> Vec<u32> fails { decode.Fault } {
+        offload_from(state, .Some(from), op, rows, width, a, b, 0)?
+    }
+}
+
+// An idle fence does not show which version of a reused mapping the
+// hardware read. Keep this bring-up check until cache invalidation is
+// demonstrated on the spare. A 128-row group is independent, so we need
+// at most 128 rows of unpacked reference input even for the output head.
+priv const GROUP: u64 = 128
+
+priv fn rotated(w: decode.Weights, id: u64, x: [f32], order: fitq37.Order = .Card) -> Vec<u32> fails { Stop } {
+    let signs = words(w.input_signs(id))
+    let bits = [v.to_bits() for v in x]
+    try {
+        if order == .Compat { fitq37.rotate_compat(signs, bits)? } else { fitq37.rotate(signs, bits)? }
+    } catch { _ => fail .Invalid(.Number) }
+}
+
+// `y` is what a die gave for the rows from `begin` on.
+priv fn check_group(w: decode.Weights, id: u64, begin: u64, scratch: Vec<u32>, y: [f32], order: fitq37.Order = .Card) fails { Stop } {
+    let t = w.index.tensors[id]
+    let .Packed(f) = t.kind else { fail .Invalid(.Format) }
+    let .Some(code) = decode.projection(f) else { fail .Invalid(.Format) }
+    let end = begin + GROUP
+    if begin % GROUP != 0 || end > t.rows || y.len() != GROUP { fail .Invalid(.Length) }
+    let stream = w.data(id)
+    let mask = w.mask(id)
+    let groups = t.rows / GROUP
+    let width = 8 * f.words()
+    let packed: Vec<u32> = Vec.with_capacity(width * (t.inputs/16))
+    for col in 0..t.inputs/16 {
+        let from = (col * groups + begin / GROUP) * width
+        for j in 0..width { packed.push(std.bytes.load_u32_le(stream, 4 * (from+j))) }
+    }
+    k80.reorder_streams(mut packed, GROUP, t.inputs, f.code) catch { _ => fail .Invalid(.Format) }
+    let job = fitq37.Job {
+        code, rows: GROUP, inputs: t.inputs, streams: move packed
+        row_scales: words(w.row_scales(id)[begin*4..end*4])
+        output_signs: words(w.output_signs(id)[begin/8..end/8])
+        mask: if mask.is_empty() { [] } else { mask[begin..end].to_vec() }
+        scratch: scratch.clone()
+    }
+    let expected = try {
+        if order == .Compat { fitq37.project_compat(job)? } else { fitq37.project(job)? }
+    } catch { _ => fail .Invalid(.Number) }
+    for i in 0..GROUP {
+        if y[i].to_bits() != expected[i] { fail .Invalid(.Mismatch(begin+i)) }
+    }
+}

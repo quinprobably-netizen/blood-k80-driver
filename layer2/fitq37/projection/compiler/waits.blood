@@ -1,0 +1,182 @@
+namespace fitq37
+
+// Time between instructions. For arithmetic, exchanges and predicates this card does not check whether a result is
+// there, so the code has to wait. No wait covers a load from memory, so the card has to track those by itself. They get
+// NVIDIA's distances all the same.
+//
+// Each number is the shortest distance that NVIDIA's compiler leaves in the v4c image (verify/floors.tsv), plus one
+// cycle for arithmetic and predicates and one or two for memory and exchanges. One instruction at a time, never two
+// together. The FP64 forms and conversions are not in that image. Their numbers are from ../../check-parity/fp64.tsv.
+
+/// More than one wait holds, so something has to stand between a load and its reader.
+priv const LOAD_LATENCY: u64 = 42
+
+/// Cycles from an instruction to the first one that may read what it writes.
+priv fn latency(op: Op) -> u64 {
+    if is_load(op) { LOAD_LATENCY } else if is_exchange(op) { 26 } else if is_wide(op) { 11 } else { 10 }
+}
+
+/// A predicate or the carry flag.
+priv const FLAG_LATENCY: u64 = 14
+
+/// NVIDIA never leaves fewer cycles between two conversions, whatever they read.
+priv const CONVERSIONS_APART: u64 = 4
+
+/// Cycles until something that an instruction reads may be written. Memory and exchanges read late.
+priv fn hold(op: Op) -> u64 {
+    if is_load(op) || is_store(op) || is_exchange(op) { 25 }
+    else if op == .DMul { 4 } else if is_wide(op) || is_conversion(op) { 2 } else { 1 }
+}
+
+/// NVIDIA leaves 32 cycles in one piece between a load and the first use of what it brings. One such gap serves every
+/// load in front of it. How long a load really takes is up to the card.
+priv const GAP: u64 = 32
+
+/// The longest wait that a control word holds.
+priv const LONGEST: u64 = 32
+
+/// Cycles after the instruction whatever follows.
+priv fn least(i: Inst) -> u64 {
+    if i.d == 1 { return 17 } // the first one
+    if i.op is .Branch | .Exit { 16 } else { 1 }
+}
+
+/// Before the first instruction of a loop.
+priv const INTO_LOOP: u64 = 9
+
+/// Registers, predicates and the carry flag, in one row.
+priv const PLACES: u64 = 270
+priv fn place_of(reg: u64) -> u64 { if reg >= FLAGS { 256 + (reg - FLAGS) } else { reg } }
+
+/// What is still under way: cycles from now until a place may be read and written, and what no gap has followed yet.
+priv struct Board { read: Vec<u64>, write: Vec<u64>, fresh: Vec<bool> }
+
+priv fn Board.new() -> Board {
+    Board { read: Vec.filled(PLACES, 0), write: Vec.filled(PLACES, 0), fresh: Vec.filled(PLACES, false) }
+}
+
+priv fn Board.pass(mut b: Board, cycles: u64) {
+    for k in 0..PLACES {
+        b.read[k] = b.read[k].saturating_sub(cycles)
+        b.write[k] = b.write[k].saturating_sub(cycles)
+        if cycles >= GAP { b.fresh[k] = false }
+    }
+}
+
+/// The later of the two for everything.
+priv fn Board.join(mut b: Board, other: Board) {
+    for k in 0..PLACES {
+        b.read[k] = std.num.max(b.read[k], other.read[k])
+        b.write[k] = std.num.max(b.write[k], other.write[k])
+        b.fresh[k] = b.fresh[k] || other.fresh[k]
+    }
+}
+
+/// Cycles that have to pass before `i` can start, and whether it reads something fresh.
+priv fn Board.owed(b: Board, i: Inst) -> (u64, bool) {
+    let t = touches(i)
+    let most: u64 = 0
+    let gap = false
+    for r in t.reads {
+        most = std.num.max(most, b.read[place_of(r)])
+        gap = gap || b.fresh[place_of(r)]
+    }
+    for w in t.writes { most = std.num.max(most, b.write[place_of(w)]) }
+    (most, gap)
+}
+
+priv fn Board.start(mut b: Board, i: Inst) {
+    let t = touches(i)
+    for r in t.reads { b.write[place_of(r)] = std.num.max(b.write[place_of(r)], hold(i.op)) }
+    for w in t.writes {
+        let k = place_of(w)
+        let ready = if w == CONVERTER { CONVERSIONS_APART } else if w >= FLAGS { FLAG_LATENCY } else { latency(i.op) }
+        b.read[k] = ready
+        b.write[k] = std.num.max(b.write[k], ready)
+        b.fresh[k] = is_load(i.op)
+    }
+}
+
+/// The blocks that can come directly before each one. The only branches are to the block itself or to an earlier one.
+priv fn before(blocks: Vec<Vec<Inst>>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for _ in blocks { out.push([]) }
+    for b in 0..blocks.len() {
+        let last = blocks[b][blocks[b].len() - 1]
+        if last.op == .Branch { out[last.imm].push(b) }
+        if b + 1 < blocks.len() && (last.when != ALWAYS || !(last.op is .Branch | .Exit)) { out[b + 1].push(b) }
+    }
+    out
+}
+
+/// Cycles from each instruction to the next, by block. They only grow, so the search ends.
+priv fn waits(blocks: Vec<Vec<Inst>>) -> Vec<Vec<u64>> fails { Refused } {
+    let out: Vec<Vec<u64>> = []
+    for b in blocks { out.push([least(i) for i in b]) }
+    let from = before(blocks)
+    for b in 1..blocks.len() { if from[b].contains(b) { lengthen_last(mut out[b - 1], INTO_LOOP) } }
+    let ends = [Board.new() for _ in blocks]
+    let settled = false
+    while !settled {
+        settled = true
+        for b in 0..blocks.len() {
+            let start = Board.new()
+            for p in from[b] { start.join(ends[p]) }
+            // What the first instruction still waits for has to be spent before the block, on every way into it.
+            let (cycles, gap) = start.owed(blocks[b][0])
+            if cycles > 0 || gap {
+                settled = false
+                for p in from[b] {
+                    let last = out[p][out[p].len() - 1]
+                    let wanted = if gap { GAP } else { last + cycles }
+                    if wanted > LONGEST || wanted == last { fail .Wait { at: 0 } }
+                    lengthen_last(mut out[p], wanted)
+                }
+                break
+            }
+            ends[b] = within(blocks[b], mut out[b], start)?
+        }
+    }
+    out
+}
+
+priv fn lengthen_last(mut w: Vec<u64>, least: u64) {
+    let last = w.len() - 1
+    w[last] = std.num.max(w[last], least)
+}
+
+/// Lengthens the waits of one block until nothing in it comes too early. Gives what is under way behind it.
+priv fn within(block: Vec<Inst>, mut w: Vec<u64>, start: Board) -> Board fails { Refused } {
+    // Each round but the last adds at least a cycle, and no wait goes beyond LONGEST.
+    for _ in 0..(block.len() * LONGEST + 1) {
+        let board = start.clone()
+        let again = false
+        for n in 0..block.len() {
+            let (cycles, gap) = board.owed(block[n])
+            if cycles > 0 || gap {
+                if n == 0 { fail .Wait { at: 0 } }
+                // A gap is in one piece, so it goes directly in front.
+                let wanted = if gap { GAP } else { std.num.min(LONGEST, w[n - 1] + cycles) }
+                board.pass(wanted - w[n - 1])
+                if wanted >= GAP { for k in 0..PLACES { board.fresh[k] = false } }
+                w[n - 1] = wanted
+                let left = board.owed(block[n]).0
+                if left > 0 {
+                    // No room there. Earlier waits have to grow, and everything after them has to be seen again.
+                    let k = n - 1
+                    while w[k] == LONGEST {
+                        if k == 0 { fail .Wait { at: n } }
+                        k -= 1
+                    }
+                    w[k] = std.num.min(LONGEST, w[k] + left)
+                    again = true
+                    break
+                }
+            }
+            board.start(block[n])
+            board.pass(w[n])
+        }
+        if !again { return board }
+    }
+    fail .Wait { at: 0 }
+}

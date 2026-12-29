@@ -1,0 +1,255 @@
+namespace drm_ffi
+
+// Stages whose inputs the host has turned, on the two simulated dies of scheduler_card_tests.blood. Only the projection kernel runs:
+// one launch on each die for a call, or for two calls once somebody has asked for pairs. In the end a whole model in parity. What
+// goes for any other stage as well is in scheduler_tests and pairs_tests. No evidence about a GK210.
+
+/// This stage as the host turns it, with an input for each call. The numbers are what the input kernel leaves for the projection, so
+/// the answers have to be those of `decode.scalar` for the stage itself.
+priv fn turned_from(w: decode.Weights, s: decode.Stage) -> decode.Stage fails { fitq37.Refused } {
+    let out = decode.Stage { inputs: [], calls: [] }
+    for c in s.calls {
+        let scratch = fitq37.rotate(words(w.input_signs(c.matrix)), [v.to_bits() for v in s.inputs[c.input]])?
+        out.calls.push(decode.Call { matrix: c.matrix, input: out.inputs.len() })
+        out.inputs.push([f32.from_bits(v) for v in scratch])
+    }
+    out
+}
+
+priv fn as_words(s: decode.Stage) -> decode.Turned {
+    decode.Turned { inputs: [[v.to_bits() for v in x] for x in s.inputs], calls: s.calls.clone() }
+}
+
+test "turned inputs give the answers of whole stages in every format, alone and in pairs" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let names: Vec<str> = [Q, K, V, GATE, OUT, "layers.0.ffn.w1", "layers.0.ffn.w2", "layers.1.mixer.q_proj", "layers.1.mixer.k_proj"]
+    let formats: Vec<decode.Kind> = []
+    for name in names {
+        let kind = w.index.tensors[w.index.find(name)?].kind
+        assert !formats.contains(kind)
+        formats.push(kind)
+    }
+    // Each matrix twice, for two tokens. ffn.w2 has 256 inputs and all others 128.
+    let calls: Vec<(str, u64)> = []
+    for i in 0..9 { calls.push((names[i].clone(), if i == 6 { 1 } else { 0 })) }
+    for i in 0..9 { calls.push((names[8 - i].clone(), if i == 2 { 3 } else { 2 })) }
+    let code = programs()?
+    for fused in [false, true] { for (left, right) in [((30u64, 2u64), (30u64, 2u64)), ((900, 1), (3, 0)), ((3, 0), (900, 1)), ((1, 0), (1, 0))] {
+        let m = std.sync.Mutex.new(new_desk(left, right, code))
+        defer drop_desk(move m)
+        provide { Twins(m) } {
+            let n = if fused { paired(w, true)? } else { Native.new(w, true)? }
+            for salt in [1u64, 50] {
+                let s = stage_of(w, calls.view_of(), salt)?
+                assert same(n.turned(w, as_words(turned_from(w, s)?))?, decode.scalar(w, s)?)
+            }
+            n.board.finish()?
+        }
+        m.with { mut d =>
+            // Nine matrices, four of them on both dies, and no launch of the input kernel.
+            let vectors: u64 = if fused { 2 } else { 1 }
+            assert d.launches.len() * vectors == 2 * 2 * 13
+            for l in d.launches { assert !l.input && l.vectors == vectors }
+            for c in d.chips { for o in c.objects { assert !o.held && o.at == 0 } }
+        }
+    } }
+}
+
+test "whole stages and turned ones in turns, and a turned input is sent to a workspace once" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let m = std.sync.Mutex.new(new_desk((50, 2), (50, 2), programs()?))
+    defer drop_desk(move m)
+    provide { Twins(m) } {
+        let n = Native.new(w, true)?
+        let calls: Vec<(str, u64)> = [(K, 0), (V, 0), (K, 0), (HEAD, 0)]
+        for salt in 1u64..=3 {
+            let s = stage_of(w, calls.view_of(), salt)?
+            assert same(n.stage(w, s)?, decode.scalar(w, s)?)
+            // The projection asks nobody for signs, so all four can have the same words.
+            let one = turned_from(w, stage_of(w, [(K, 0)], salt)?)?
+            let t = as_words(decode.Stage { inputs: one.inputs.clone(), calls: s.calls.clone() })
+            let before = m.with { mut d => stored(d) }
+            assert same(n.turned(w, t)?, decode.scalar_turned(w, t)?)
+            // Six writes for each of eight slabs, and the words once for each workspace.
+            assert m.with { mut d => stored(d) } - before == 8 * 6 + 4
+        }
+        n.board.finish()?
+    }
+}
+
+test "a turned stage is refused as a whole, before any call" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let good = turned_from(w, odd_stage(w, 6)?)?
+    for wrong in 0u64..7 {
+        let m = std.sync.Mutex.new(new_desk((3, 1), (3, 1), programs()?))
+        defer drop_desk(move m)
+        provide { Twins(m) } {
+            let n = Native.new(w, true)?
+            let s = good.clone()
+            // The last call, so that all others are fine.
+            match wrong {
+                0 => { s.calls[2].input = 3 }
+                1 => { s.calls[2].matrix = w.index.tensors.len() }
+                2 => { s.calls[2].matrix = w.index.find("embed_tokens.weight")? }
+                3 => { let _ = s.inputs[2].pop()? }
+                // What a whole stage would have.
+                4 => { s.inputs[2].truncate(128) }
+                5 => { s.inputs[2][5] = f32.from_bits(0x7fc00000) }
+                // The sum.
+                _ => { s.inputs[2][128] = f32.from_bits(0x7f800000) }
+            }
+            let before = count(m)
+            assert (try n.turned(w, as_words(s))) is .Err(Stop.Invalid(_)) && count(m) == before && n.board.lost
+            assert (try n.turned(w, as_words(good))) is .Err(Stop.Lost) && count(m) == before
+        }
+    }
+}
+
+/// Every call of a stage fails once, in one of three ways. Each launch is a projection and two questions about health.
+priv fn each_turned_call_fails(fused: bool, launches: u64) -> bool fails { Stop, decode.Unusable, decode.Fault, fitq37.Refused } {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let s = odd_stage(w, 3)?
+    let want = decode.scalar(w, s)?
+    let t = turned_from(w, s)?
+    let code = programs()?
+    let whole = wreck_in(.Turned, w, t, want, code, fused, .None, .None)?
+    let fine = whole.right && whole.why.is_none() && !whole.shut && whole.execs == [3 * launches, 3 * launches]
+    let beside: [u64; 2] = [0, 0]
+    for i in 0..whole.calls.len() {
+        let how: How = match i % 3 { 0 => .Refuse(5), 1 => .Refuse(19), _ => .Vanish }
+        let o = wreck_in(.Turned, w, t, want, code, fused, .Some((i, how)), .None)?
+        if o.why.is_none() || o.right || o.calls.len() != i + 1 || !o.shut { fine = false }
+        if whole.calls[i].beside { beside[whole.calls[i].die] += 1 }
+    }
+    fine && beside[0] > 10 && beside[1] > 10
+}
+
+// On each die a pair and a single launch, or three single ones.
+test "the first trouble with turned inputs is the last call for both dies, in pairs" { assert each_turned_call_fails(true, 2)? }
+
+test "the first trouble with turned inputs is the last call for both dies, one by one" { assert each_turned_call_fails(false, 3)? }
+
+test "a write of turned inputs that did not arrive" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let s = odd_stage(w, 7)?
+    let want = decode.scalar(w, s)?
+    let t = turned_from(w, s)?
+    let code = programs()?
+    let whole = wreck_in(.Turned, w, t, want, code, true, .None, .None)?
+    let inputs: u64 = 0
+    let others: u64 = 0
+    let harmless: u64 = 0
+    for i in 0..whole.calls.len() {
+        if !(whole.calls[i].what is .Store) { continue }
+        let o = wreck_in(.Turned, w, t, want, code, true, .Some((i, .Hollow)), .None)?
+        assert o.right != o.shut
+        if o.right { harmless += 1 }
+        if o.why is .Some(.Copy) { inputs += 1 }
+        if o.why is .Some(.Die(d, .NotWritten(_))) && d == whole.calls[i].die { others += 1 }
+    }
+    // For each of the four launches its words, and then y, commands and fence. Code, bank and descriptor are there from the stage before.
+    assert inputs == 4 && others == 4 * 3 && harmless == 4 * 3
+}
+
+test "trouble with either vector of a turned pair ends both dies" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let s = odd_stage(w, 4)?
+    let want = decode.scalar(w, s)?
+    let t = turned_from(w, s)?
+    let code = programs()?
+    for die in 0u64..2 {
+        // The pair comes first on either die.
+        let rows = 128 * (1 + die)
+        let first = 128 * die
+        for (number, ill, reason) in [
+            (0u64, Ill.Trap, execute.Error.Unwritten(.Project, rows)), (0, .Word(rows + 7, 0x7f800000), .NotFinite(.Project, rows + 7))
+            (0, .Word(3, 0xffc00000), .NotFinite(.Project, 3)), (0, .Word(2 * rows, 0x3f800000), .Overrun(.Project, 2 * rows))
+            (0, .Lost, .GivenUp(.Project)), (0, .Dies, .Faulted(.Project)), (1, .Dies, .Faulted(.Project)), (2, .Stuck, .Late(.Project))
+        ] {
+            let o = wreck_in(.Turned, w, t, want, code, true, .None, .Some((die, number, ill)))?
+            assert o.why is .Some(.Die(d, why)) && d == die && why == reason
+            assert o.shut && o.execs[die] == number + 1
+        }
+        // Finite and wrong, in the first vector and in the second. Only the comparison with the CPU can see it.
+        for vector in 0u64..2 { for place in [0u64, rows - 1] {
+            let o = wreck_in(.Turned, w, t, want, code, true, .None, .Some((die, 0, .Word(vector * rows + place, 0x3f800000))))?
+            assert o.why is .Some(.Invalid(.Mismatch(row))) && row == first + place && o.shut
+        } }
+    }
+}
+
+test "two turned inputs need the larger scratch" {
+    let w = matrices([(896, 640), (256, 128)])?
+    defer decode.Weights.close(move w)
+    let s = decode.Stage { inputs: [vector(640, 1), vector(128, 2), vector(640, 3), vector(128, 4)], calls: [] }
+    for (matrix, input) in [(0u64, 0u64), (1, 1), (1, 3), (0, 2), (1, 1)] { s.calls.push(decode.Call { matrix, input }) }
+    let want = decode.scalar(w, s)?
+    let t = as_words(turned_from(w, s)?)
+    let code = programs()?
+    for grown in [true, false] {
+        let m = std.sync.Mutex.new(new_desk((25, 1), (25, 1), code))
+        defer drop_desk(move m)
+        provide { Twins(m) } {
+            let n = Native.new(w, true)?
+            if grown {
+                n.fuse_pairs(w)?
+                assert same(n.turned(w, t)?, want)
+                n.board.finish()?
+            } else {
+                // Without it there is no launch, and no write past the end either.
+                n.board.fused = true
+                assert (try n.turned(w, t)) is .Err(Stop.Invalid(.Length)) && n.board.lost
+            }
+        }
+        m.with { mut d => assert d.launches.len() == (if grown { 2 * 3 } else { 0 }) }
+    }
+}
+
+/// The parts go to the dies, and the math stays here as in `Projections`. A model in parity asks for nothing else.
+priv layer Parts(w: view decode.Weights, state: view std.sync.Mutex<Native>, asked: view std.sync.Mutex<Vec<decode.Turned>>): decode.Projector
+    needs { queue.Kernel } {
+    fn run(_stage: decode.Stage) -> Vec<Vec<f32>> fails { decode.Fault } { fail .Refused }
+    fn turned(stage: decode.Turned) -> Vec<Vec<f32>> fails { decode.Fault } {
+        asked.with { mut all => all.push(stage.clone()) }
+        match move (state.with { mut n => try n.turned(w, stage) }) { .Ok(v) => v, .Err(_) => fail .Lost }
+    }
+    fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { decode.Fault } {
+        decode.math_ref(op, rows, width, a, b, k)?
+    }
+}
+
+test "a model in parity goes through both dies, in single launches and in pairs" {
+    let (w, net) = decode.Fixture.make(174, [12, 14, 16, 20, 32, 36, 40, 44, 48])?.load()?
+    defer decode.Weights.close(move w)
+    net.enter_parity()
+    let code = programs()?
+    for (run, fused) in [("7,15,3", true), ("7,15", false), ("31", true)] {
+        // The scores and everything that the layers remember.
+        let want = provide { decode.Projector.Scalar(w) } { decode.trace(net, w, [run.clone()])? }
+        let m = std.sync.Mutex.new(new_desk((8, 1), (11, 1), code))
+        defer drop_desk(move m)
+        let stages: Vec<decode.Turned> = []
+        provide { Twins(m) } {
+            let state = std.sync.Mutex.new(if fused { paired(w, true)? } else { Native.new(w, true)? })
+            let asked: std.sync.Mutex<Vec<decode.Turned>> = std.sync.Mutex.new([])
+            let got = provide { Parts(w, state, asked) } { try decode.trace(net, w, [run.clone()]) }
+            stages = std.sync.Mutex.into_inner(move asked)
+            let n = std.sync.Mutex.into_inner(move state)
+            assert got is .Ok(bytes) && bytes.view_of() == want.view_of()
+            n.board.finish()?
+        }
+        let vectors: u64 = 0
+        for s in stages { for c in s.calls { vectors += if w.index.tensors[c.matrix].rows >= 256 { 2 } else { 1 } } }
+        // Both parts of a projection find each other, whatever else is in the stage. So nothing is left alone, for one token either.
+        m.with { mut d =>
+            assert vectors > 100 && d.launches.len() == (if fused { vectors / 2 } else { vectors })
+            for l in d.launches { assert !l.input && l.vectors == (if fused { 2 } else { 1 }) }
+        }
+    }
+}

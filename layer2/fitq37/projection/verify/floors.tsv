@@ -1,0 +1,303 @@
+# Shortest distances in NVIDIA's code, in cycles. Made by waits.py from the listing of the v4c image.
+# instruction	dependency	place	cycles	kernel	from	to
+BAR.SYNC	next	any	1	fitq_many8	0x88a8	0x88b0
+BFI	next	any	0	fitq_project8_fq6	0x3c8	0x3d0
+BFI	read	register	10	fitq_project8_fq6	0x3c8	0x428
+BFI	write after read	register	181	fitq_project8_fq6	0x3c8	0x690
+BFI	write again	register	10	fitq_project8_fq6	0x3c8	0x428
+BRA	next	any	15	fitq_many8	0x2510	0x2518
+BRX	next	any	15	fitq_many8	0x528	0x530
+EXIT	next	any	16	fitq_many8	0x60	0x68
+F2I.FTZ.U32.F32.TRUNC	next	any	0	fitq_many8	0x6720	0x6728
+F2I.FTZ.U32.F32.TRUNC	read	register	9	fitq_many8	0x670	0x698
+F2I.FTZ.U32.F32.TRUNC	write after read	register	4	fitq_many8	0x45e0	0x4608
+F2I.FTZ.U32.F32.TRUNC	write again	register	18	fitq_project_fq6	0x88	0xb8
+FADD	next	any	0	fitq_many8	0x8930	0x8938
+FADD	read	register	9	fitq_many8	0x8c68	0x8c78
+FADD	write after read	flag	1	fitq_many8	0x8c68	0x8c70
+FADD	write after read	register	0	fitq_many8	0x8d58	0x8d60
+FADD	write again	register	9	fitq_many8	0x8c68	0x8c78
+FFMA	next	any	0	fitq_many8	0xc98	0xca0
+FFMA	read	register	9	fitq_many8	0xe60	0xe90
+FFMA	write after read	register	0	fitq_many8	0xd68	0xd70
+FFMA	write again	register	9	fitq_many8	0xe60	0xe90
+FFMA.S	next	any	16	fitq_many	0x4450	0x4458
+FMUL	next	any	0	fitq_many8	0x8708	0x8710
+FMUL	read	register	9	fitq_many8	0x8d18	0x8d28
+FMUL	write after read	register	0	fitq_project_fq5p5	0x1510	0x1518
+FMUL	write again	register	9	fitq_many8	0x91e8	0x9210
+FMUL.S	next	any	15	fitq_many2	0x9bb0	0x9bb8
+FMUL32I	next	any	0	fitq_many8	0x8f88	0x8f90
+FMUL32I	read	register	9	fitq_many8	0x8fd8	0x8ff0
+FMUL32I	write after read	register	0	fitq_project8_fq5p5	0x3130	0x3138
+FMUL32I	write again	register	9	fitq_many8	0x8fd8	0x8ff0
+I2F.F32.S32.RP	next	any	0	fitq_many8	0x530	0x538
+I2F.F32.S32.RP	read	register	9	fitq_many2	0x6418	0x6450
+I2F.F32.S32.RP	write again	register	9	fitq_many2	0x6418	0x6450
+I2I.S32.S32	next	any	0	fitq_many8	0x5a8	0x5b0
+I2I.S32.S32	read	register	9	fitq_many8	0x4628	0x4648
+I2I.S32.S32	write after read	register	0	fitq_many8	0x4628	0x4630
+I2I.S32.S32	write again	register	18	fitq_many8	0x4638	0x4670
+IADD	next	any	0	fitq_many8	0x408	0x410
+IADD	read	flag	13	fitq_many8	0x3a8	0x3b8
+IADD	read	register	9	fitq_many8	0x6a8	0x6b8
+IADD	write after read	flag	0	fitq_project8_fq4	0x298	0x2a0
+IADD	write after read	register	0	fitq_many8	0x30d8	0x30e0
+IADD	write again	flag	13	fitq_project8_fq5p5	0x558	0x570
+IADD	write again	register	9	fitq_many8	0x27d0	0x27f0
+IADD.X	next	any	0	fitq_many8	0x98	0xa0
+IADD.X	read	register	9	fitq_many8	0x98	0xa8
+IADD.X	write after read	flag	0	fitq_many8	0x4018	0x4020
+IADD.X	write after read	register	0	fitq_many2	0xd3d8	0xd3e0
+IADD.X	write again	register	1	fitq_many	0xdb18	0xdb28
+IADD32I	next	any	0	fitq_many8	0x608	0x610
+IADD32I	read	flag	13	fitq_many8	0x2008	0x2010
+IADD32I	read	register	9	fitq_many8	0xad0	0xae0
+IADD32I	write after read	flag	0	fitq_many4	0x488	0x490
+IADD32I	write after read	register	0	fitq_many8	0x918	0x920
+IADD32I	write again	flag	13	fitq_many8	0x4010	0x4020
+IADD32I	write again	register	9	fitq_many8	0x25f0	0x2638
+IADD32I.X	next	any	1	fitq_project8_fq5p5	0x638	0x640
+IADD32I.X	read	register	16	fitq_many	0x10a60	0x10a70
+IADD32I.X	write after read	flag	1	fitq_project8_fq5p5	0x638	0x648
+IADD32I.X	write after read	register	17	fitq_project8_fq1p5	0x5b0	0x5c8
+ICMP.EQ	next	any	0	fitq_many8	0x27f0	0x27f8
+ICMP.EQ	read	register	9	fitq_many8	0x7f8	0x820
+ICMP.EQ	write after read	register	0	fitq_many8	0x27f0	0x27f8
+ICMP.EQ	write again	register	27	fitq_project8_fq6	0x338	0x390
+ICMP.NE	next	any	0	fitq_many8	0x8eb0	0x8eb8
+ICMP.NE	read	register	9	fitq_many8	0x8df8	0x8e18
+ICMP.NE	write after read	register	0	fitq_many8	0x9318	0x9320
+ICMP.NE	write again	register	22	fitq_input	0x248	0x290
+IMAD	next	any	0	fitq_many8	0x7b0	0x7b8
+IMAD	read	flag	13	fitq_many8	0x7b0	0x7e0
+IMAD	read	register	9	fitq_many8	0x6e8	0x6f0
+IMAD	write after read	register	0	fitq_many8	0x2798	0x27a0
+IMAD	write again	flag	13	fitq_many2	0x6690	0x66a0
+IMAD	write again	register	9	fitq_many8	0x2688	0x26a0
+IMAD.HI	next	any	0	fitq_project8_fq5p5	0x3018	0x3020
+IMAD.HI	read	register	9	fitq_project8_fq5p5	0x2d8	0x2e8
+IMAD.HI	write after read	register	0	fitq_project8_fq5p5	0x3018	0x3020
+IMAD.HI	write again	register	27	fitq_project_fq4p5	0x330	0x368
+IMAD.HI.X	next	any	0	fitq_many8	0x7e0	0x7e8
+IMAD.HI.X	read	register	9	fitq_many8	0x7e0	0x808
+IMAD.HI.X	write after read	flag	0	fitq_many2	0x6698	0x66a0
+IMAD.HI.X	write after read	register	0	fitq_many8	0x7e0	0x7e8
+IMAD.HI.X	write again	register	9	fitq_many8	0x7e0	0x808
+IMAD.U32.U32	next	any	0	fitq_many4	0x5968	0x5970
+IMAD.U32.U32	read	flag	13	fitq_many8	0x20	0x28
+IMAD.U32.U32	read	register	13	fitq_project_fq6	0x2f0	0x318
+IMAD.U32.U32	write after read	register	0	fitq_project8_fq2	0x2888	0x2890
+IMAD.U32.U32	write again	flag	13	fitq_project_fq6	0x2f0	0x318
+IMAD.U32.U32	write again	register	13	fitq_project_fq5	0x2e8	0x310
+IMAD.U32.U32.HI	next	any	0	fitq_many8	0x5c8	0x5d0
+IMAD.U32.U32.HI	read	register	9	fitq_many8	0x6c8	0x6d8
+IMAD.U32.U32.HI	write after read	register	0	fitq_many8	0x828	0x830
+IMAD.U32.U32.HI	write again	register	9	fitq_many8	0x760	0x778
+IMAD.U32.U32.HI.X	next	any	9	fitq_many8	0x28	0x30
+IMAD.U32.U32.HI.X	read	register	9	fitq_many8	0x28	0x30
+IMAD.U32.U32.HI.X	write after read	register	9	fitq_many4	0x28	0x38
+IMNMX	next	any	0	fitq_many8	0x8d8	0x8e0
+IMNMX	read	register	9	fitq_many2	0x450	0x458
+IMNMX	write again	register	9	fitq_project8_fq1p75	0x530	0x550
+IMNMX.U32	next	any	9	fitq_many8	0x510	0x518
+IMNMX.U32	read	register	9	fitq_many8	0x510	0x518
+IMNMX.U32	write after read	register	9	fitq_many8	0x510	0x518
+IMNMX.U32	write again	register	9	fitq_many8	0x510	0x518
+IMUL	next	any	0	fitq_many8	0x2658	0x2660
+IMUL	read	register	9	fitq_many8	0x690	0x6a0
+IMUL	write after read	register	1	fitq_project_fq2	0x3188	0x3198
+IMUL	write again	register	9	fitq_project_fq6	0x1d8	0x210
+IMUL.HI	next	any	4	fitq_project8_fq5p5	0x4f8	0x500
+IMUL.HI	read	register	9	fitq_project8_fq5	0x4f8	0x508
+IMUL.HI	write again	register	10	fitq_project8_fq5	0x4f8	0x510
+IMUL.U32.U32.HI	next	any	0	fitq_many8	0x26d8	0x26e0
+IMUL.U32.U32.HI	read	register	9	fitq_many8	0x6d8	0x6e8
+IMUL.U32.U32.HI	write after read	register	0	fitq_many8	0x26d8	0x26e0
+IMUL.U32.U32.HI	write again	register	10	fitq_project8_fq4p5	0x3f8	0x448
+IMUL32I	next	any	0	fitq_many8	0x808	0x810
+IMUL32I	read	register	9	fitq_many8	0x808	0x828
+IMUL32I	write after read	register	0	fitq_many8	0x27e0	0x27e8
+IMUL32I	write again	register	9	fitq_many8	0x808	0x828
+IMUL32I.U32.U32.HI	next	any	0	fitq_many8	0x88	0x90
+IMUL32I.U32.U32.HI	read	register	9	fitq_many8	0x88	0x98
+IMUL32I.U32.U32.HI	write after read	register	1	fitq_project8_fq5	0x2b8	0x2c8
+IMUL32I.U32.U32.HI	write again	register	9	fitq_many2	0x88	0x98
+ISCADD	next	any	0	fitq_many4	0x5820	0x5828
+ISCADD	read	flag	13	fitq_project8_fq6	0x598	0x5a0
+ISCADD	read	register	13	fitq_project_fq4	0x2d8	0x2f8
+ISCADD	write after read	register	1	fitq_project8_fq5p5	0x570	0x578
+ISCADD	write again	flag	13	fitq_project_fq4	0x2d8	0x2f8
+ISCADD	write again	register	13	fitq_project_fq4	0x2d8	0x2f8
+ISETP.EQ.OR	next	any	0	fitq_many4	0x59d8	0x59e0
+ISETP.EQ.OR	read	flag	13	fitq_many8	0x9038	0x9048
+ISETP.EQ.OR	write after read	register	0	fitq_many4	0x59d8	0x59e0
+ISETP.GE.AND	next	any	0	fitq_many8	0x2710	0x2718
+ISETP.GE.AND	read	flag	13	fitq_many8	0x50	0x58
+ISETP.GE.AND	write after read	register	0	fitq_many8	0x2710	0x2718
+ISETP.GE.AND	write again	flag	13	fitq_many8	0x50	0x58
+ISETP.GE.U32.AND	next	any	0	fitq_many4	0x4348	0x4350
+ISETP.GE.U32.AND	read	flag	13	fitq_many8	0x710	0x730
+ISETP.GE.U32.AND	write after read	register	0	fitq_many4	0x4348	0x4350
+ISETP.GE.U32.AND	write again	flag	14	fitq_many8	0x710	0x738
+ISETP.GT.AND	next	any	11	fitq_many8	0x438	0x440
+ISETP.GT.AND	read	flag	13	fitq_many	0x68	0x78
+ISETP.GT.U32.AND	next	any	0	fitq_many8	0x728	0x730
+ISETP.GT.U32.AND	read	flag	13	fitq_many8	0x6f0	0x6f8
+ISETP.GT.U32.AND	write after read	register	13	fitq_many8	0x6f0	0x6f8
+ISETP.GT.U32.AND	write again	flag	14	fitq_project8_fq4	0x1f8	0x220
+ISETP.GT.U32.OR	next	any	13	fitq_many8	0x58	0x60
+ISETP.GT.U32.OR	read	flag	13	fitq_many8	0x58	0x60
+ISETP.NE.AND	next	any	0	fitq_many8	0x198	0x1a0
+ISETP.NE.AND	read	flag	13	fitq_many8	0x1e8	0x218
+ISETP.NE.AND	write after read	register	0	fitq_many8	0x230	0x238
+ISETP.NE.AND	write again	flag	13	fitq_many8	0x2c8	0x310
+ISETP.NE.U32.AND	next	any	0	fitq_project8_fq4p5	0x2a20	0x2a28
+ISETP.NE.U32.AND	read	flag	13	fitq_many8	0x9610	0x9620
+ISETP.NE.U32.AND	write after read	register	0	fitq_project8_fq4p5	0x2a20	0x2a28
+ISETP.NE.U32.AND	write again	flag	14	fitq_many8	0x9610	0x9628
+ISETP.NE.U32.X.AND	next	any	4	fitq_project_fq5p5	0x1578	0x1580
+ISETP.NE.U32.X.AND	read	flag	17	fitq_project_fq5p5	0x1578	0x15b0
+ISETP.NE.U32.X.AND	write after read	flag	189	fitq_project_fq5p5	0x1578	0x1750
+ISETP.NE.U32.X.AND	write again	flag	172	fitq_project_fq5p5	0x1578	0x1710
+ISETP.NE.X.AND	next	any	1	fitq_many8	0x3e0	0x3e8
+ISETP.NE.X.AND	read	flag	13	fitq_many8	0x3b8	0x3c8
+ISETP.NE.X.AND	write after read	flag	1	fitq_many8	0x3e0	0x3e8
+ISETP.NE.X.AND	write after read	register	14	fitq_many8	0x4e0	0x4f8
+ISETP.NE.X.AND	write again	flag	16	fitq_many8	0x3f8	0x438
+ISUB	next	any	0	fitq_project8_fq6	0x29a0	0x29a8
+ISUB	read	flag	13	fitq_project8_fq5p5	0x2ce0	0x2ce8
+ISUB	read	register	9	fitq_many8	0x6f8	0x710
+ISUB	write after read	flag	1	fitq_many	0x10870	0x10878
+ISUB	write after read	register	1	fitq_many	0xfe88	0xfe90
+ISUB	write again	flag	26	fitq_project_fq5	0x1388	0x13c8
+ISUB	write again	register	9	fitq_many2	0x6528	0x6550
+LD.E	next	any	0	fitq_many8	0x8b28	0x8b30
+LD.E	one wait before a read	register	24	fitq_many	0x11b10	0x11da0
+LD.E	read	register	41	fitq_input_many	0x30	0x50
+LD.E	write after read	flag	69	fitq_many2	0xd3e8	0xd438
+LD.E	write after read	register	15	fitq_many	0x11b60	0x11b78
+LD.E	write again	register	46	fitq_many8	0xa8a0	0xa8e8
+LD.E.128	next	any	0	fitq_many8	0xac8	0xad0
+LD.E.128	one wait before a read	register	9	fitq_many	0x2d28	0x3270
+LD.E.128	read	register	73	fitq_project8_fq1p5	0x2410	0x2468
+LD.E.128	write after read	register	19	fitq_many8	0x5af8	0x5ba0
+LD.E.128	write again	register	73	fitq_project8_fq1p5	0x2410	0x2468
+LD.E.64	next	any	0	fitq_many8	0x3d0	0x3d8
+LD.E.64	one wait before a read	register	24	fitq_input_many	0x198	0x438
+LD.E.64	read	register	41	fitq_input_many	0x90	0xb0
+LD.E.64	write after read	register	15	fitq_input_many	0x198	0x1b0
+LD.E.64	write again	register	41	fitq_input_many	0x90	0xb0
+LD.E.U.128	next	any	0	fitq_many8	0x30	0x38
+LD.E.U.128	one wait before a read	register	32	fitq_many8	0x30	0x50
+LD.E.U.128	read	register	32	fitq_many8	0x9018	0x9020
+LD.E.U.128	write again	register	45	fitq_many4	0xa8	0xf0
+LDC	next	any	9	fitq_many8	0x520	0x528
+LDC	write again	register	9	fitq_many8	0x520	0x528
+LDG.E.128.P	next	any	18	fitq_many8	0xab8	0xac0
+LDG.E.128.T	next	any	1	fitq_many2	0xd90	0xd98
+LDG.E.64.P	next	any	18	fitq_many	0xf9a0	0xf9a8
+LDG.E.64.T	next	any	1	fitq_project8_fq5	0x6d0	0x6d8
+LDG.E.P	next	any	18	fitq_project_fq4p5	0x1c88	0x1c90
+LDG.E.T	next	any	1	fitq_many8	0x4a38	0x4a40
+LDL	next	any	1	fitq_project8_fq6	0x1f70	0x1f78
+LDL	one wait before a read	register	32	fitq_project8_fq6	0x1f70	0x23b0
+LDL	read	register	159	fitq_project8_fq6	0x2198	0x23e8
+LDS.128	next	any	0	fitq_many8	0x8910	0x8918
+LDS.128	one wait before a read	register	6	fitq_project8_fq5p5	0x2a88	0x2b58
+LDS.128	read	register	24	fitq_many8	0x88e8	0x8918
+LDS.128	write after read	register	19	fitq_project_fq5p5	0x1260	0x1278
+LOP.OR	next	any	0	fitq_many8	0x188	0x190
+LOP.OR	read	register	9	fitq_many8	0x170	0x190
+LOP.OR	write after read	register	0	fitq_many8	0x6a70	0x6a78
+LOP.OR	write again	register	9	fitq_many8	0x9020	0x9030
+LOP.PASS_B	next	any	0	fitq_project8_fq6	0x290	0x298
+LOP.PASS_B	read	register	10	fitq_project8_fq5p5	0x2c8	0x2e0
+LOP.PASS_B	write again	register	21	fitq_project_fq2p5	0x188	0x1d0
+LOP.XOR	next	any	0	fitq_many8	0x6b0	0x6b8
+LOP.XOR	read	register	9	fitq_many8	0x8ff0	0x9008
+LOP.XOR	write after read	register	0	fitq_project8_fq6	0x3828	0x3830
+LOP.XOR	write again	register	9	fitq_many4	0x5e98	0x5ea8
+LOP32I.AND	next	any	0	fitq_many8	0x958	0x960
+LOP32I.AND	read	register	9	fitq_many8	0xca0	0xd08
+LOP32I.AND	write after read	register	0	fitq_many8	0x3148	0x3150
+LOP32I.AND	write again	register	9	fitq_many8	0x30b8	0x30e0
+LOP32I.OR	next	any	0	fitq_many2	0x6658	0x6660
+LOP32I.OR	read	register	9	fitq_project_fq4p5	0x290	0x2a0
+LOP32I.OR	write after read	register	1	fitq_project_fq2p5	0x278	0x288
+LOP32I.OR	write again	register	16	fitq_many8	0x49a8	0x49e8
+MOV	next	any	0	fitq_many8	0x128	0x130
+MOV	read	register	9	fitq_many8	0x388	0x398
+MOV	write after read	register	0	fitq_many4	0x4388	0x4390
+MOV	write again	register	1	fitq_many8	0xaa8	0xab8
+MOV.S	next	any	16	fitq_many2	0x1c88	0x1c90
+MOV32I	next	any	0	fitq_many8	0x68	0x70
+MOV32I	read	register	9	fitq_many8	0x18	0x20
+MOV32I	write again	register	9	fitq_many8	0x68	0x78
+MOV32I.S	next	any	16	fitq_many	0x27a0	0x27a8
+MUFU.RCP	next	any	0	fitq_many8	0x598	0x5a0
+MUFU.RCP	read	register	9	fitq_many8	0x598	0x608
+MUFU.RCP	write after read	register	1	fitq_project8_fq4	0x78	0x88
+MUFU.RCP	write again	register	9	fitq_many8	0x598	0x608
+NOP.S	next	any	16	fitq_many8	0x850	0x858
+PRMT	next	any	0	fitq_many8	0x1b88	0x1b90
+PRMT	read	register	9	fitq_many8	0xf50	0xf90
+PRMT	write after read	register	0	fitq_many2	0x22c8	0x22d0
+PRMT	write again	register	9	fitq_many2	0xdb0	0xdc8
+S2R	next	any	0	fitq_many8	0x10	0x18
+S2R	read	register	9	fitq_many8	0x10	0x20
+S2R	write again	register	9	fitq_project8_fq6	0x25c8	0x25d0
+SEL	next	any	0	fitq_many8	0x258	0x260
+SEL	read	register	9	fitq_many8	0x2a8	0x2f0
+SEL	write after read	flag	1	fitq_many8	0x2b8	0x2c8
+SEL	write after read	register	0	fitq_many4	0x7a0	0x7a8
+SEL	write again	register	9	fitq_many8	0x2a8	0x2f0
+SHF.L	next	any	0	fitq_many	0xfbc8	0xfbd0
+SHF.L	read	register	9	fitq_many8	0x518	0x520
+SHF.L	write after read	register	0	fitq_many	0xfe90	0xfe98
+SHF.L	write again	register	9	fitq_many	0xff20	0xff38
+SHF.L.U64	next	any	0	fitq_many8	0x8b18	0x8b20
+SHF.L.U64	read	register	9	fitq_many2	0x9e08	0x9e18
+SHF.L.U64	write after read	register	0	fitq_many4	0x4528	0x4530
+SHF.L.U64	write again	register	9	fitq_project8_fq6	0x2858	0x2870
+SHF.L.W	next	any	0	fitq_many2	0x1da0	0x1da8
+SHF.L.W	read	register	9	fitq_many2	0x690	0x6a0
+SHF.L.W	write after read	register	0	fitq_project_fq1p75	0x2048	0x2050
+SHF.L.W	write again	register	198	fitq_many	0x16f8	0x1aa8
+SHF.R	next	any	0	fitq_project_fq6	0x1520	0x1528
+SHF.R	read	register	9	fitq_project_fq6	0x1520	0x1550
+SHF.R	write after read	register	4	fitq_project_fq5p5	0x1730	0x1748
+SHF.R	write again	register	24	fitq_project_fq5p5	0x1730	0x17a0
+SHF.R.W	next	any	0	fitq_many8	0x1068	0x1070
+SHF.R.W	read	register	9	fitq_many8	0xb88	0xb98
+SHF.R.W	write after read	register	0	fitq_many8	0x2b68	0x2b70
+SHF.R.W	write again	register	9	fitq_many8	0x1068	0x10a8
+SHFL.BFLY	next	any	0	fitq_many8	0x8e28	0x8e30
+SHFL.BFLY	read	register	24	fitq_many8	0x8c98	0x8ca0
+SHFL.BFLY	write after read	register	24	fitq_project8_fq6	0x2d08	0x2d78
+SHFL.BFLY	write again	register	24	fitq_many8	0x8c98	0x8ca0
+SHFL.IDX	next	any	0	fitq_many8	0x6bc8	0x6bd0
+SHFL.IDX	read	register	24	fitq_many8	0xb28	0xb50
+SHFL.IDX	write after read	register	15	fitq_many2	0x8f60	0x8f88
+SHFL.IDX	write again	register	24	fitq_many8	0xb28	0xb50
+SHL	next	any	0	fitq_many8	0x798	0x7a0
+SHL	read	register	9	fitq_many8	0x798	0x7d0
+SHL	write after read	register	0	fitq_project8_fq6	0x260	0x268
+SHL	write again	register	9	fitq_many8	0x798	0x7d0
+SHR	next	any	0	fitq_many8	0x548	0x550
+SHR	read	register	9	fitq_many8	0x2610	0x2658
+SHR	write after read	register	0	fitq_many8	0x4970	0x4978
+SHR	write again	register	9	fitq_many8	0x2718	0x2730
+SHR.U32	next	any	0	fitq_many8	0xbf0	0xbf8
+SHR.U32	read	register	9	fitq_many8	0xbf0	0xc10
+SHR.U32	write after read	register	0	fitq_many8	0xbf0	0xbf8
+SHR.U32	write again	register	9	fitq_many8	0xc18	0xc30
+SSY	next	any	1	fitq_many4	0x17b0	0x17b8
+ST.E	next	any	0	fitq_input_many	0x4c8	0x4d0
+ST.E.128	next	any	0	fitq_project8_fq6	0x2e48	0x2e50
+ST.E.128	write after read	register	16	fitq_many8	0x9010	0x9018
+STL	next	any	1	fitq_project8_fq6	0x350	0x358
+STL	write after read	register	43	fitq_project8_fq6	0x578	0x5a8
+STS.128	next	any	15	fitq_many8	0x8860	0x8868
+TEXDEPBAR	next	any	4	fitq_many8	0x4ab8	0x4ac0
+the first one	next	any	17	fitq_many8	0x8	0x10

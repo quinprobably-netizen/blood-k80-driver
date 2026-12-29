@@ -1,0 +1,372 @@
+namespace execute
+
+// One cache for many runs, and one run in pieces.
+
+/// Calls of a card from here on: what each said, and the names.
+priv fn heard(at: view std.sync.Mutex<Card>, from: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    at.with { mut c => out = c.said.view_of()[from..].to_vec() }
+    out
+}
+
+priv fn count(at: view std.sync.Mutex<Card>) -> u64 {
+    let n: u64 = 0
+    at.with { mut c => n = c.said.len() }
+    n
+}
+
+priv fn works(at: view std.sync.Mutex<Card>) -> bool {
+    let b = false
+    at.with { mut c => b = busy(c) }
+    b
+}
+
+/// To the end, with a sleep whenever the card still works.
+priv fn fly(mut f: Flight) needs { queue.Kernel } fails { Error } {
+    loop {
+        match f.poll()? {
+            .Waiting => queue.Kernel.sleep()
+            .Moved => {}
+            .Done => return
+        }
+    }
+}
+
+/// One run on a card of its own, with programs of its own or from this cache. What the card heard of it, and y.
+priv fn flown(blank: Card, k: Case, first: u32, mut cache: Cache, plain: bool) -> (Vec<u64>, Vec<u8>) fails { queue.Trouble, fitq37.Refused, Error } {
+    let m = std.sync.Mutex.new(blank.clone())
+    defer drop_card(move m)
+    provide { Bench(m) } {
+        let d = queue.Nouveau.open()?
+        d.start()?
+        let slots = allocate(d, k)?
+        fill(d, slots, k)?
+        let from = count(m)
+        let y = if plain { alone(d, k, slots, first, PATIENCE)? } else { go(mut cache, d, k, slots, first, PATIENCE)? }
+        (heard(m, from), y)
+    }
+}
+
+/// Every format, in two shapes, for one token and for two.
+priv fn every() -> Vec<Case> {
+    let out: Vec<Case> = []
+    for one in fitq37.ALL {
+        if !(one is .Project(_)) { continue }
+        let format = one.name().replace("fitq_project_", "")
+        for k in [case(format, 128, 256, false), case(format, 256, 128, true)] {
+            out.push(k.clone())
+            out.push(twice(k))
+        }
+    }
+    out
+}
+
+test "a warm cache changes no call" {
+    let blank = new_card()?
+    let cache = Cache.new()
+    let cases = every()
+    // Everything cold, then all of it again, in the other order and with other data.
+    for again in 0u64..2 { for i in 0..cases.len() {
+        let k = cases[if again == 0 { i } else { cases.len() - 1 - i }].clone()
+        k.salt = 1 + 100 * again
+        let (said, y) = flown(blank, k, 9, mut cache, false)?
+        let (want, plain) = flown(blank, k, 9, mut cache, true)?
+        assert said == want && y == plain && y == expected(k)?
+    } }
+    assert cache.codes.count() == 20
+}
+
+// The planner's tests change every part of a program. Here it matters that the card hears nothing of it.
+test "a program that changed ends the run before any call" {
+    let blank = new_card()?
+    for vectors in 1u64..=2 { for (s, kernel) in [(Stage.Input, fitq37.Kernel.Input), (.Project, .Project(.Fq4))] {
+        let m = std.sync.Mutex.new(blank.clone())
+        defer drop_card(move m)
+        provide { Bench(m) } {
+            let d = queue.Nouveau.open()?
+            d.start()?
+            let k = Case { vectors, ..small() }
+            let other = Case { vectors: 3 - vectors, ..small() }
+            // Mappings and inputs for two are good for one as well.
+            let slots = allocate(d, twice(small()))?
+            fill(d, slots, twice(small()))?
+            let cache = Cache.new()
+            assert go(mut cache, d, k, slots, 1, PATIENCE)? == expected(k)?
+            assert go(mut cache, d, other, slots, 3, PATIENCE)? == expected(other)?
+            let first: u32 = 5
+            for byte in [Option.Some(40u64), .None] {
+                let damaged = cache.clone()
+                damaged.codes.spoil(kernel, vectors, byte)
+                let from = count(m)
+                for _ in 0..2 { assert (try go(mut damaged, d, k, slots, first, PATIENCE)) is .Err(e) && e == Error.Damaged(s) }
+                assert count(m) == from
+                // The same kernel for the other number of tokens is another program.
+                assert go(mut damaged, d, other, slots, first, PATIENCE)? == expected(other)?
+                first += 2
+            }
+            // The other caches of this process are not touched by it.
+            assert go(mut cache, d, k, slots, first, PATIENCE)? == expected(k)? && alone(d, k, slots, first + 2, PATIENCE)? == expected(k)?
+        }
+    } }
+}
+
+/// How often the card slept, and everything that was written or submitted. Looks are left out: two dies take turns, so one may
+/// be looked at more often than alone.
+priv fn sleeps(said: [u64]) -> u64 {
+    let n: u64 = 0
+    for s in said { if s == 0 { n += 1 } }
+    n
+}
+
+test "two dies work at the same time" {
+    let blank = new_card()?
+    let slow = (9u64, 2u64)
+    let cache = Cache.new()
+    // One token on either, and then two on the first.
+    for vectors in 1u64..=2 {
+        let cases = [Case { vectors, ..case("fq4", 128, 256, true) }, case("fq6", 256, 256, false)]
+        let solo: Vec<u64> = []
+        let deeds: Vec<Vec<u64>> = []
+        // First each of them by itself, one after the other.
+        for k in cases {
+            let m = std.sync.Mutex.new(blank.clone())
+            defer drop_card(move m)
+            m.with { mut c => c.pace = slow }
+            provide { Bench(m) } {
+                let d = queue.Nouveau.open()?
+                d.start()?
+                let slots = allocate(d, k)?
+                fill(d, slots, k)?
+                let from = count(m)
+                assert go(mut cache, d, k, slots, 1, PATIENCE)? == expected(k)?
+                solo.push(sleeps(heard(m, from)))
+                m.with { mut c => deeds.push(c.deeds.clone()) }
+            }
+        }
+        let a = std.sync.Mutex.new(blank.clone())
+        defer drop_card(move a)
+        let b = std.sync.Mutex.new(blank.clone())
+        defer drop_card(move b)
+        a.with { mut c => c.pace = slow }
+        b.with { mut c => c.pace = slow }
+        provide { Pair(a, b) } {
+            let left = queue.Nouveau.open_on(0)?
+            let right = queue.Nouveau.open_on(1)?
+            left.start()?
+            right.start()?
+            let l = allocate(left, cases[0])?
+            let r = allocate(right, cases[1])?
+            fill(left, l, cases[0])?
+            fill(right, r, cases[1])?
+            let from = count(a)
+            let f = ready(mut cache, left, cases[0], l, 1, PATIENCE)?
+            let g = ready(mut cache, right, cases[1], r, 1, PATIENCE)?
+            assert !works(a) && !works(b)
+            f.begin()?
+            g.begin()?
+            assert works(a) && works(b)
+            let both: u64 = 0
+            loop {
+                let (one, two) = (f.poll()?, g.poll()?)
+                if one is .Done && two is .Done { break }
+                if works(a) && works(b) { both += 1 }
+                if !(one is .Moved) && !(two is .Moved) { queue.Kernel.sleep() }
+            }
+            assert f.finish()? == expected(cases[0])? && g.finish()? == expected(cases[1])?
+            // As long as the slower one alone, not as both.
+            let together = sleeps(heard(a, from))
+            assert both > 0 && together < (solo[0] + solo[1]) * 2 / 3
+            // Either die got the same writes and the same work in the same order as alone.
+            a.with { mut c => assert c.deeds == deeds[0] }
+            b.with { mut c => assert c.deeds == deeds[1] }
+        }
+    }
+}
+
+test "the next run is staged while the card works" {
+    let blank = new_card()?
+    for (now, then) in [(1u64, 1u64), (1, 2), (2, 1), (2, 2)] {
+        let m = std.sync.Mutex.new(blank.clone())
+        defer drop_card(move m)
+        m.with { mut c => c.pace = (60, 2) }
+        provide { Bench(m) } {
+            let d = queue.Nouveau.open()?
+            d.start()?
+            let k = Case { vectors: now, ..small() }
+            let slots = allocate(d, k)?
+            fill(d, slots, k)?
+            // Slots of its own from x on, but for the stack.
+            let later = Case { vectors: then, x: 1, ..small() }
+            let more = allocate_from(d, later, 0x2000000000)?
+            for i in 0u64..5 { more[i] = slots[i] }
+            more[STACK] = slots[STACK]
+            m.with { mut c => for i in 5..SLOTS { if i != STACK { c.next.push((more[i].buffer.window >> 32) - 1) } } }
+
+            let cache = Cache.new()
+            let f = ready(mut cache, d, k, slots, 1, 200)?
+            f.begin()?
+            d.write(more[5].buffer, 0, little(filled(later)[5]))?
+            let before: u64 = 0
+            m.with { mut c => before = c.calls.len() }
+            let g = ready(mut cache, d, later, more, 3, 200)?
+            m.with { mut c =>
+                assert busy(c) && c.execs == 1
+                for name in c.calls.view_of()[before..] { assert name is "store" | "load" }
+            }
+            fly(mut f)?
+            assert f.finish()? == expected(k)?
+            g.begin()?
+            fly(mut g)?
+            let y = g.finish()?
+            assert y == expected(later)? && y != expected(k)?
+        }
+    }
+}
+
+// Fifteen looks for our number and fifteen more for the kernel's own fence are less than twenty each.
+test "each wait has the whole patience" {
+    let m = std.sync.Mutex.new(new_card()?)
+    defer drop_card(move m)
+    provide { Bench(m) } {
+        let d = queue.Nouveau.open()?
+        d.start()?
+        let k = small()
+        let slots = allocate(d, k)?
+        fill(d, slots, k)?
+        let cache = Cache.new()
+        let f = stage(mut cache, d, k.format, k.rows, k.inputs, slots, 7, PATIENCE)?
+        m.with { mut c => c.pace = (45, 30) }
+        f.begin()?
+        m.with { mut c => c.pace = (2, 1) }
+        fly(mut f)?
+        assert f.finish()? == expected(k)?
+    }
+}
+
+test "pieces out of order make no call" {
+    let m = std.sync.Mutex.new(new_card()?)
+    defer drop_card(move m)
+    provide { Bench(m) } {
+        let d = queue.Nouveau.open()?
+        d.start()?
+        let k = small()
+        let slots = allocate(d, k)?
+        fill(d, slots, k)?
+        let cache = Cache.new()
+        let early = stage(mut cache, d, k.format, k.rows, k.inputs, slots, 1, PATIENCE)?
+        let at = count(m)
+        assert (try early.poll()) is .Err(Error.Request) && (try early.finish()) is .Err(Error.Request)
+        assert count(m) == at
+
+        let f = stage(mut cache, d, k.format, k.rows, k.inputs, slots, 1, PATIENCE)?
+        f.begin()?
+        at = count(m)
+        assert (try f.begin()) is .Err(Error.Request)
+        assert count(m) == at
+        // It does the run no harm.
+        fly(mut f)?
+        at = count(m)
+        assert f.poll()? is .Done && (try f.begin()) is .Err(Error.Request)
+        assert count(m) == at
+        assert f.finish()? == expected(k)?
+    }
+}
+
+test "after a trouble a flight only repeats it" {
+    let blank = new_card()?
+    // In each of the five EXECs, and one that no begin gets through.
+    for vectors in 1u64..=2 { for (ill, sick, fault, want) in [
+        (Ill.Trap, 0u64, Option<(u64, How)>.None, Error.Unwritten(.Input, 64)), (.Stuck, 1, .None, .Late(.Input)), (.Lost, 2, .None, .GivenUp(.Project))
+        (.Stuck, 3, .None, .Late(.Project)), (.Stuck, 4, .None, .Late(.Project)), (.None, 0, .Some((1, .Vanish)), .At(.Push(.Input), .Silent))
+    ] {
+        let m = std.sync.Mutex.new(blank.clone())
+        defer drop_card(move m)
+        provide { Bench(m) } {
+            let d = queue.Nouveau.open()?
+            d.start()?
+            let k = Case { vectors, ..small() }
+            let slots = allocate(d, k)?
+            fill(d, slots, k)?
+            let cache = Cache.new()
+            let f = ready(mut cache, d, k, slots, 1, PATIENCE)?
+            m.with { mut c =>
+                c.ill = ill
+                c.sick = sick
+                if fault is .Some((at, how)) { c.fault = .Some((c.calls.len() + at, how)) }
+            }
+            let first = try { 
+                f.begin()?
+                fly(mut f)?
+            }
+            assert first is .Err(e) && e == want
+            let at = count(m)
+            assert (try f.poll()) is .Err(e) && e == want
+            assert (try f.begin()) is .Err(e) && e == want
+            assert (try f.finish()) is .Err(e) && e == want
+            assert count(m) == at
+        }
+    } }
+}
+
+// What math.blood builds on. In the order of a flight they make the same calls.
+test "launch and healthy wait like a flight" {
+    let k = small()
+    let cache = Cache.new()
+    let blank = new_card()?
+    let (want, _) = flown(blank, k, 1, mut cache, false)?
+    let m = std.sync.Mutex.new(move blank)
+    defer drop_card(move m)
+    provide { Bench(m) } {
+        let d = queue.Nouveau.open()?
+        d.start()?
+        let slots = allocate(d, k)?
+        fill(d, slots, k)?
+        let from = count(m)
+        let _ = stage(mut cache, d, k.format, k.rows, k.inputs, slots, 1, PATIENCE)?
+        launch(d, slots, .Input, 1, PATIENCE)?
+        let _ = output(d, slots, .Input, 129, 256)?
+        healthy(d, slots, .Input, PATIENCE)?
+        launch(d, slots, .Project, 2, PATIENCE)?
+        let _ = output(d, slots, .Project, 128, 256)?
+        healthy(d, slots, .Project, PATIENCE)?
+        healthy(d, slots, .Project, PATIENCE)?
+        assert heard(m, from) == want
+    }
+}
+
+test "the decoder's launches need two arrays and may leave out three" {
+    let slots = paper(small())?
+    assert (try check_mappings(slots, false)).is_ok() && (try check_mappings(slots, true)).is_ok()
+    let bare = slots.clone()
+    for i in 2u64..5 { bare[i] = NOTHING }
+    assert (try check_mappings(bare, true)).is_ok() && (try check_mappings(bare, false)) is .Err(e) && e == Error.Slot(2, .Missing)
+    // Only the input table can use a host-visible video allocation. The
+    // query and result stay in system memory, on distinct CPU windows.
+    let table = bare[0]
+    let visible = changed(bare, 0, buffers.Mapping { buffer: queue.Buffer { place: .Visible, ..table.buffer }, ..table })
+    assert (try check_mappings(visible, true)).is_ok()
+    for j in [1u64, Y] {
+        let m = visible[j]
+        let second = changed(visible, j, buffers.Mapping { buffer: queue.Buffer { place: .Visible, ..m.buffer }, ..m })
+        assert (try check_mappings(second, true)) is .Err(e) && e == Error.Slot(j, .WrongPlace)
+        let alias = changed(visible, j, buffers.Mapping { buffer: queue.Buffer { window: table.buffer.window, ..m.buffer }, ..m })
+        assert (try check_mappings(alias, true)) is .Err(e) && e == Error.Slot(j, .Shared(0))
+    }
+    for i in 0..SLOTS {
+        let one = changed(slots, i, NOTHING)
+        let got = try check_mappings(one, true)
+        if i >= 2 && i < 5 { assert got.is_ok() } else { assert got is .Err(e) && e == Error.Slot(i, .Missing) }
+        let m = slots[i]
+        let b = m.buffer
+        let far = changed(slots, i, buffers.Mapping { buffer: queue.Buffer { place: if i == STACK { .System } else { .Video }, ..b }, ..m })
+        let wrong = try check_mappings(far, true)
+        // 2 to 5 may be anywhere, as for a projection.
+        if i >= 2 && i < Y { assert wrong.is_ok() } else { assert wrong is .Err(e) && e == Error.Slot(i, .WrongPlace) }
+        // Half a mapping is not an absent one.
+        if i < Y { assert (try check_mappings(changed(slots, i, buffers.Mapping { at: 0, ..m }), true)) is .Err(e) && e == Error.Slot(i, .OutOfRange) }
+    }
+    for i in 1..SLOTS { for j in 0..i {
+        let twice = changed(slots, i, buffers.Mapping { at: slots[j].at, ..slots[i] })
+        assert (try check_mappings(twice, true)) is .Err(e) && e == Error.Slot(i, .Shared(j))
+    } }
+}

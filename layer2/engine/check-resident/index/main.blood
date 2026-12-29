@@ -1,0 +1,187 @@
+namespace resident_index
+
+// The memory of one die for a whole model: every buffer and weight on standard input goes through a real bank, against the kernel
+// in ledger.blood. footprint.py makes the input from an index.
+//   resident_index MODE BUDGET < LINES
+//   resident_index CARD_MODE SYSTEM VIDEO LATER_SYSTEM LATER_VIDEO APERTURE < LINES
+// A line is `system BYTES` or `video BYTES` for a buffer of the launches, or ROLE BYTES for a weight, in the order of loading.
+//   load     announce all weights, then store each, read it back, and compare
+//   place    the same without a byte, which is enough to see what the bank takes
+//   untold   as `place`, and nobody announces anything
+//   alone    as `place`, with a buffer for each weight, as it was before there were blocks
+// With a limit for each memory, the streams (role 0) on the card and all other weights beside it:
+//   card-load, card-place   as `load` and `place`. The weights are admitted before the first, with the LATER bytes, which come last.
+//                           APERTURE is how much of the card the CPU reaches at one time
+//   copy-load, copy-place   the same if the card copies and the CPU reaches nothing there. APERTURE has to be 0
+// Exit status 0 if everything went in and came back out, 1 if not.
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { start(std.os.args().view_of()) }
+}
+
+@derive(Copy)
+priv struct Line {
+    /// The role of a weight, or None.
+    role: Option<u64>
+    place: submission.Place
+    bytes: u64
+}
+
+priv fn start(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let numbers: Vec<u64> = if args.is_empty() { [] } else { [std.num.parse_u64(a) ?? 0 for a in args[1..]] }
+    let one = args.len() == 2 && (args[0] == "load" || args[0] == "place" || args[0] == "untold" || args[0] == "alone")
+    let copies = args.len() == 6 && (args[0] == "copy-load" || args[0] == "copy-place") && numbers[4] == 0
+    let two = copies || args.len() == 6 && (args[0] == "card-load" || args[0] == "card-place")
+    let lines = try parse()
+    if !one && !two || numbers[0] == 0 || lines is .Err(_) {
+        std.sys.Stdio.eprintln("refused: resident_index load|place|untold|alone BUDGET, or card-load|card-place|copy-load|copy-place SYSTEM VIDEO LATER_SYSTEM LATER_VIDEO APERTURE < LINES")
+        return 2
+    }
+    let ledger = std.sync.Mutex.new(Ledger.new(if two { numbers[4] } else { 1 << 34 }, copies))
+    let list = match move lines { .Ok(x) => x, .Err(_) => [] }
+    let went = provide { queue.Kernel.Accounted(ledger) } { if two { try beside(args[0], numbers, list, ledger) } else { try once(args[0], numbers[0], list, ledger) } }
+    let l = std.sync.Mutex.into_inner(move ledger)
+    let (said, fine) = match went { .Ok(line) => (line.clone(), true), .Err(why) => ("stopped: $why", false) }
+    let good = fine && l.wrong == 0 && l.open == 0 && l.mapped == 0 && l.bytes == 0
+    let line = "$said | made ${l.made} stored ${l.stored} wrong ${l.wrong}, open ${l.open} mapped ${l.mapped} after closing | peak ${peak_kib()} KiB\n"
+    std.sys.Stdio.write_out(line) catch { std.sys.IoError { .. } => return 1 }
+    if good { 0 } else { 1 }
+}
+
+priv fn parse() -> Vec<Line> needs { std.sys.Stdio } fails { std.Malformed } {
+    let data = std.sys.Stdio.read_all_bytes(1 << 26) catch { std.sys.IoError { .. } => fail std.Malformed { at: 0 } }
+    let out: Vec<Line> = []
+    for line in data.to_str()?.lines() {
+        let words = line.split(" ")
+        if words.len() != 2 { fail std.Malformed { at: out.len() } }
+        let bytes = std.num.parse_u64(words[1]) catch { _ => fail std.Malformed { at: out.len() } }
+        let place: submission.Place = if words[0] == "video" { .Video } else { .System }
+        let role: Option<u64> = if words[0] == "video" || words[0] == "system" { .None } else {
+            .Some(std.num.parse_u64(words[0]) catch { _ => fail std.Malformed { at: out.len() } })
+        }
+        // The kernel keeps words of 8 bytes.
+        if role.is_some() && (bytes == 0 || bytes % 8 != 0) { fail std.Malformed { at: out.len() } }
+        out.push(Line { role, place, bytes })
+    }
+    out
+}
+
+@derive(Copy, Show)
+priv enum Stop {
+    Kernel(queue.Trouble)
+    /// What the bank said to this line.
+    Bank(u64, resident.Error)
+    /// The slots of one launch share a buffer, or overlap.
+    Shared(u64)
+}
+
+priv fn once(mode: str, budget: u64, list: Vec<Line>, ledger: std.sync.Mutex<Ledger>) -> str needs { queue.Kernel } fails { Stop } {
+    let d = queue.Nouveau.open() catch { why => fail .Kernel(why) }
+    d.start() catch { why => fail .Kernel(why) }
+    let b = resident.Bank.new(d, budget, 1)
+    if mode == "load" || mode == "place" {
+        for i in 0..list.len() { if list[i].role is .Some(role) { b.expect_weight(role, list[i].bytes) catch { why => fail .Bank(i, why) } } }
+    }
+    let workspace: u64 = 0
+    let gems: u64 = 0
+    let weights: u64 = 0
+    // The weights of the matrix that is being loaded.
+    let slots: Vec<buffers.Mapping> = []
+    let all: Vec<buffers.Mapping> = []
+    for i in 0..list.len() {
+        let one = list[i]
+        let .Some(role) = one.role else {
+            let _ = b.allocate(one.bytes, one.place) catch { why => fail .Bank(i, why) }
+            workspace = b.used()
+            gems += 1
+            continue
+        }
+        weights += 1
+        let load = if mode == "alone" { b.begin(one.bytes, .System) catch { why => fail .Bank(i, why) } } else {
+            b.begin_weight(role, one.bytes) catch { why => fail .Bank(i, why) }
+        }
+        if mode != "load" { continue }
+        let w = fill(mut b, load, weights, one.bytes) catch { why => fail .Bank(i, why) }
+        if role == 0 { slots.clear() }
+        for s in slots { if s.buffer.handle == w.buffer.handle || s.buffer.name == w.buffer.name || s.at < w.at + w.buffer.bytes && w.at < s.at + s.buffer.bytes { fail .Shared(i) } }
+        slots.push(w)
+        b.ready(slots) catch { why => fail .Bank(i, why) }
+        all.push(w)
+    }
+    b.ready(all) catch { why => fail .Bank(list.len(), why) }
+    // Some once more, now that all the others have come.
+    for i in 0..all.len() { if i % 97 == 0 { b.verify(all[i]) catch { why => fail .Bank(i, why) } } }
+    let (made, bytes) = ledger.with { mut l => (l.made, l.bytes) }
+    let used = b.used()
+    let same = used == bytes
+    b.close() catch { why => fail .Bank(list.len(), why) }
+    "weights $weights of ${used - workspace} B in ${made - gems} GEMs, $gems other GEMs of $workspace B, left ${budget - used} B, kernel agrees $same, after close ${b.used()} B"
+}
+
+/// As `Native.open` does it: what the launches need first, then all weights admitted at once, then each when it comes.
+priv fn beside(mode: str, numbers: Vec<u64>, list: Vec<Line>, ledger: std.sync.Mutex<Ledger>) -> str needs { queue.Kernel } fails { Stop } {
+    let d = queue.Nouveau.open() catch { why => fail .Kernel(why) }
+    d.start() catch { why => fail .Kernel(why) }
+    let limits = resident.Limits { system: numbers[0], video: numbers[1] }
+    let later = resident.Limits { system: numbers[2], video: numbers[3] }
+    let b = resident.Bank.with_limits(d, limits, 1)
+    if mode.starts_with("copy-") { b.start_copies() catch { why => fail .Bank(0, why) } }
+    let weights = [one for one in list if one.role.is_some()]
+    for one in list { if one.role.is_none() { let _ = b.allocate(one.bytes, one.place) catch { why => fail .Bank(0, why) } } }
+    let start = ledger.with { mut l => (l.made - l.card_made, l.bytes - l.card_bytes, l.card_made, l.card_bytes) }
+    b.place_role(0, .Visible) catch { why => fail .Bank(0, why) }
+    for one in weights { b.expect_weight(one.role ?? 0, one.bytes) catch { why => fail .Bank(0, why) } }
+    b.admit(later) catch { why => fail .Bank(0, why) }
+    let taken = ledger.with { mut l => (l.card_made, l.card_bytes) }
+
+    let slots: Vec<buffers.Mapping> = []
+    let all: Vec<buffers.Mapping> = []
+    for i in 0..weights.len() {
+        let (role, bytes) = (weights[i].role ?? 0, weights[i].bytes)
+        let load = b.begin_weight(role, bytes) catch { why => fail .Bank(i, why) }
+        if !mode.ends_with("-load") { continue }
+        let w = fill(mut b, load, i + 1, bytes) catch { why => fail .Bank(i, why) }
+        if role == 0 { slots.clear() }
+        for s in slots { if s.buffer.handle == w.buffer.handle || s.at < w.at + w.buffer.bytes && w.at < s.at + s.buffer.bytes { fail .Shared(i) } }
+        if (w.buffer.place is .Visible) != (role == 0) { fail .Shared(i) }
+        slots.push(w)
+        b.ready(slots) catch { why => fail .Bank(i, why) }
+        all.push(w)
+    }
+    b.ready(all) catch { why => fail .Bank(weights.len(), why) }
+    for i in 0..all.len() { if i % 97 == 0 { b.verify(all[i]) catch { why => fail .Bank(i, why) } } }
+    // No block on the card came later than `admit`, and what was promised is still there: the caller's memory, on the card in one piece.
+    let (system, video) = (b.left(.System), b.left(.Visible))
+    let end = ledger.with { mut l => (l.made - l.card_made, l.bytes - l.card_bytes, l.card_made, l.card_bytes) }
+    let planned = end.2 == taken.0 && end.3 == taken.1
+    for (bytes, place) in [(later.system, submission.Place.System), (later.video, .Visible)] {
+        if bytes > 0 { let _ = b.allocate(bytes, place) catch { why => fail .Bank(weights.len(), why) } }
+    }
+    let seen = d.video() catch { why => fail .Kernel(why) }
+    let same = b.used() == ledger.with { mut l => l.bytes } && seen.used == limits.video - b.left(.Visible)
+    b.close() catch { why => fail .Bank(weights.len(), why) }
+    "weights ${weights.len()}: ${end.2 - start.2} GEMs of ${end.3 - start.3} B on the card, ${end.0 - start.0} of ${end.1 - start.1} B beside it, left $system B and $video B, all planned $planned, kernel agrees $same, after close ${b.used()} B"
+}
+
+/// Each page of it holds its number and the page's. In parts of at most 1 MiB, as the worker sends them.
+priv fn fill(mut b: resident.Bank, load: resident.Load, number: u64, bytes: u64) -> buffers.Mapping needs { queue.Kernel } fails { resident.Error } {
+    let from: u64 = 0
+    while from < bytes {
+        let to = std.num.min(from + resident.CHUNK, bytes)
+        let part = std.bytes.Bytes.with_capacity(to - from)
+        for k in from / 8..to / 8 { part.push_u64_le(number << 32 | k / 512) }
+        b.append(load, part.view_of())?
+        from = to
+    }
+    b.commit(load)?
+}
+
+/// The most memory that this process ever had at one time, as Linux counts it.
+priv fn peak_kib() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") catch { std.sys.IoError { .. } => return 0, std.Malformed { .. } => return 0 }
+    for line in text.lines() {
+        if !line.starts_with("VmHWM:") { continue }
+        return std.num.parse_u64(line.replace("VmHWM:", "").replace("kB", "").trim()) ?? 0
+    }
+    0
+}

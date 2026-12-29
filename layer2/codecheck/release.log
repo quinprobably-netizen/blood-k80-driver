@@ -1,0 +1,12 @@
+sandbox: no /dev/dri, no /dev/nvidia*, no network
+frozen inputs: 10 files in native_ws and 3 sm37 files in cubin_ws match frozen.sha256
+camp2/probe/pointwise.blood: matches the 4 pointwise programs and 256-lane launch vectors
+blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1) --release
+blood check & lint: cubin_ws (cubin_emit) and native_ws (camp2_launch) clean (0 findings)
+match dequant        : cubin=2152B (sha256=2bb99992b2046ab5) elf.text@0x4c0 (192B) == native.code@0x080 (192B) text_sha256=22cd5b8de97edfcc383241e6a62f5cbb7c9d58992fa19e98c355efbf7c3fe8b5 regs=9 lanes=256
+match offset         : cubin=2152B (sha256=1cdae19b55a5f686) elf.text@0x4c0 (192B) == native.code@0x180 (192B) text_sha256=851e0c240d93671ec9a38a68cfb3fceb61d1e721b620a85036b981bb0e3bb486 regs=9 lanes=256
+match unsigned_weight: cubin=2216B (sha256=750bce11f1c7027f) elf.text@0x500 (192B) == native.code@0x280 (192B) text_sha256=d5fe008e3598b1c265a2455f9d8637e16d00486bd609bf11339c3e1bed5b33a2 regs=9 lanes=256
+match unsigned_offset: cubin=2216B (sha256=17b7455f32b4bb71) elf.text@0x500 (192B) == native.code@0x380 (192B) text_sha256=d690576afe5d96ef89aa85aaa5b654044f87928c7dc71fc971aeb34576497d73 regs=9 lanes=256
+native code buffer: 4096B (and 8192B rounded), 4/4 slots byte-identical, all leading/inter-slot/tail padding verified zero, 256-lane Camp 2 FP32 outputs match bitwise
+corruption tests: 61 of 61 planted faults caught (each by its expected check)
+PASSED

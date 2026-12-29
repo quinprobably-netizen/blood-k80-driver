@@ -1,0 +1,69 @@
+/// Blood's own FITQ kernels on R470, opt-in through `K80.open_qepler`.
+///
+/// layer2/fitq37/projection emits them. They take the arguments, stream order and separate row
+/// metadata of v4c, so parts are planned and uploaded in the same way. The launch differs: one warp
+/// a block and no shared memory. With any other block they end without storing a word.
+namespace k80
+
+/// SHA-256 of `fitq37 cubin all`: fitq_input and the nine fitq_project_<code>, for one vector.
+/// check-qepler/check.sh builds that image again and compares it with this.
+pub const QEPLER_SHA256: str = "d69e05f92a48e4ade1376504d29bcb96ed1c308b577a4b018214fb02b7b8f2d5"
+
+/// SHA-256 of the one-vector exact-order compat image (`fitq37 cubin $(fitq37 compat | head -n 10)`).
+pub const QEPLER_COMPAT_SHA256: str = "7f9d5f9f939a4f18bcac106b414783755603322f46f648df198abdbbdd946206"
+
+/// SHA-256 of the 20-kernel default paired image (10 single + 10 paired `fitq_*2*`).
+pub const QEPLER_PAIRED_SHA256: str = "2320d231a628479247f02cc3d63574f6e28135b6a64bc183a298c9f299f7deba"
+
+/// SHA-256 of the 20-kernel exact-order compat paired image (`fitq37 cubin $(fitq37 compat)`).
+pub const QEPLER_COMPAT_PAIRED_SHA256: str = "6c21803f315420df87af10c65340afc47becd906eb70e01f235b66e512aa4c2f"
+
+/// Whose projection kernels an owner launches. The entry names don't tell Nvidia and Qepler apart;
+/// QeplerCompat uses distinct `fitq_compat_*` names and its own pinned digest.
+@derive(Copy, Eq)
+enum KernelSet { Nvidia, Qepler, QeplerPaired, QeplerCompat, QeplerCompatPaired }
+
+fn KernelSet.is_qepler(k: KernelSet) -> bool { k != .Nvidia }
+fn KernelSet.is_compat(k: KernelSet) -> bool { k == .QeplerCompat || k == .QeplerCompatPaired }
+fn KernelSet.has_pairs(k: KernelSet) -> bool { k == .QeplerPaired || k == .QeplerCompatPaired }
+
+/// A path could name another file by the time CUDA reads it, so only bytes are taken.
+fn check_qepler(source: ModuleSource) fails { Fault } {
+    let .Bytes(image) = source else { fail .BadDevice("Qepler takes its cubin as bytes") }
+    if image_sha256(image.view_of()) != QEPLER_SHA256 { fail .BadDevice("Qepler cubin digest mismatch") }
+}
+
+/// 20-kernel default paired image check.
+fn check_qepler_paired(source: ModuleSource) fails { Fault } {
+    let .Bytes(image) = source else { fail .BadDevice("Qepler paired takes its cubin as bytes") }
+    if image_sha256(image.view_of()) != QEPLER_PAIRED_SHA256 { fail .BadDevice("Qepler paired cubin digest mismatch") }
+}
+
+/// Exact-order compat image check. Refuses the default Qepler image and any file or S30 source.
+fn check_qepler_compat(source: ModuleSource) fails { Fault } {
+    let .Bytes(image) = source else { fail .BadDevice("Qepler compat takes its cubin as bytes") }
+    if image_sha256(image.view_of()) != QEPLER_COMPAT_SHA256 { fail .BadDevice("Qepler compat cubin digest mismatch") }
+}
+
+/// 20-kernel exact-order compat paired image check.
+fn check_qepler_compat_paired(source: ModuleSource) fails { Fault } {
+    let .Bytes(image) = source else { fail .BadDevice("Qepler compat paired takes its cubin as bytes") }
+    if image_sha256(image.view_of()) != QEPLER_COMPAT_PAIRED_SHA256 { fail .BadDevice("Qepler compat paired cubin digest mismatch") }
+}
+
+/// A larger split is refused, not ignored: it asks for another launch than these kernels have.
+fn check_split(kernels: KernelSet, split: u64) fails { Fault } {
+    if kernels.is_qepler() && split > 1 { fail .Bounds("Qepler kernels take one warp a block") }
+}
+
+/// Block and dynamic shared bytes for a projection of this shape.
+fn projection_block_shape(kernels: KernelSet, rows: u64, cols: u64, split: u64, max_threads: u32) -> ([u32; 3], u32) fails { Fault } {
+    check_split(kernels, split)?
+    let warps = choose_warps(rows, cols, split, max_threads)?
+    if kernels.is_qepler() { ([32, 1, 1], 0) } else { ([32, warps, 1], warps * 512) }
+}
+
+/// Block and dynamic shared bytes for a projection of this part.
+fn projection_block(kernels: KernelSet, p: PartPlan, max_threads: u32) -> ([u32; 3], u32) fails { Fault } {
+    projection_block_shape(kernels, p.rows, p.cols, p.split, max_threads)?
+}

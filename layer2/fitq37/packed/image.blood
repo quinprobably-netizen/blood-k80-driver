@@ -1,0 +1,197 @@
+/// 64-bit CUDA 11.4 SM_37 ELF cubin linker for `fitq37` kernels.
+///
+/// Extends the container structure of frozen `layer2/sm37/image.blood` to emit
+/// dynamic `.text.<symbol>`, `.nv.constant0.<symbol>`, and `.nv.info` / `.nv.info.<symbol>`
+/// attributes (`EIATTR_REGCOUNT`, `EIATTR_PARAM_CBANK`, `EIATTR_CBANK_PARAM_SIZE`,
+/// `EIATTR_KPARAM_INFO`, `EIATTR_EXIT_INSTR_OFFSETS`) matching each kernel's real ABI.
+namespace fitq37
+
+priv fn pad_to(mut b: std.bytes.Bytes, alignment: u64) {
+    while b.len() % alignment != 0 { b.push_byte(0) }
+}
+
+priv fn push_cstr(mut b: std.bytes.Bytes, s: str) -> u32 {
+    let at = b.len().to_u32()
+    b.push_str(s)
+    b.push_byte(0)
+    at
+}
+
+priv fn base_names() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0)
+    for s in [".shstrtab", ".strtab", ".symtab", ".symtab_shndx", ".nv.info"] {
+        b.push_str(s)
+        b.push_byte(0)
+    }
+    b
+}
+
+priv fn push_sym(mut b: std.bytes.Bytes, name: u32, attr: u32, size: u64) {
+    b.push_u32_le(name)
+    b.push_u32_le(attr)
+    b.push_u64_le(0)
+    b.push_u64_le(size)
+}
+
+priv fn push_section(mut b: std.bytes.Bytes, name: u32, kind: u32, flags: u64, at: u64,
+                     size: u64, link: u32, info: u32, alignment: u64, stride: u64) {
+    b.push_u32_le(name)
+    b.push_u32_le(kind)
+    b.push_u64_le(flags)
+    b.push_u64_le(0)
+    b.push_u64_le(at)
+    b.push_u64_le(size)
+    b.push_u32_le(link)
+    b.push_u32_le(info)
+    b.push_u64_le(alignment)
+    b.push_u64_le(stride)
+}
+
+priv fn push_segment(mut b: std.bytes.Bytes, kind: u32, flags: u32, at: u64, size: u64) {
+    b.push_u32_le(kind)
+    b.push_u32_le(flags)
+    b.push_u64_le(at)
+    b.push_u64_le(0)
+    b.push_u64_le(0)
+    b.push_u64_le(size)
+    b.push_u64_le(size)
+    b.push_u64_le(8)
+}
+
+priv fn push_nvinfo_global(mut b: std.bytes.Bytes, regcount: u32) {
+    // REGCOUNT (0x2f), MAX_STACK_SIZE (0x23), MIN_STACK_SIZE (0x12), FRAME_SIZE (0x11) for sym 4.
+    for tag in [0x2fu32, 0x23, 0x12, 0x11] {
+        b.push_u32_le(0x80004 | (tag << 8))
+        b.push_u32_le(4)
+        b.push_u32_le(if tag == 0x2f { regcount } else { 0 })
+    }
+}
+
+priv fn push_nvinfo_kernel(mut b: std.bytes.Bytes, abi: KernelAbi, exit_offset: u32) {
+    // CUDA API version 11.4 (0x72)
+    b.push_u32_le(0x43704)
+    b.push_u32_le(0x72)
+    // EIATTR_PARAM_CBANK: sym 2 (.nv.constant0.<sym>), offset 0x140, size cbank_param_size
+    b.push_u32_le(0x80a04)
+    b.push_u32_le(2)
+    b.push_u32_le((abi.cbank_param_size << 16) | abi.cbank_base)
+    // EIATTR_CBANK_PARAM_SIZE (HVAL)
+    b.push_u32_le((abi.cbank_param_size << 16) | 0x1903)
+    // EIATTR_KPARAM_INFO entries in reverse ordinal order (CUDA 11.4 convention)
+    let n = abi.params.len()
+    for j in 0..n {
+        let p = abi.params[n - 1 - j]
+        b.push_u32_le(0xc1704)
+        b.push_u32_le(0)
+        b.push_u32_le((p.offset << 16) | p.ordinal)
+        let align_bits: u32 = if p.size >= 8 { 0x400 } else { 0 }
+        b.push_u32_le((p.size << 18) | 0x1f000 | align_bits)
+    }
+    // EIATTR_MAXREG_COUNT (0xff = unrestricted)
+    b.push_u32_le(0xff1b03)
+    // EIATTR_EXIT_INSTR_OFFSETS
+    b.push_u32_le(0x41c04)
+    b.push_u32_le(exit_offset)
+}
+
+priv fn push_rel_action(mut b: std.bytes.Bytes) {
+    b.push_u64_le(0x4b)
+    b.push_u64_le(0x222f0a1008020200)
+    for kind in 0u64..3 {
+        for i in 0u64..8 { b.push_u64_le(0x8000000 | (i << 19) | kind) }
+    }
+    b.push_u64_le(0x2c14000000)
+}
+
+/// Link one assembled kernel into a complete 64-bit CUDA 11.4 SM_37 ELF cubin.
+pub fn link_cubin(a: Assembled) -> std.bytes.Bytes {
+    let name = a.abi.symbol
+    let code = code_bytes(a)
+
+    let sh = base_names()
+    let st = base_names()
+    let entry_st = push_cstr(mut st, name)
+    let text_sh = push_cstr(mut sh, ".text.$name")
+    let info_sh = push_cstr(mut sh, ".nv.info.$name")
+    let _ = push_cstr(mut sh, ".nv.shared.$name")
+    let const_sh = push_cstr(mut sh, ".nv.constant0.$name")
+    let rel_sh = push_cstr(mut sh, ".nv.rel.action")
+
+    let text_st = push_cstr(mut st, ".text.$name")
+    let _ = push_cstr(mut st, ".nv.info.$name")
+    let _ = push_cstr(mut st, ".nv.shared.$name")
+    let const_st = push_cstr(mut st, ".nv.constant0.$name")
+    let _ = push_cstr(mut st, "_param")
+    let rel_st = push_cstr(mut st, ".nv.rel.action")
+
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(sh.view_of())
+    payload.push_bytes(st.view_of())
+    pad_to(mut payload, 8)
+    let sym_off = 64 + payload.len()
+    push_sym(mut payload, 0, 0, 0)
+    push_sym(mut payload, text_st, 0x80003, 0)
+    push_sym(mut payload, const_st, 0x70003, 0)
+    push_sym(mut payload, rel_st, 0x60003, 0)
+    push_sym(mut payload, entry_st, 0x81012, code.len())
+
+    let global_info_off = 64 + payload.len()
+    push_nvinfo_global(mut payload, a.abi.regcount)
+    let global_info_len = 64 + payload.len() - global_info_off
+
+    let kernel_info_off = 64 + payload.len()
+    push_nvinfo_kernel(mut payload, a.abi, a.exit_offset)
+    let kernel_info_len = 64 + payload.len() - kernel_info_off
+
+    pad_to(mut payload, 8)
+    let rel_off = 64 + payload.len()
+    push_rel_action(mut payload)
+    let rel_len = 64 + payload.len() - rel_off
+
+    let bank_off = 64 + payload.len()
+    let const0_len = a.abi.const0_size.to_u64()
+    for _ in 0..const0_len { payload.push_byte(0) }
+    pad_to(mut payload, 64)
+    let text_off = 64 + payload.len()
+    payload.push_bytes(code.view_of())
+
+    let sh_off = 64 + payload.len()
+    let ph_off = sh_off + 9 * 64
+
+    let out = std.bytes.Bytes.new()
+    // ELF64 header: ELFOSABI_CUDA (0x33), ABIVERSION 7, ET_EXEC, EM_CUDA (0xbe), CUDA 11.4 (0x72), sm_37 64-bit
+    out.push_u64_le(0x33010102464c457f)
+    out.push_u64_le(7)
+    out.push_u32_le(0xbe0002)
+    out.push_u32_le(0x72)
+    out.push_u64_le(0)
+    out.push_u64_le(ph_off)
+    out.push_u64_le(sh_off)
+    out.push_u32_le(0x250525)
+    for v in [64u16, 56, 3, 64, 9, 1] { out.push_u16_le(v) }
+    out.push_bytes(payload.view_of())
+
+    // 9 section headers
+    push_section(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_section(mut out, 1, 3, 0, 64, sh.len(), 0, 0, 1, 0)
+    push_section(mut out, 11, 3, 0, 64 + sh.len(), st.len(), 0, 0, 1, 0)
+    push_section(mut out, 19, 2, 0, sym_off, 120, 2, 4, 8, 24)
+    push_section(mut out, 41, 0x70000000, 0, global_info_off, global_info_len, 3, 0, 4, 0)
+    push_section(mut out, info_sh, 0x70000000, 0, kernel_info_off, kernel_info_len, 3, 8, 4, 0)
+    push_section(mut out, rel_sh, 0x7000000b, 0, rel_off, rel_len, 0, 0, 8, 8)
+    push_section(mut out, const_sh, 1, 2, bank_off, const0_len, 0, 8, 4, 0)
+    let text_info = (a.abi.regcount << 24) | 4
+    push_section(mut out, text_sh, 1, 6, text_off, code.len(), 3, text_info, 64, 0)
+
+    // 3 program headers (PHDR, R+X PT_LOAD covering constant0 + .text, R+W PT_LOAD placeholder)
+    push_segment(mut out, 6, 5, ph_off, 168)
+    push_segment(mut out, 1, 5, bank_off, sh_off - bank_off)
+    push_segment(mut out, 1, 6, 0, 0)
+    out
+}
+
+/// Compile one kernel directly to a validated 64-bit SM_37 ELF cubin.
+pub fn compile_cubin(kind: KernelKind) -> std.bytes.Bytes fails { Error } {
+    link_cubin(compile_code(kind)?)
+}

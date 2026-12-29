@@ -1,0 +1,323 @@
+namespace queue
+
+// The bytes of every ioctl, written by hand from nouveau_drm.h. Nothing here uses the table in abi.blood.
+
+priv struct Sent {
+    request: u32
+    bytes: Vec<u8>
+    arrays: Vec<u8>
+}
+
+/// Answers as told and keeps what it got.
+priv struct Canned {
+    sent: Vec<Sent>
+    units: u64
+    channel: u64
+    handle: u64
+    /// Added to the size that was asked for, and taken away.
+    more: u64
+    less: u64
+    domain: u64
+    short: bool
+    errno: u32
+}
+
+priv fn canned() -> Canned { Canned { sent: [], units: 0x600000d05, channel: 7, handle: 9, more: 0, less: 0, domain: 4, short: false, errno: 0 } }
+
+priv fn Canned.answer(mut k: Canned, file: u64, p: Packet) -> Answer {
+    assert file == 0
+    k.sent.push(Sent { request: p.request, bytes: p.record.bytes.clone(), arrays: p.bytes.clone() })
+    for a in p.arrays { assert a.from == 0 && (a.pointer == "op_ptr" || a.pointer == "push_ptr") }
+    if k.errno != 0 { return .Refused(k.errno) }
+    let r = Record { shape: p.record.shape, bytes: p.record.bytes.clone() }
+    if p.record.shape is .GetParam { r.set("value", k.units) }
+    if p.record.shape is .ChannelAlloc { r.set("channel", k.channel) }
+    if p.record.shape is .GemNew {
+        r.set("info.handle", k.handle)
+        r.set("info.size", r.get("info.size") + k.more - k.less)
+        r.set("info.domain", k.domain)
+        r.set("info.map_handle", 0x123456789000)
+    }
+    if k.short { r.bytes.truncate(3) }
+    .Done(r.bytes)
+}
+
+priv layer Kernel.Canned(at: view std.sync.Mutex<Canned>): Kernel {
+    fn open_file(_die: u64) -> u64 { 0 }
+    fn ioctl(file: u64, p: Packet) -> Answer { at.with { mut k => k.answer(file, p) } }
+    fn store(_file: u64, _window: u64, _from: u64, _bytes: [u8]) {}
+    fn load(_file: u64, _window: u64, _from: u64, bytes: u64) -> Vec<u8> { at.with { mut k => [7 for _ in 0..(if k.short { bytes - 1 } else { bytes })] } }
+    fn close_file(_file: u64) {}
+    fn sleep() {}
+}
+
+priv fn drop_canned(move m: std.sync.Mutex<Canned>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+priv fn hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..bytes.len() {
+        if i > 0 && i % 4 == 0 { out.push_byte(' ') }
+        out.push_hex(bytes[i].to_u64(), 2, .Lower)
+    }
+    out.to_str() ?? ""
+}
+
+test "bytes by hand" {
+    let k = std.sync.Mutex.new(canned())
+    defer drop_canned(move k)
+    provide { Kernel.Canned(k) } {
+        let n = Nouveau.open()?
+        assert n.facts()?.units == 13
+        n.start()?
+        let b = n.buffer(5000, .System, 77)?
+        assert b.handle == 9 && b.bytes == 8192 && b.window == 0x123456789000 && b.name == 77
+        n.map(b, 0x7800000000)?
+        n.push(0xe100000010, 408)?
+        assert n.idle(b)? && n.health()? == .Clean
+        n.unmap(b, 0x7800000000)?
+        n.discard(b)?
+        k.with { mut c => c.domain = 2 }
+        let v = n.buffer(0x1a0000, .Video, 78)?
+        assert v.place == .Video
+        let seen = n.buffer(0x20001, .Visible, 79)?
+        assert seen.place == .Visible && seen.bytes == 0x21000
+        n.start_copies()?
+        n.close()?
+    }
+    let sent: Vec<Sent> = []
+    k.with { mut c => sent = c.sent.clone() }
+
+    let zero = "00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000"
+    let want: Vec<(u32, str, str)> = [
+        (0xc0106440, "0d000000 00000000 00000000 00000000", "")
+        (0xc0106440, "03000000 00000000 00000000 00000000", "")
+        (0xc0106440, "04000000 00000000 00000000 00000000", "")
+        (0xc0106440, "0b000000 00000000 00000000 00000000", "")
+        // From 0xf000000000, 0x1000000000 bytes.
+        (0xc0106450, "00000000 f0000000 00000000 10000000", "")
+        (0xc0586442, "ffffffff 01000000 $zero $zero 00000000 00000000 00000000 00000000", "")
+        (0x400c6444, "07000000 c0a10000 c0a10000", "")
+        // Two pages, GART and mappable and coherent.
+        (0xc0306480, "00000000 1c000000 00200000 00000000 $zero", "")
+        (0xc0286451, "01000000 00000000 $zero", "00000000 00000000 09000000 00000000 00000000 78000000 00000000 00000000 00200000 00000000")
+        (0xc0286452, "07000000 01000000 $zero", "10000000 e1000000 98010000 00000000")
+        (0x40086482, "09000000 01000000", "")
+        (0xc0286452, "07000000 00000000 $zero", "")
+        (0xc0286451, "01000000 00000000 $zero", "01000000 00000000 00000000 00000000 00000000 78000000 00000000 00000000 00200000 00000000")
+        (0x40086409, "09000000 00000000", "")
+        (0xc0306480, "00000000 02000000 00001a00 00000000 $zero", "")
+        // On the card, with a way in for the CPU.
+        (0xc0306480, "00000000 0a000000 00100200 00000000 $zero", "")
+        // KEPLER_DMA_COPY_A.
+        (0x400c6444, "07000000 b5a00000 b5a00000", "")
+        (0x40046443, "07000000", "")
+    ]
+    assert sent.len() == want.len()
+    for i in 0..want.len() {
+        let (request, bytes, arrays) = want[i]
+        assert sent[i].request == request
+        assert hex(sent[i].bytes) == bytes
+        assert hex(sent[i].arrays) == arrays
+    }
+}
+
+test "answers that cannot be true" {
+    for odd in [Canned { channel: 0xffffffff, ..canned() }, Canned { short: true, ..canned() }] {
+        let k = std.sync.Mutex.new(odd.clone())
+        defer drop_canned(move k)
+        provide { Kernel.Canned(k) } {
+            let n = Nouveau.open()?
+            assert (try n.start()) is .Err(Trouble.Odd)
+        }
+    }
+    for (odd, good) in [
+        (canned(), true), (Canned { more: 0x1000, ..canned() }, true), (Canned { more: 1, ..canned() }, false), (Canned { less: 0x1000, ..canned() }, false)
+        (Canned { handle: 0, ..canned() }, false), (Canned { domain: 2, ..canned() }, false), (Canned { domain: 6, ..canned() }, false)
+    ] {
+        let k = std.sync.Mutex.new(odd.clone())
+        defer drop_canned(move k)
+        provide { Kernel.Canned(k) } {
+            let got = try Nouveau.open()?.buffer(5000, .System, 1)
+            if good { assert got.is_ok() } else { assert got is .Err(Trouble.Odd) }
+        }
+    }
+    let k = std.sync.Mutex.new(canned())
+    defer drop_canned(move k)
+    provide { Kernel.Canned(k) } {
+        let n = Nouveau.open()?
+        let b = n.buffer(1, .System, 1)?
+        k.with { mut c => c.short = true }
+        assert (try n.read(b, 0, 4)) is .Err(Trouble.Odd)
+    }
+}
+
+// EBUSY is an answer of CPU_PREP, ENODEV one of EXEC. Anything else is trouble, and so is each of the two from the other call.
+test "what an errno means" {
+    let k = std.sync.Mutex.new(canned())
+    defer drop_canned(move k)
+    provide { Kernel.Canned(k) } {
+        let n = Nouveau.open()?
+        let b = n.buffer(1, .System, 1)?
+        for errno in [16u32, 19, 12] {
+            k.with { mut c => c.errno = errno }
+            let idle = try n.idle(b)
+            if errno == 16 { assert idle is .Ok(false) } else { assert idle is .Err(Trouble.Refused(e)) && e == errno }
+            let health = try n.health()
+            if errno == 19 { assert health is .Ok(.Faulted) } else { assert health is .Err(Trouble.Refused(e)) && e == errno }
+            assert (try n.push(0, 4)) is .Err(Trouble.Refused(e)) && e == errno
+        }
+    }
+}
+
+priv fn refused(got: Answer, errno: u32) -> bool { got is .Refused(e) && e == errno }
+
+// What the kernel's source refuses, the mock refuses, by the bytes alone.
+test "mock takes no nonsense" {
+    let m = Mock.new(submission.Card {})
+    assert refused(m.ioctl(0, Packet.new(.GetParam)), 9)
+    let file = m.open_file()?
+    let new = Packet.new(.GemNew)
+    new.record.set("info.size", 4096)
+    new.record.set("info.domain", 0x1c)
+    let space = Packet.new(.VmInit)
+    space.record.set("kernel_managed_addr", KERNEL_AT)
+    space.record.set("kernel_managed_size", KERNEL_BYTES)
+    // A buffer before the address space, and it is too late for one.
+    assert m.ioctl(file, new) is .Done(_) && refused(m.ioctl(file, space), 38)
+    file = m.open_file()?
+    assert m.ioctl(file, space) is .Done(_) && refused(m.ioctl(file, space), 38) && m.ioctl(file, new) is .Done(_)
+
+    // The request says how long the structure is.
+    assert refused(m.ioctl(file, Packet { request: 0xc0186440, ..Packet.new(.GetParam) }), 25)
+    let cut = Packet.new(.GetParam)
+    cut.record.bytes.truncate(12)
+    assert refused(m.ioctl(file, cut), 14)
+
+    // One operation announced and none there, then two and only one there.
+    let bind = Packet.new(.VmBind)
+    bind.record.set("op_count", 1)
+    assert refused(m.ioctl(file, bind), 14)
+    let one = Record.new(.BindOp)
+    one.set("handle", 1)
+    one.set("addr", 0x7800000000)
+    one.set("range", 4096)
+    bind.point("op_ptr", one)
+    bind.record.set("op_count", 2)
+    assert refused(m.ioctl(file, bind), 14)
+    for (name, value, errno) in [
+        ("addr", 0x7800000001u64, 22u32), ("addr", 0xf000000000, 22), ("addr", 0x10000000000, 22), ("range", 4095, 22), ("range", 0, 22), ("range", 8192, 22)
+        ("pad", 1, 22), ("flags", 1, 22), ("op", 2, 22), ("handle", 2, 2), ("bo_offset", 4096, 22)
+    ] {
+        let odd = Record { shape: .BindOp, bytes: one.bytes.clone() }
+        odd.set(name, value)
+        let p = Packet.new(.VmBind)
+        p.record.set("op_count", 1)
+        p.point("op_ptr", odd)
+        assert refused(m.ioctl(file, p), errno)
+    }
+    let two = Packet.new(.VmBind)
+    two.record.set("op_count", 2)
+    two.point("op_ptr", one)
+    for b in one.bytes { two.bytes.push(b) }
+    assert refused(m.ioctl(file, two), 22)
+    // A call is carried out as a whole or not at all.
+    assert m.files[0].mappings.len() == 0
+
+    let push = Packet.new(.Exec)
+    push.record.set("channel", 5)
+    assert refused(m.ioctl(file, push), 2)
+    for (window, from, bytes, good) in [(0u64, 0u64, 1u64, false), (WINDOW * 2, 0, 4097, false), (WINDOW * 2, 4096, 1, false), (WINDOW * 2, 4095, 1, true), (WINDOW, 0, 1, false)] {
+        assert (try m.load(file, window, from, bytes)).is_ok() == good
+    }
+}
+
+/// A file with an address space, for the mock alone.
+priv fn started(mut m: Mock) -> u64 fails { Trouble } {
+    let file = m.open_file()?
+    let space = Packet.new(.VmInit)
+    space.record.set("kernel_managed_addr", KERNEL_AT)
+    space.record.set("kernel_managed_size", KERNEL_BYTES)
+    assert m.ioctl(file, space) is .Done(_)
+    file
+}
+
+priv fn made(mut m: Mock, file: u64, pages: u64) {
+    let new = Packet.new(.GemNew)
+    new.record.set("info.size", pages * PAGE)
+    new.record.set("info.domain", 0x1c)
+    assert m.ioctl(file, new) is .Done(_)
+}
+
+priv fn bound(mut m: Mock, file: u64, op: u32, handle: u64, at: u64, pages: u64) {
+    let one = Record.new(.BindOp)
+    one.set("op", op.to_u64())
+    one.set("handle", handle)
+    one.set("addr", at)
+    one.set("range", pages * PAGE)
+    let p = Packet.new(.VmBind)
+    p.record.set("op_count", 1)
+    p.point("op_ptr", one)
+    assert m.ioctl(file, p) is .Done(_)
+}
+
+// drm_gpuvm: a map takes the place of what it covers and leaves the rest, and an unmap does the same without a new one.
+test "a map replaces and splits" {
+    let m = Mock.new(submission.Card {})
+    let file = started(mut m)?
+    let at: u64 = 0x7800000000
+    made(mut m, file, 4)
+    made(mut m, file, 1)
+    bound(mut m, file, BIND_MAP, 1, at, 4)
+    bound(mut m, file, BIND_MAP, 2, at + PAGE, 1)
+    // The rest of the first buffer goes on where it was, two pages in.
+    let now = [(x.at - at, x.bytes, x.object, x.from) for x in m.files[file].mappings]
+    assert now == [(0u64, PAGE, 0u64, 0u64), (2 * PAGE, 2 * PAGE, 0, 2 * PAGE), (PAGE, PAGE, 1, 0)]
+    // Across the end of one and the start of another, and over what was never mapped.
+    bound(mut m, file, BIND_UNMAP, 0, at + PAGE, 2)
+    bound(mut m, file, BIND_UNMAP, 0, at + 8 * PAGE, 2)
+    now = [(x.at - at, x.bytes, x.object, x.from) for x in m.files[file].mappings]
+    assert now == [(0u64, PAGE, 0u64, 0u64), (3 * PAGE, PAGE, 0, 3 * PAGE)]
+    assert m.hazards.len() == 0 && m.races.len() == 0
+}
+
+// GEM_CPU_PREP answers for one buffer, for work that was queued while it was mapped, and says 0 for a channel that was killed.
+test "idle is about one buffer" {
+    let m = std.sync.Mutex.new(Mock.new(submission.Card {}))
+    defer done(move m)
+    provide { Kernel.Pretended(m) } {
+        let n = Nouveau.open()?
+        n.start()?
+        let mapped = n.buffer(1, .System, 1)?
+        let other = n.buffer(1, .System, 2)?
+        let late = n.buffer(1, .System, 3)?
+        n.map(mapped, 0x7800000000)?
+        // SEMAPHORE_ACT with an operation that there is not. It is the channel's own command, so the channel dies of it.
+        n.write(mapped, 0, [0x07, 0, 0x01, 0x20, 3, 0, 0, 0])?
+        n.push(0x7800000000, 8)?
+        n.map(late, 0x7900000000)?
+        assert !n.idle(mapped)? && n.idle(other)? && n.idle(late)?
+        // And that looks like the end of any work.
+        for _ in 0..5 { Kernel.sleep() }
+        assert n.idle(mapped)? && n.health()? == .Faulted
+    }
+    m.with { mut k => assert k.log.len() == 1 && k.log[0].starts_with("channel killed") }
+}
+
+// The question after the channel is work of its own, and comes back before it is done.
+test "health is still under way" {
+    let m = std.sync.Mutex.new(Mock.new(submission.Card {}))
+    defer done(move m)
+    provide { Kernel.Pretended(m) } {
+        let n = Nouveau.open()?
+        n.start()?
+        let b = n.buffer(1, .System, 1)?
+        n.map(b, 0x7800000000)?
+        assert n.idle(b)? && n.health()? == .Clean && !n.idle(b)?
+        n.unmap(b, 0x7800000000)?
+        m.with { mut k => assert k.races.len() == 1 && k.hazards.len() == 0 }
+        Kernel.sleep()
+        assert n.idle(b)?
+        n.map(b, 0x7800000000)?
+        m.with { mut k => assert k.races.len() == 1 }
+    }
+}

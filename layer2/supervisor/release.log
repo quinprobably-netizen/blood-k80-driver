@@ -1,0 +1,96 @@
+ok: check
+ok: 0 lint findings
+ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0
+ok: built supervisor.main -> ./k80-supervisor
+ok: built ways_out.main -> ./ways-out
+ok: built supervisor.main -> ./k80-supervisor
+second build from another folder: identical
+b7b5332d770d57fa828744b7f332761c823113e88b16a2daeb3cbe12b956d8da  k80-supervisor
+test_command_line (test_supervisor.Arguments.test_command_line) ... ok
+test_limits_of_the_fixture (test_supervisor.Arguments.test_limits_of_the_fixture)
+They are those of the only card that was ever measured, and stay so. ... ok
+test_page (test_supervisor.Arguments.test_page) ... ok
+test_policy (test_supervisor.Arguments.test_policy) ... ok
+test_accepted_records (test_supervisor.Beginnings.test_accepted_records) ... ok
+test_another_way (test_supervisor.Beginnings.test_another_way)
+Two dies that aren't behind one switch, or a link that leads elsewhere. ... ok
+test_kernel_of_today (test_supervisor.Beginnings.test_kernel_of_today)
+nouveau in Linux 7.4-rc7 has neither file. All four gaps are named, and there is no lease. ... ok
+test_long_reason (test_supervisor.Beginnings.test_long_reason)
+More is missing than the guard keeps. It still learns how much, and what came first. ... ok
+test_missing_source (test_supervisor.Beginnings.test_missing_source) ... ok
+test_sleep_before_the_watch (test_supervisor.Beginnings.test_sleep_before_the_watch)
+It says nothing about the card now, and the next one ends the watch. ... ok
+test_wrong_from_the_start (test_supervisor.Beginnings.test_wrong_from_the_start) ... ok
+test_a_driver_that_samples (test_supervisor.Breaches.test_a_driver_that_samples)
+memory_health as a kernel would write it: the time when it read the card, which has to lie within the question. ... ok
+test_kernel_log (test_supervisor.Breaches.test_kernel_log) ...
+  26 breaches, revoked after 101 ms at most
+ok
+test_memory (test_supervisor.Breaches.test_memory) ...
+  30 breaches, revoked after 101 ms at most
+ok
+test_nobody_grants_it_again (test_supervisor.Breaches.test_nobody_grants_it_again)
+A reading that is well again changes nothing. ... ok
+test_pcie_errors (test_supervisor.Breaches.test_pcie_errors) ...
+  65 breaches, revoked after 101 ms at most
+ok
+test_readings (test_supervisor.Breaches.test_readings) ...
+  22 breaches, revoked after 101 ms at most
+ok
+test_source_that_goes_away (test_supervisor.Breaches.test_source_that_goes_away) ...
+  14 breaches, revoked after 101 ms at most
+ok
+test_words_that_mean_nothing (test_supervisor.Breaches.test_words_that_mean_nothing) ... ok
+test_clock_that_stops (test_supervisor.Ends.test_clock_that_stops) ... ok
+test_end_of_input (test_supervisor.Ends.test_end_of_input) ... ok
+test_end_of_input_before_the_first_lease (test_supervisor.Ends.test_end_of_input_before_the_first_lease) ... ok
+test_foreign_word (test_supervisor.Ends.test_foreign_word) ... ok
+test_input_that_talks (test_supervisor.Ends.test_input_that_talks) ... ok
+test_killed (test_supervisor.Ends.test_killed)
+Nothing can revoke it then, so it has to grow old for both who read it. ... ok
+test_machine_that_slept (test_supervisor.Ends.test_machine_that_slept)
+CLOCK_MONOTONIC stood still meanwhile, so the lease still looks young. ... ok
+test_reader_that_dies (test_supervisor.Ends.test_reader_that_dies) ... ok
+test_reader_that_survives (test_supervisor.Ends.test_reader_that_survives) ... ok
+test_short_stop (test_supervisor.Ends.test_short_stop)
+Shorter than a lease lasts, so nobody notices. ... ok
+test_signals (test_supervisor.Ends.test_signals) ... ok
+test_stopped (test_supervisor.Ends.test_stopped)
+It stands still for longer than a lease lasts. When it goes on it must not renew. ... ok
+test_ways_out_that_nobody_takes (test_supervisor.Ends.test_ways_out_that_nobody_takes) ... ok
+test_what_the_reader_has (test_supervisor.Ends.test_what_the_reader_has)
+A hanging driver keeps this process. It must have neither the lease nor the pipes that the guard waits for. ... ok
+test_driver_that_hangs (test_supervisor.Hanging.test_driver_that_hangs) ...
+  a read that hangs: revoked after 449 ms
+ok
+test_driver_that_hangs_for_a_moment (test_supervisor.Hanging.test_driver_that_hangs_for_a_moment)
+The look is still in time. Its lease says when it began. ... ok
+test_end_of_input_meanwhile (test_supervisor.Hanging.test_end_of_input_meanwhile)
+The lease goes at once. Whether the read comes back decides between a clean end and a breach. ... ok
+test_hang_at_the_start (test_supervisor.Hanging.test_hang_at_the_start) ... ok
+test_killed_meanwhile (test_supervisor.Hanging.test_killed_meanwhile)
+The reader hangs and can't notice by itself that the supervisor is gone. ... ok
+test_reader_that_stands_still (test_supervisor.Hanging.test_reader_that_stands_still)
+As `synthetic.py block` does it, wherever the reader is at the time. ... ok
+test_signal_meanwhile (test_supervisor.Hanging.test_signal_meanwhile) ... ok
+test_first_line_and_leases (test_supervisor.Healthy.test_first_line_and_leases) ...
+  12 leases in 1.2 s, the oldest was 102 ms old
+ok
+test_look (test_supervisor.Healthy.test_look) ... ok
+test_no_lease_while_it_is_warm (test_supervisor.Healthy.test_no_lease_while_it_is_warm) ... ok
+test_pace (test_supervisor.Healthy.test_pace)
+Up once every look since the first has been clear for 2.5 s, one percent every half second, and down at once. ... ok
+test_nothing_there (test_supervisor.Live.test_nothing_there) ... ok
+test_breach_at_the_start_trips_the_latch (test_supervisor.Serve.test_breach_at_the_start_trips_the_latch) ... ok
+test_breach_under_a_worker (test_supervisor.Serve.test_breach_under_a_worker) ... ok
+test_driver_that_hangs_under_a_worker (test_supervisor.Serve.test_driver_that_hangs_under_a_worker) ... ok
+test_missing_source_leaves_the_latch_armed (test_supervisor.Serve.test_missing_source_leaves_the_latch_armed) ... ok
+test_session (test_supervisor.Serve.test_session) ... ok
+
+----------------------------------------------------------------------
+Ran 50 tests in 76.676s
+
+OK
+check.sh: all passed
+exit 0

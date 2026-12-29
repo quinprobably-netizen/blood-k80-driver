@@ -1,0 +1,79 @@
+namespace submission
+
+// What an error of the graphics engine leaves behind, when somebody lets the card go on.
+
+// Bit 12 of a header is no part of the method. With 13 bits this one would be 0x4000.
+test "a method has twelve bits" {
+    let words = words_of(plan(FIRST, 1, wanted("dequant", 2))?)
+    assert words[0] == 0x20012000
+    let (r, t) = armed(Card {}, wanted("dequant", 2))?
+    ring_with(mut r, t, flipped(words, 0, 12))?
+    r.settle()
+    assert r.engines[0].front == .Hung(.Command(0)) && !r.poll(t)?
+}
+
+// The driver logs, passes over the command and lets the channel go on. Then the fence arrives behind a kernel that never ran.
+test "a refused command is passed over" {
+    let words = words_of(plan(FIRST, 1, wanted("dequant", 2))?)
+    // 0x314 for 0x310. The launch then lacks a register, and the engine refuses that too.
+    let odd = flipped(words, 20, 0)
+    let (r, t) = armed(Card {}, wanted("dequant", 2))?
+    ring_with(mut r, t, odd)?
+    r.settle()
+    assert r.engines[0].front == .Hung(.Command(0x314)) && r.engines[0].unstall()
+    assert r.engines[0].front == .Busy && !r.engines[0].unstall()
+    r.settle()
+    assert r.engines[0].front == .Hung(.Unset(0x310)) && r.engines[0].unstall()
+    r.settle()
+    assert r.engines[0].front == .Idle && r.engines[0].fault.is_none() && r.poll(t)?
+    // Nobody wrote the output. The pattern of fresh memory is still there.
+    assert r.publish(t)?.bytes == [0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5]
+}
+
+// Only the graphics engine can be told to go on. A page fault, the channel's own commands and a stream that breaks off cannot.
+test "what cannot be passed over" {
+    let words = words_of(plan(FIRST, 1, wanted("dequant", 2))?)
+    let far = words.clone()
+    // The descriptor's address.
+    far[91] = 0x100
+    // An operation that no fence has.
+    let host = words.clone()
+    host[100] = 3
+    let short = words.clone()
+    short.truncate(101)
+    for (odd, why) in [(far, Hang.NotMapped(0x10000)), (host, .Command(0x1c)), (short, .Truncated)] {
+        let (r, t) = armed(Card {}, wanted("dequant", 2))?
+        ring_with(mut r, t, odd)?
+        r.settle()
+        assert r.engines[0].front == .Hung(why) && !r.engines[0].unstall() && !r.poll(t)?
+    }
+}
+
+// A channel without an object of the class refuses every compute command, one after the other, and carries out its own.
+test "a channel without the class" {
+    let (r, t) = armed(Card {}, wanted("dequant", 2))?
+    r.engines[0].bound = false
+    r.ring(t)?
+    let refused: u64 = 0
+    while !(r.engines[0].front is .Idle) {
+        r.settle()
+        if r.engines[0].unstall() { refused += 1 }
+    }
+    // All fifteen commands but the fence.
+    assert refused == 14 && r.poll(t)?
+}
+
+// What is left of a mapping, after another replaced its beginning, still leads to the same bytes.
+test "a part of an allocation" {
+    let m = Memory.new()
+    let b = Block { at: 0x7000000000, bytes: 0x3000, backing: 1, place: .System }
+    m.back(b)
+    m.write(1, 0x1000, [7])
+    let rest = Block { at: b.at + 0x1000, bytes: 0x2000, ..b }
+    m.map_part(FIRST, rest, 0x1000, false)
+    // A new engine each time, so nothing is cached yet.
+    assert cached(mut Engine.new(FIRST), m, .Data, rest.at, 1)? == [7]
+    for at in [b.at, rest.at + 0x2000] { assert (try cached(mut Engine.new(FIRST), m, .Data, at, 1)) is .Err(Hang.NotMapped(_)) }
+    m.unmap(FIRST, rest)
+    assert (try cached(mut Engine.new(FIRST), m, .Data, rest.at, 1)) is .Err(Hang.NotMapped(_))
+}

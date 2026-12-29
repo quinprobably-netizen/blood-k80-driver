@@ -1,0 +1,276 @@
+/// The kernel's texts, one at a time. tests/ has the program as a whole.
+namespace supervisor
+
+const PORT: str = "../../../devices/pci0000:80/0000:80:02.0/0000:81:00.0"
+
+/// The file as the kernel writes it, with `count` for one counter.
+priv fn aer(errors: Errors, count: u64, at: u64) -> str {
+    let names: Vec<str> = []
+    if errors is .Correctable { for n in CORRECTABLE { names.push(n.clone()) } } else { for n in UNCORRECTABLE { names.push(n.clone()) } }
+    names.push(match errors {
+        .Correctable => "TOTAL_ERR_COR"
+        .Nonfatal => "TOTAL_ERR_NONFATAL"
+        .Fatal => "TOTAL_ERR_FATAL"
+    })
+    let text = ""
+    for i in 0..names.len() { text.push("${names[i]} ${if i == at { count } else { 0 }}\n") }
+    text
+}
+
+test "every error counter is looked at" {
+    for errors in [Errors.Correctable, Errors.Nonfatal, Errors.Fatal] {
+        let rows: u64 = if errors is .Correctable { 9 } else { 24 }
+        assert first_error(aer(errors, 0, 0), errors)? == .None
+        for i in 0..rows {
+            let found = first_error(aer(errors, 7, i), errors)? ?? "nothing"
+            assert found.ends_with(" 7")
+            assert (try first_error(aer(errors, 0, rows), errors)).is_ok()
+        }
+        assert first_error(aer(errors, std.u64.MAX, rows - 1), errors)? is .Some(_)
+    }
+}
+
+test "an error file in another form is odd" {
+    let good = aer(.Correctable, 0, 0)
+    for text in ["", "\n", good[..good.len() - 1].clone(), "${good}Bit31 1\n", good.replace("BadTLP 0\n", ""), good.replace("TOTAL_ERR_COR 0\n", ""),
+        good.replace("BadTLP 0", "BadTLP 00"), good.replace("BadTLP 0", "BadTLP  0"), good.replace("BadTLP 0", "BadTLP -1"), good.replace("BadTLP 0", "BadTLP 18446744073709551616"),
+        good.replace("BadTLP 0", "BadTLP 0 "), good.replace("BadTLP 0", "BadTLP"), good.replace("BadTLP", "badTLP"), good.replace("\n", "\r\n"), aer(.Fatal, 0, 0)] {
+        assert (try first_error(text, .Correctable)).is_err()
+    }
+    // The other two files have the same rows and another total.
+    assert (try first_error(aer(.Fatal, 0, 0), .Nonfatal)).is_err()
+}
+
+test "a device's own registers" {
+    let b: Vec<u8> = []
+    for _i in 0..20 { b.push(0) }
+    b[0] = 1
+    b[2] = 2
+    assert parse_errors(b)? == .None
+    // What is masked and how bad it would be are no errors.
+    for i in 8..16 { b[i] = 255 }
+    assert parse_errors(b)? == .None
+    for i in [4u64, 5, 6, 7, 16, 17, 18, 19] {
+        b[i] = 128
+        assert parse_errors(b)? is .Some(_)
+        b[i] = 0
+    }
+    b[6] = 16
+    b[16] = 64
+    assert parse_errors(b)? == .Some("PCIe errors in its registers, uncorrectable 00100000 and correctable 00000040")
+    assert (try parse_errors(b[..19])).is_err()
+    b.push(0)
+    assert (try parse_errors(b)).is_err()
+    for byte in [0u8, 255] {
+        let same: Vec<u8> = []
+        for _i in 0..20 { same.push(byte) }
+        assert (try parse_errors(same)).is_err()
+    }
+}
+
+test "the list of capabilities" {
+    assert parse_capability(b"\x01\x00\x02\x00")? == (1, 0)
+    assert parse_capability(b"\x02\x00\x01\x42")? == (2, 1056)
+    assert parse_capability(b"\xff\xff\xff\xff")? == (65535, 4092)
+    // Without the right to read them there are none.
+    let head: Vec<u8> = []
+    for byte in [1u8, 0, 2] {
+        assert (try parse_capability(head)).is_err()
+        head.push(byte)
+    }
+    assert (try parse_capability(head)).is_err()
+}
+
+priv fn health(line: str, instead: str) -> str {
+    let good = """
+        abi 1
+        sampled_ns 5000
+        ecc_enabled 1
+        volatile_corrected 2
+        volatile_uncorrected 3
+        lifetime_dram_corrected 1281
+        lifetime_dram_uncorrected 161
+        retired_single_bit 1
+        retired_double_bit 7
+        retired_pending 4
+        retired_excluded 8
+
+        """
+    good.replace(line, instead)
+}
+
+test "memory health" {
+    let h = parse_health(health("", ""))?
+    assert h.sampled == Sampled.At(5000)
+    assert h.excluded == 8
+    let c = h.counts.clone()
+    assert c.volatile_corrected == .Some(2) && c.volatile_uncorrected == .Some(3) && c.lifetime_dram_corrected == .Some(1281) && c.lifetime_dram_uncorrected == .Some(161)
+    assert c.retired_single_bit == .Some(1) && c.retired_double_bit == .Some(7) && c.retired_pending == .Some(4)
+    assert retired_in_use(h) == .None
+    assert parse_health(health("sampled_ns 5000", "sampled_ns now"))?.sampled == Sampled.Now
+    for (line, instead) in [("abi 1", "abi 2"), ("abi 1\n", ""), ("ecc_enabled 1", "ecc_enabled 0"), ("ecc_enabled 1", "ecc_enabled now"), ("sampled_ns 5000", "sampled_ns -1"),
+        ("sampled_ns 5000", "sampled_ns"), ("retired_excluded 8\n", "retired_excluded 8\nmore 1\n"), ("retired_excluded 8\n", "retired_excluded 8"),
+        ("retired_pending 4", "retired_pending unknown"), ("volatile_corrected 2\nvolatile_uncorrected 3", "volatile_uncorrected 3\nvolatile_corrected 2"),
+        ("retired_pending 4", "retired_pending 0x4"), ("abi 1", " abi 1")] {
+        assert (try parse_health(health(line, instead))).is_err()
+    }
+}
+
+test "a sample lies within its question" {
+    for synthetic in [false, true] {
+        for ns in [100u64, 150, 200] { assert Sampled.At(ns).within(100, 200, synthetic) == .Some(ns) }
+        for ns in [0u64, 99, 201, std.u64.MAX] { assert Sampled.At(ns).within(100, 200, synthetic) == .None }
+    }
+    assert Sampled.Now.within(100, 200, true) == .Some(100)
+    assert Sampled.Now.within(100, 200, false) == .None
+}
+
+test "retired pages that nobody keeps out of use" {
+    for (excluded, fine) in [("8", true), ("7", false), ("9", false), ("0", false)] {
+        let h = parse_health(health("retired_excluded 8", "retired_excluded $excluded"))?
+        assert (retired_in_use(h) is .None) == fine
+    }
+    let much = parse_health(health("retired_single_bit 1", "retired_single_bit 18446744073709551615"))?
+    assert retired_in_use(much) is .Some(_)
+}
+
+test "taint" {
+    let bad: Vec<u64> = [4, 5, 7, 9, 14]
+    for bit in 0..64 {
+        let mask: u64 = 1 << bit
+        assert (worst_taint(mask) is .Some(_)) == bad.contains(bit)
+        // An unsigned module of our own is no reason, whatever else there is.
+        assert (worst_taint(mask | 1 << 12 | 1 << 13) is .Some(_)) == bad.contains(bit)
+    }
+    assert worst_taint(0) == .None
+}
+
+test "build id" {
+    let note: Vec<u8> = []
+    for b in NOTE_HEAD { note.push(b) }
+    for i in 0..20 { note.push(i.to_u8()) }
+    assert parse_build_id(note)? == "000102030405060708090a0b0c0d0e0f10111213"
+    note[4] = 16
+    assert (try parse_build_id(note)).is_err()
+    note[4] = 20
+    note.push(0)
+    assert (try parse_build_id(note)).is_err()
+    assert (try parse_build_id([])).is_err()
+}
+
+test "addresses" {
+    for good in ["0000:83:00.0", "ffff:ff:1f.7", "0000:04:0a.0"] { assert is_address(good) }
+    // The kernel has five bits for the device and three for the function.
+    for bad in ["0000:04:20.0", "0000:04:2f.0", "0000:04:9f.0", "0000:04:a0.0", "0000:04:ff.0", "0000:04:1f.8", "0000:04:1f.f"] { assert !is_address(bad) }
+    for bad in ["", "83:00.0", "0000:8G:00.0", "0000:8A:00.0", "0000:83:00.0 ", "0000-83:00.0", "0000:83.00.0", "0000:83:00:0", "../../83:00.0"] {
+        assert !is_address(bad)
+    }
+}
+
+test "the way to two dies" {
+    let way0 = way_to("0000:83:00.0", "$PORT/0000:82:08.0/0000:83:00.0")?
+    let way1 = way_to("0000:84:00.0", "$PORT/0000:82:10.0/0000:84:00.0")?
+    assert way0.len() == 5 && way0[0] == "pci0000:80" && way0[4] == "0000:83:00.0"
+    assert shared_way(way0, way1)? == 3
+    // Another switch, a die behind the other, the same port, and two cards on two root ports.
+    for link in ["../../../devices/pci0000:80/0000:80:02.0/0000:91:00.0/0000:92:08.0/0000:84:00.0", "$PORT/0000:82:10.0/0000:85:00.0/0000:86:00.0/0000:84:00.0",
+        "$PORT/0000:82:08.0/0000:84:00.0", "../../../devices/pci0000:80/0000:80:03.0/0000:84:00.0"] {
+        let other = way_to("0000:84:00.0", link)?
+        assert (try shared_way(way0, other)).is_err()
+    }
+    assert (try shared_way(way_to("0000:01:00.0", "../../../devices/pci0000:00/0000:00:01.0/0000:01:00.0")?,
+        way_to("0000:02:00.0", "../../../devices/pci0000:00/0000:00:02.0/0000:02:00.0")?)).is_err()
+    for link in ["", "/sys/devices/pci0000:80/0000:83:00.0", "../../../devices/0000:83:00.0", "../../../devices/pci0000:80/../0000:83:00.0", "../../../devices/pci0000:80/0000:84:00.0",
+        "../../../devices/platform/0000:83:00.0", "$PORT/0000:83:00.0/", "../../../../devices/pci0000:80/0000:83:00.0"] {
+        assert (try way_to("0000:83:00.0", link)).is_err()
+    }
+}
+
+test "a record of the log" {
+    let r = parse_record("4,339,5140900,-,caller=T1;nouveau 0000:83:00.0: a; b\n SUBSYSTEM=pci\n DEVICE=+pci:0000:83:00.0\n")?
+    assert r == Record { facility: 0, level: 4, number: 339, text: "nouveau 0000:83:00.0: a; b", device: .Some("0000:83:00.0") }
+    let other = parse_record("30,7,1,c;systemd[1]: hello\n")?
+    assert other.facility == 3 && other.level == 6 && other.device == .None
+    assert parse_record("6,1,2,-;\n")?.text == ""
+    for bad in ["", "\n", "6,1,2,-;no end", "6,1,2;three fields\n", "6,1,2,-no text\n", "x,1,2,-;a\n", "6,-1,2,-;a\n", "6,1,2,-;a\nb\n", ";\n"] { assert (try parse_record(bad)).is_err() }
+}
+
+priv fn said(level: u64, text: str, device: Option<str>) -> str {
+    match device {
+        .Some(d) => "$level,0,1,-;$text\n SUBSYSTEM=pci\n DEVICE=+pci:$d\n"
+        .None => "$level,0,1,-;$text\n"
+    }
+}
+
+/// What a new watch says about a single record.
+priv fn verdict(raw: str, opening: bool) -> Option<str> fails { Odd } {
+    let log = KernelLog.new(["0000:83:00.0"], ["nouveau 0000:83:00.0: known", "WARNING: known"])
+    log.take(raw, opening)?
+}
+
+test "what in the log ends a watch" {
+    // Whatever the level, and whoever it is about.
+    for text in ["WARNING: kernel/x.c:1 at f+0x1/0x2, CPU#0: a/1", "BUG: scheduling while atomic", "watchdog: BUG: soft lockup - CPU#1 stuck for 26s!", "kernel BUG at mm/slub.c:1!",
+        "Oops: general protection fault", "Kernel panic - not syncing: x", "INFO: task a:1 blocked for more than 122 seconds.", "rcu: INFO: rcu_sched detected stalls on CPUs/tasks:",
+        "NMI watchdog: Watchdog detected hard LOCKUP on cpu 1", "{1}[Hardware Error]: event severity: corrected",
+        "pcieport 0000:80:02.0: AER: Uncorrectable (Fatal) Error message received from 0000:83:00.0", "e1000e 0000:01:00.0: AER: can't recover (no error_detected callback)",
+        "pcieport 0000:80:02.0: DPC: containment event, status:0x1f01 source:0x8300", "nouveau 0000:83:00.0: channel 5 may still be running",
+        "nouveau 0000:83:00.0: fifo: channel 5 [test[1]] killed!", "NVRM: GPU at PCI:0000:83:00: x"] {
+        assert verdict(said(6, text, .None), false)? is .Some(_)
+        assert verdict(said(6, text, .None), true)? is .Some(_)
+        // A program can write the same into the log, with a facility of its own.
+        assert verdict(said(14, text, .None), false)? == .None
+    }
+    for text in ["DMAR: DRHD: handling fault status reg 2", "AMD-Vi: Event logged [IO_PAGE_FAULT device=83:00.0"] {
+        assert verdict(said(3, text, .None), false)? is .Some(_)
+        assert verdict(said(6, text, .None), false)? == .None
+    }
+    assert verdict(said(6, "pcieport 0000:80:02.0: AER: enabled with IRQ 24", .None), false)? == .None
+}
+
+test "a sleep counts only during the watch" {
+    for text in ["PM: suspend entry (deep)", "PM: suspend entry (s2idle)", "PM: hibernation: hibernation entry", "Freezing user space processes"] {
+        assert verdict(said(6, text, .None), false)? == .Some(text.clone())
+        assert verdict(said(6, text, .None), true)? == .None
+        assert verdict(said(14, text, .None), false)? == .None
+    }
+    assert verdict(said(6, "PM: hibernation: Registered nosave memory: [mem 0x0-0xfff]", .None), false)? == .None
+}
+
+test "whose warnings count" {
+    let mine: Option<str> = .Some("0000:83:00.0")
+    for level in 0..=4 {
+        assert verdict(said(level, "vfio-pci 0000:83:00.0: a", mine), false)? is .Some(_)
+        assert verdict(said(level, "nouveau: a", .None), false)? is .Some(_)
+        assert verdict(said(level, "ast 0000:05:00.0: a", .Some("0000:05:00.0")), false)? == .None
+    }
+    for level in 5..=7 { assert verdict(said(level, "nouveau 0000:83:00.0: a", mine), false)? == .None }
+}
+
+test "an accepted record counts once and only from before" {
+    let mine: Option<str> = .Some("0000:83:00.0")
+    let known = "nouveau 0000:83:00.0: known"
+    assert verdict(said(4, known, mine), true)? == .None
+    assert verdict(said(4, known, mine), false)? is .Some(_)
+    assert verdict(said(4, "$known.", mine), true)? is .Some(_)
+    assert verdict(said(4, "WARNING: known", .None), true)? is .Some(_)
+    let log = KernelLog.new(["0000:83:00.0"], [known.clone()])
+    assert log.take("4,0,1,-;$known\n", true)? == .None
+    assert log.take("4,1,1,-;$known\n", true)? is .Some(_)
+}
+
+test "a gap in the log is odd" {
+    let log = KernelLog.new([], [])
+    assert (try log.take("6,3,1,-;a\n", true)).is_err()
+    assert log.take("6,0,1,-;a\n", true)? == .None
+    assert (try log.take("6,0,1,-;a\n", true)).is_err()
+    assert (try log.take("6,2,1,-;a\n", false)).is_err()
+    assert log.take("6,1,1,-;a\n", false)? == .None
+}
+
+test "a message stays short and printable" {
+    assert shown("a\n\x1b[31m\x7f") == "a??[31m?"
+    let long = ""
+    for _i in 0..300 { long.push("x") }
+    assert shown(long).len() == SHOWN + 3
+}

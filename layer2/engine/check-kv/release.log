@@ -1,0 +1,124 @@
+2026-12-28, Blood 0.0.19, offline, on the files with the SHA-256 at the end. No card has run any of this. See README.md.
+
+$ check.sh
+ok: check
+ok listed=0 picked=13 executed=13 passed=13 failed=0 skipped=0 refused=0
+slowest tests 3:
+  2911 ms  drm_ffi.the first trouble with a table is the last call
+  2637 ms  drm_ffi.one launch reads a whole published table
+   457 ms  drm_ffi.a table gets only rows that are new, and every launch reads them there
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
+slowest tests 2:
+  260 ms  decode.an answer from kept rows is believed no more than any other
+  156 ms  decode.attention names the rows that it looks through
+PASSED
+
+$ check.sh --card
+(In this run the published size had the worker's own limit of 30 seconds for a call. Since then it has ten times that.)
+in place: 11 tokens, 149376 bytes as from the scalar decoder. 74 launches give the words that they give without tables, and read them at one address each: keys 0x100840000, values 0x100860000, index 0x100880000, picked keys 0x1008c0000, picked values 0x100900000
+stays: 7 times the sign of one number in each old row was changed behind a launch, in all five tables. The next launch that reads the table gives other words: exit 1, no output and no launch after it. Without tables the output is right
+texts: 12 scripts with no tables and with room for 80, 9, 4 and 0 positions, and 40 by chance with 80 and a random number: 140 runs and 12334 launches, all as the scalar decoder
+  one token after the other
+  groups, one of them across the border to the index
+  cleared, then another text
+  cleared, then the same text
+  a new text with the same beginning, then a shorter one
+  a step given up, then tried again
+  a step given up, then another token
+  a group given up in its third token, then a shorter one
+  a start given up, and the old text goes on
+  two texts by turns
+  a copy that goes another way
+  tokens of its own choice
+trouble: 53 faults in the 10 launches of a token: half an answer or none, a wrong bit in it, a changed row, the address of another table, a dead channel, no return. Exit 1 or 3, no output, no launch after it
+trouble: 188 of 2443 calls refused with EIO, from the first to the last: exit 1 and no output. 180 of them before the clearing up, and not one more call followed those
+worker: 1266 launches on both dies, projections and norms too, with tables and without: 135936 bytes as the scalar decoder
+published size: one layer with 17,919 rows and then 17,920. Each question is one launch, and the last row is read. Limits raised in the private copy of device.py
+  dot over 17920 x 128, 1120 blocks
+  gather over 17920 x 256, 2048 blocks
+  dot over 2048 x 256, 128 blocks
+  gather over 17920 x 256, 2048 blocks
+  mix over 2048 x 256, 2 blocks
+PASSED
+
+$ check.sh --mutants
+unchanged: ok listed=0 picked=15 executed=15 passed=15 failed=0 skipped=0 refused=0
+caught  the number of rows is enough: a text that is longer than the tables is sent as before, layers have rows of their own, and pick into the same tables, whatever becomes of the text, the answers are those of its rows
+caught  all rows are sent every time: a row that changes on the card is noticed by the next launch that reads it, a table gets only rows that are new, and every launch reads them there, a text that is longer than the tables is sent as before, layers have rows of their own, and pick into the same tables, picked rows are read where the Gather has put them, whatever becomes of the text, the answers are those of its rows
+caught  what was behind a new row still counts: a text that is longer than the tables is sent as before, layers have rows of their own, and pick into the same tables, whatever becomes of the text, the answers are those of its rows
+caught  rows go one place too far: a Gather that went wrong leaves nothing to read, a launch over rows that cannot be there is refused before the first call, a row that changes on the card is noticed by the next launch that reads it, a table gets only rows that are new, and every launch reads them there, a text that is longer than the tables is sent as before, layers have rows of their own, and pick into the same tables, one launch reads a whole published table, picked rows are read where the Gather has put them, the first trouble with a table is the last call, whatever becomes of the text, the answers are those of its rows
+caught  every table begins where the first does: a Gather that went wrong leaves nothing to read, a table gets only rows that are new, and every launch reads them there, a text that is longer than the tables is sent as before, layers have rows of their own, and pick into the same tables, one launch reads a whole published table, picked rows are read where the Gather has put them, the first trouble with a table is the last call
+caught  tables overlap: a text that is longer than the tables is sent as before, layers have rows of their own, and pick into the same tables, picked rows are read where the Gather has put them
+caught  the launch reads the buffer for rows that are sent: a Gather that went wrong leaves nothing to read, a launch over rows that cannot be there is refused before the first call, a row that changes on the card is noticed by the next launch that reads it, a table gets only rows that are new, and every launch reads them there, a text that is longer than the tables is sent as before, layers have rows of their own, and pick into the same tables, one launch reads a whole published table, picked rows are read where the Gather has put them, the first trouble with a table is the last call, whatever becomes of the text, the answers are those of its rows
+caught  a Gather leaves its rows where all answers go: a Gather that went wrong leaves nothing to read, a text that is longer than the tables is sent as before, layers have rows of their own, and pick into the same tables, one launch reads a whole published table, picked rows are read where the Gather has put them, the first trouble with a table is the last call
+caught  picked values go to the keys: picked rows are read where the Gather has put them
+caught  the picked rows are not known afterwards: picked rows are read where the Gather has put them
+caught  no comparison: a Gather that went wrong leaves nothing to read, a row that changes on the card is noticed by the next launch that reads it
+caught  more rows than there is room for: a text that is longer than the tables is sent as before
+caught  each layer picks into tables of its own: a text that is longer than the tables is sent as before, layers have rows of their own, and pick into the same tables, picked rows are read where the Gather has put them
+caught  all layers have one table: layers have rows of their own, and pick into the same tables
+caught  the index is kept from the start: what the tables take
+caught  tables twice: tables that cannot be made
+caught  no poison if there is no room: tables that cannot be made
+caught  no poison after trouble: a Gather that went wrong leaves nothing to read, a row that changes on the card is noticed by the next launch that reads it, the first trouble with a table is the last call
+caught  rows behind the end of A: a launch over rows that cannot be there is refused before the first call
+caught  a kept A for every operation: a launch over rows that cannot be there is refused before the first call
+caught  picked rows go by the name of the table: attention names the rows that it looks through
+21 planted mistakes, all caught
+PASSED
+
+The executor of this branch does not take A from memory of the card. So the next two ran on merges with the integration branch, on
+the files of its commit 7564cb8. Only the worker's options (main, options, serve and tokens.blood) came after the first of them.
+
+$ check.sh --visible --card
+tables in memory of the card that the CPU can reach
+in place: 11 tokens, 149376 bytes as from the scalar decoder. 74 launches give the words that they give without tables, and read them at one address each: keys 0x100840000, values 0x100860000, index 0x100880000, picked keys 0x1008c0000, picked values 0x100900000
+stays: 7 times the sign of one number in each old row was changed behind a launch, in all five tables. The next launch that reads the table gives other words: exit 1, no output and no launch after it. Without tables the output is right
+texts: 12 scripts with no tables and with room for 80, 9, 4 and 0 positions, and 40 by chance with 80 and a random number: 140 runs and 12334 launches, all as the scalar decoder
+  one token after the other
+  groups, one of them across the border to the index
+  cleared, then another text
+  cleared, then the same text
+  a new text with the same beginning, then a shorter one
+  a step given up, then tried again
+  a step given up, then another token
+  a group given up in its third token, then a shorter one
+  a start given up, and the old text goes on
+  two texts by turns
+  a copy that goes another way
+  tokens of its own choice
+trouble: 53 faults in the 10 launches of a token: half an answer or none, a wrong bit in it, a changed row, the address of another table, a dead channel, no return. Exit 1 or 3, no output, no launch after it
+trouble: 189 of 2449 calls refused with EIO, from the first to the last: exit 1 and no output. 180 of them before the clearing up, and not one more call followed those
+worker: 1266 launches on both dies, projections and norms too, with tables and without: 135936 bytes as the scalar decoder
+published size: one layer with 17,919 rows and then 17,920. Each question is one launch, and the last row is read. Limits as device.py has them
+  dot over 17920 x 128, 1120 blocks
+  gather over 17920 x 256, 2048 blocks
+  dot over 2048 x 256, 128 blocks
+  gather over 17920 x 256, 2048 blocks
+  mix over 2048 x 256, 2 blocks
+PASSED
+
+$ check.sh --visible --mutants
+tables in memory of the card that the CPU can reach
+unchanged: ok listed=0 picked=15 executed=15 passed=15 failed=0 skipped=0 refused=0
+(the same 21 lines as above)
+21 planted mistakes, all caught
+PASSED
+
+d9fc5ce8062d3a80edc7d92ad60525a3fcf1c9e7052fa56de422a1470360f4da  worker/kv.blood
+bd60bc37c65354ca7e7cc8fc307b290b626ccaee6a93f01a4ce419184cbdce9b  worker/math.blood
+a21ae3c7bb8105a7524557d72168d99a47cdf1a4271793c8be92c4a6f3493755  worker/native.blood
+acb9d80806a2ad68f78a4e7bfed469266595debfe5982b18f561ba2342f1cfce  worker/kv_tests.blood
+b8e46df69f75244e28145692e6a6a6d18157c2e890fff2c9733208e65588c18c  worker/kv_card_tests.blood
+6541bbe5ee0bf8aa9a585948ae56ba4aea2c56fe03ebe2546ec6610e7b9e1a7a  arithmetic/math.blood
+645f6ece4217504b79b774a9a294fc907878b1f9fdb8d49f67beb908a3db619d  decode/forward.blood
+1196026f8bc360ea31c89ca3483e39fec24de893b1704f732e41cc7312ae40e9  decode/offload.blood
+694d026ee4804e0c3e8f8145fa784bafcba64703c59bc43ca3095c9c2a13f86b  decode/projector.blood
+6d402079e46a4971eeeee89a6d039b2022d99c378cf83ab9d713d4b0589520cf  decode/recall_tests.blood
+63d82e8493559fdc607506cb85fba6a3b693ecb2258a9f3b999da78e99865490  execute/run.blood
+5128342a89f272dbd3b31d2907f2807195fc2db761b66e361fae37f42d18fc9c  resident/bank.blood
+d011b86f1649abf719f87c02b78d9f0480fbfccd43c2a96616e110b1d8cd6171  simulator/device.py
+d4f04e7a6b94639153674444d205c119d4f9c11da01f6a1e28eed3771e611720  check-kv/check.py
+44e836cefbb93d95e5f5c20a5fb452d937970a5172f71e1a9b62e346d9d8d954  check-kv/probe.blood
+0d24f1b0833e673986c2cffb88bfeab2267292fe9099670e5aaa0fa7a7a15f81  ../drm_ffi/drm_worker.c
+0d7bcdff016922ce41770a0099174297e78e95e59b11c8a1693b991760392296  ../drm_ffi/fake_drm.c

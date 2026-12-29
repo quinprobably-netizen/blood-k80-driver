@@ -1,0 +1,31 @@
+namespace cubin_emit
+
+// Emit one complete SM_37 ELF cubin to stdout via the frozen sm37.compile path,
+// using the exact four Camp 2 pointwise program definitions from camp2/probe/pointwise.blood.
+//   cubin_emit dequant|offset|unsigned_weight|unsigned_offset
+// Exit status 0 on success, 1 on stdout error, 2 on bad arguments or unsupported program.
+pub fn main() -> u8 {
+    provide { std.sys.Host } { emit(std.os.args().view_of()) }
+}
+
+priv fn emit(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: cubin_emit dequant|offset|unsigned_weight|unsigned_offset")
+        return 2
+    }
+    let name = args[0]
+    if name != "dequant" && name != "offset" && name != "unsigned_weight" && name != "unsigned_offset" {
+        std.sys.Stdio.eprintln("unknown kernel: $name")
+        return 2
+    }
+    let image = sm37.compile(sm37.Program {
+        symbol: name.clone()
+        input: if name == "dequant" || name == "offset" { .Signed } else { .Unsigned }
+        steps: [.ScaleF32, if name == "offset" || name == "unsigned_offset" { .AddF32 } else { .MulF32 }]
+    }) catch { sm37.Unsupported {} => {
+        std.sys.Stdio.eprintln("unsupported program: $name")
+        return 2
+    } }
+    std.sys.Stdio.write_out(image.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}

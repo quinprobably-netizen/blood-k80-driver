@@ -1,0 +1,105 @@
+namespace decode
+
+// FP32 pieces of the host side, with the operations in the order of nano.hpp of the K80 engine.
+
+/// Eight running sums of fused steps.
+pub fn dot(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let r = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= a.len() {
+        r = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), r)
+        i += 8
+    }
+    let sum = lanes(r)
+    while i < a.len() {
+        sum += a[i] * b[i]
+        i += 1
+    }
+    sum
+}
+
+/// The same with `a` as stored FP16.
+pub fn dot_half(a: [u8], b: [f32]) -> f32 requires a.len() == 2 * b.len() && b.len() % 8 == 0 {
+    let r = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= b.len() {
+        r = std.simd.f32x8.fma(std.simd.f16x8.load(a, 2 * i).to_f32(), std.simd.f32x8.load_slice(b, i), r)
+        i += 8
+    }
+    lanes(r)
+}
+
+priv fn lanes(r: simd<f32, 8>) -> f32 {
+    let v = r.to_array()
+    ((v[0] + v[4]) + (v[1] + v[5])) + ((v[2] + v[6]) + (v[3] + v[7]))
+}
+
+/// a += k * b
+pub fn add_scaled(mut a: [f32], k: f32, b: [f32]) requires a.len() == b.len() {
+    for i in 0..a.len() { a[i] = std.f32.fma(k, b[i], a[i]) }
+}
+
+/// False for any NaN or infinity.
+pub fn finite(x: [f32]) -> bool {
+    let bad: f32 = 0.0
+    for v in x { bad += v - v }
+    bad == 0.0
+}
+
+pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-x)) }
+
+priv const L2_EPS: f32 = 0.000001
+
+pub fn unit_length(mut x: [f32]) {
+    let k = 1.0 / std.f32.sqrt(dot(x, x) + L2_EPS)
+    for v in mut x { v *= k }
+}
+
+/// Layer norm with a scale and a shift.
+pub fn centered(mut x: [f32], scale: [f32], shift: [f32], eps: f32) requires x.len() == scale.len() && x.len() == shift.len() && x.len() > 0 {
+    let sum: f64 = 0.0
+    for v in x { sum += v.to_f64() }
+    let mean = (sum / x.len().to_f64()).to_f32()
+    for v in mut x { v -= mean }
+    let k = 1.0 / std.f32.sqrt(dot(x, x) / x.len().to_f32() + eps)
+    for i in 0..x.len() { x[i] = x[i] * k * scale[i] + shift[i] }
+}
+
+/// The square of a rectifier that bends towards `clamp`.
+pub fn activate(mut x: [f32], clamp: f32) {
+    for v in mut x {
+        let a: f32 = if v > 0.0 { clamp * std.f32.tanh(v / clamp) } else { 0.0 }
+        v = a * a
+    }
+}
+
+/// False if the sum is not a finite number above 0. Then `x` is of no use.
+pub fn softmax(mut x: [f32]) -> bool {
+    let most = std.f32.NEG_INFINITY
+    for v in x { if v > most { most = v } }
+    let sum: f64 = 0.0
+    for v in mut x {
+        v = std.f32.exp(v - most)
+        sum += v.to_f64()
+    }
+    if !std.f64.is_finite(sum) || sum <= 0.0 { return false }
+    for v in mut x { v = (v.to_f64() / sum).to_f32() }
+    true
+}
+
+/// The places of the `n` largest values, from the lowest place up. Of equal values the lower place wins.
+pub fn largest(x: [f32], n: u64) -> Vec<u64> {
+    let order = ranked(x)
+    order.truncate(n)
+    order.sort()
+    order
+}
+
+/// All places, from the largest value down.
+pub fn ranked(x: [f32]) -> Vec<u64> {
+    let order = [i for i in 0..x.len()]
+    order.sort_unstable_by { a, b =>
+        if x[a] > x[b] { std.Ordering.Less } else if x[a] < x[b] { std.Ordering.Greater } else { a.cmp(b) }
+    }
+    order
+}

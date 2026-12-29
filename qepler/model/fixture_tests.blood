@@ -1,0 +1,209 @@
+namespace qmodel
+
+priv fn fixture() -> (decode.Weights, str) fails { decode.Unusable } {
+    let f = decode.Fixture.make(174, [12, 14, 16, 20, 32, 36, 40, 44, 48])?
+    let (w, _) = f.load()?
+    (w, f.index)
+}
+
+test "the index tells the same masks as the files" {
+    let (w, index) = fixture()?
+    defer decode.Weights.close(move w)
+    let told = listed_masks(index)
+    assert told == masks(w)
+    assert told.contains(true) && told.contains(false)
+}
+
+test "the layout of the index does not matter for its masks" {
+    let f = decode.Fixture.make(174, [12, 48])?
+    let zeros = f.index.replace(" 0\n", " 000\n")
+    assert zeros != f.index
+    for text in [
+        f.index, f.index.replace(" ", "\t"), f.index.replace("\n", "\r\n"), zeros, zeros.replace(" ", " \t ").replace("\n", "\r\n\r\n")
+        f.index.replace("\n", " "), f.index.trim()
+    ] {
+        // Decode reads the same text, and its files say which masks there are.
+        let changed = decode.Fixture { config: f.config.clone(), index: text.clone(), files: f.files.clone() }
+        let (w, _) = changed.load()?
+        let told = listed_masks(text)
+        let right = told == masks(w)
+        decode.Weights.close(move w)
+        assert right && told.contains(true) && told.contains(false)
+    }
+}
+
+test "a list of masks for another index is refused" {
+    let (w, _) = fixture()?
+    defer decode.Weights.close(move w)
+    let known = masks(w)
+    assert (try Need.of(w.index, known.view_of())).is_ok()
+    assert (try Need.of(w.index, known.view_of()[1..])).is_err()
+}
+
+test "a bank is as large as the model or as the limit, and never smaller than a half" {
+    let (w, _) = fixture()?
+    defer decode.Weights.close(move w)
+    let n = Need.of(w.index, masks(w).view_of())?
+    assert n.codes.len() == 9 && n.all[1] >= n.all[0] && n.largest < n.most()
+    assert (try n.bank(1 << 30)) == Result<u64, Stop>.Ok(n.most() + 16)
+    assert (try n.bank(n.most() + 31)) == Result<u64, Stop>.Ok(n.most() + 16)
+    assert (try n.bank(n.most() + 15)) == Result<u64, Stop>.Ok(n.most())
+    assert (try n.bank(n.largest + 16)) == Result<u64, Stop>.Ok(n.largest + 16)
+    assert (try n.bank(n.largest + 15)).is_err()
+    assert (try n.bank(0)).is_err()
+}
+
+/// Why `compare` refuses an answer, if it does. `compare_wide` has to say the same, after as many rows that were equal.
+priv fn refusal(w: decode.Weights, id: u64, x: Vec<u32>, y: [u32], mut alone: Meter, mut wide: Meter, exact: bool = false) -> Option<Stop>
+    needs { Recorder, std.tasks.Tasks } {
+    let why = (try compare(w, id, x, y, mut alone, exact)).err()
+    assert (try compare_wide(w, id, x, y, mut wide, exact)).err() == why
+    assert wide.at.done == alone.at.done
+    why
+}
+
+/// A vector and the scalar decoder's answer to it, as bits.
+priv fn answered(w: decode.Weights, id: u64) -> (Vec<u32>, Vec<u32>) fails { decode.Fault } {
+    let x = [((i * 37 % 101).to_f64() / 50.0 - 1.0).to_f32() for i in 0..w.index.tensors[id].inputs]
+    let bits = [v.to_bits() for v in x]
+    let y = decode.scalar(w, decode.Stage { inputs: [x], calls: [decode.Call { matrix: id, input: 0 }] })?
+    (bits, [v.to_bits() for v in y[0]])
+}
+
+test "the comparison accepts the reference and names the first wrong row" {
+    let (w, _) = fixture()?
+    defer decode.Weights.close(move w)
+    let seen: Vec<u64> = []
+    provide { std.sys.Host, Recorder, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("qmodel-replay-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (.Some(alone), .Some(wide)) = (Meter.open(dir.join("alone")?), Meter.open(dir.join("wide")?)) else { assert false; return }
+        for id in 0..w.index.tensors.len() {
+            let t = w.index.tensors[id].clone()
+            let .Packed(f) = t.kind else { continue }
+            // One matrix of each format, and every one with more than two groups of rows.
+            if seen.contains(f.code) && t.rows <= 256 { continue }
+            seen.push(f.code)
+            let (bits, out) = answered(w, id)?
+            assert refusal(w, id, bits, out, mut alone, mut wide) is .None
+            for row in [0u64, 127, 128, t.rows - 1] {
+                if row >= t.rows { continue }
+                let wrong = out.clone()
+                wrong[row] ^= 1
+                assert refusal(w, id, bits, wrong, mut alone, mut wide) == .Some(Stop.Mismatch { matrix: id, row })
+            }
+            assert refusal(w, id, bits, out.view_of()[0..t.rows - 1], mut alone, mut wide).is_some()
+            assert refusal(w, id, bits.slice(0, t.inputs - 1), out, mut alone, mut wide).is_some()
+        }
+        for id in 0..w.index.tensors.len() {
+            if w.index.tensors[id].kind is .Packed(_) { continue }
+            assert refusal(w, id, [], [], mut alone, mut wide) == .Some(Stop.Unusable("not a packed matrix"))
+        }
+    }
+    assert seen.len() >= 9
+}
+
+/// One masked matrix of noise, `rows` x 128.
+priv fn tall(rows: u64) -> decode.Weights fails { decode.Unusable } {
+    let b = std.bytes.Bytes.new()
+    let state: u64 = 88172645463325252
+    let noise = 24 * rows + 16 + rows / 8
+    for i in 0..noise / 8 + rows / 2 {
+        if i == noise / 8 { for _ in 0..rows / 8 { b.push_u64_le(0x0100_0101_0101_0101) } }
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        // The scales come last and lie between 1 and 2.
+        b.push_u64_le(if i < noise / 8 { state } else { state & 0x007f_ffff_007f_ffff | 0x3f80_0000_3f80_0000 })
+    }
+    let file: u64 = 1 << 40
+    let made = decode.Fixture.make(1, [12])?
+    let unit = ""
+    for line in made.index.lines() { if line.contains(" P ") { unit = line.split(" ")[5].clone() } }
+    let signs = file + 24 * rows
+    let mask = file + noise
+    let index = "nano1 1 0 ${b.len()} 0 0 0 0 0 0 0 0 0\ntall P $rows 128 12 $unit $file ${mask + rows} $signs ${signs + 16} $mask\n"
+    let files: Vec<Vec<u8>> = [[] for _ in 0..11]
+    files[1] = std.bytes.Bytes.into_vec(move b)
+    decode.Weights.hold(decode.Index.parse(index)?, files)?
+}
+
+test "of several wrong rows the first one counts, whichever thread is done first" {
+    provide { std.sys.Host, Recorder, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("qmodel-replay-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (.Some(alone), .Some(wide)) = (Meter.open(dir.join("alone")?), Meter.open(dir.join("wide")?)) else { assert false; return }
+        // One whole round and one with a single group.
+        let round = 128 * ROUND * std.tasks.Tasks.width()
+        let last = round + 127
+        let w = tall(last + 1)?
+        defer decode.Weights.close(move w)
+        let (bits, out) = answered(w, 0)?
+        assert refusal(w, 0, bits, out, mut alone, mut wide) is .None
+        for pair in [(0u64, last), (130, 5), (round, round - 1), (last, last)] {
+            let wrong = out.clone()
+            wrong[pair.0] = ~out[pair.0]
+            wrong[pair.1] = ~out[pair.1]
+            assert refusal(w, 0, bits, wrong, mut alone, mut wide) == .Some(Stop.Mismatch { matrix: 0, row: std.num.min(pair.0, pair.1) })
+        }
+    }
+}
+
+test "exact comparison matches project_compat, disagrees with default order, and reports first wrong row" {
+    let (w, _) = fixture()?
+    defer decode.Weights.close(move w)
+    provide { std.sys.Host, Recorder, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("qmodel-exact-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (.Some(alone), .Some(wide)) = (Meter.open(dir.join("alone")?), Meter.open(dir.join("wide")?)) else { assert false; return }
+        let seen: Vec<u64> = []
+        let differed = false
+        for id in 0..w.index.tensors.len() {
+            let t = w.index.tensors[id].clone()
+            let .Packed(f) = t.kind else { continue }
+            if seen.contains(f.code) && t.rows <= 256 { continue }
+            seen.push(f.code)
+            let (bits, default_out) = answered(w, id)?
+            let r = reference(w, id, bits, t.rows, true)?
+            let exact_out: Vec<u32> = []
+            for group in 0..(t.rows / 128) { for word in expected(r, w.data(id), group)? { exact_out.push(word) } }
+            assert refusal(w, id, bits, exact_out.view_of(), mut alone, mut wide, true) is .None
+            if exact_out != default_out {
+                differed = true
+                assert refusal(w, id, bits, default_out.view_of(), mut alone, mut wide, true) is .Some(Stop.Mismatch { .. })
+                assert refusal(w, id, bits, exact_out.view_of(), mut alone, mut wide, false) is .Some(Stop.Mismatch { .. })
+            }
+            let wrong = exact_out.clone()
+            wrong[t.rows - 1] ^= 1
+            assert refusal(w, id, bits, wrong.view_of(), mut alone, mut wide, true) == .Some(Stop.Mismatch { matrix: id, row: t.rows - 1 })
+        }
+        assert seen.len() >= 9 && differed
+    }
+}
+
+priv fn open_err(w: decode.Weights, move terms: Terms) -> Option<Stop> needs { cuda.Api } {
+    let opened = try Card.open(w, move terms)
+    match move opened {
+        .Ok(c) => {
+            let _ = Card.close(move c)
+            .None
+        }
+        .Err(why) => .Some(why)
+    }
+}
+
+test "Card.open refuses mismatched image and replay mode before calling the driver" {
+    let (w, _) = fixture()?
+    defer decode.Weights.close(move w)
+    let default_img = image(false)?
+    let compat_img = image(true)?
+    let lease = k80.LeaseSource.Snapshot { pace: 100, age_ms: 0 }
+    provide { cuda.Api } {
+        assert open_err(w, Terms { lease, image: compat_img.clone(), limit: BANK, exact: true, replay: false }) is .Some(Stop.Unusable(_))
+        assert open_err(w, Terms { lease, image: compat_img.clone(), limit: BANK, parallel_replay: true, replay: false }) is .Some(Stop.Unusable(_))
+        assert open_err(w, Terms { lease, image: compat_img.clone(), limit: BANK, exact: true, replay_exact: .Some(false) }) is .Some(Stop.Unusable(_))
+        assert open_err(w, Terms { lease, image: default_img.clone(), limit: BANK, exact: false, replay_exact: .Some(true) }) is .Some(Stop.Unusable(_))
+        assert open_err(w, Terms { lease, image: default_img, limit: BANK, exact: true, replay_exact: .Some(true) }) is .Some(Stop.Driver(.BadDevice(_)))
+        assert open_err(w, Terms { lease, image: compat_img, limit: BANK, exact: false, replay_exact: .Some(false) }) is .Some(Stop.Driver(.BadDevice(_)))
+    }
+}

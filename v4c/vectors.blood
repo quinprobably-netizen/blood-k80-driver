@@ -1,0 +1,139 @@
+/// Offline GC fixture runner. Only check.sh --v4c adds this package to a build.
+/// The sandbox supplies the input tensors and pinned cubin, never the reference
+/// uploads or expected outputs. Check the returned words in compare.py.
+namespace v4c
+
+priv extern service Lock {
+    fn fake() -> i32 = "k80_fake_driver"
+}
+
+priv fn word(b: [u8], i: u64) -> u32 {
+    b[i].to_u32() | (b[i+1].to_u32() << 8) | (b[i+2].to_u32() << 16) | (b[i+3].to_u32() << 24)
+}
+
+priv fn take(b: [u8], mut at: u64, count: u64) -> Vec<u32> fails { k80.Fault } {
+    if at > b.len() || count > (b.len() - at) / 4 { fail .Bounds("short vector") }
+    let values: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0..count {
+        values.push(word(b, at))
+        at += 4
+    }
+    values
+}
+
+priv fn emit(mut out: std.bytes.Bytes, n: u64) {
+    out.push_u64(n)
+    out.push_byte('\n')
+}
+
+priv fn project(b: [u8], raw: bool) -> std.bytes.Bytes needs { cuda.Api } fails { k80.Fault } {
+    let at: u64 = 0
+    let h = take(b, mut at, 5)?
+    let code = h[0].to_u64()
+    let cols = h[1].to_u64()
+    let rows = [h[2].to_u64(), h[3].to_u64()]
+    let masked = h[4] == 1
+    let p0 = k80.plan_part(code, rows[0], cols, 0, masked, 16)?
+    let p1 = k80.plan_part(code, rows[1], cols, 0, masked, 16)?
+    let total = rows[0] + rows[1]
+    let x = take(b, mut at, cols)?
+    let scales = take(b, mut at, total)?
+    let input = take(b, mut at, cols / 32)?
+    let output = take(b, mut at, total / 32)?
+    let stored = [take(b, mut at, p0.streams_bytes / 4)?, take(b, mut at, p1.streams_bytes / 4)?]
+    if h[4] > 1 || b.len() - at != p0.mask_bytes + p1.mask_bytes { fail .Bounds("bad vector mask") }
+
+    let dev = k80.K80.open(k80.Config {
+        generation: 1, bank_bytes: [p0.end_offset, p1.end_offset],
+        headroom_bytes: k80.DEFAULT_HEADROOM, stage_bytes: 4096,
+        batch_enabled: false, two_streams: false, check_pci_bus: true,
+        wait_timeout_ms: k80.DEFAULT_WAIT_TIMEOUT_MS, ctx_flags: cuda.CTX_SCHED_SPIN,
+        lease: .Snapshot { pace: 44, age_ms: 0 },
+        fitq_module: .File("/fitq.cubin"), resident_cubin: .None, codes: [code]
+    })?
+    defer k80.K80.release(move dev)
+    let a = dev.reserve_part(.Zero, code, rows[0], cols, 0, masked)?
+    let z = dev.reserve_part(.One, code, rows[1], cols, 0, masked)?
+    let plans = [a, z]
+    let out = std.bytes.Bytes.new()
+    let first: u64 = 0
+    for die in [k80.Die.Zero, .One] {
+        let i = die.index()
+        let p = plans[i].clone()
+        let stop = first + p.rows
+        if raw {
+            // Deliberate negative control for the six formats whose stored order differs.
+            dev.upload_u32_chunked(die, p.streams, stored[i].view_of())?
+        } else {
+            dev.upload_stored_streams(die, p, stored[i].view_of())?
+        }
+        emit(mut out, dev.chunks_uploaded(die))
+        let bank = dev.download_chunked(die, p.streams, p.streams_bytes)?
+        for n in 0..(p.streams_bytes / 4) { emit(mut out, word(bank.view_of(), 4 * n).to_u64()) }
+        dev.upload_part_metadata(die, p, scales.view_of()[first..stop], input.view_of(),
+            output.view_of()[(first / 32)..(stop / 32)], b[at..(at + p.mask_bytes)])?
+        at += p.mask_bytes
+        first = stop
+    }
+    let y = dev.run_dual_projection(plans, x.view_of())?
+    dev.close()?
+    for bits in y { emit(mut out, bits.to_u64()) }
+    out
+}
+
+// Only reachable through this package's fake-library lock. 17 local groups
+// require two full transfers and a tail at the minimum pinned stage size.
+priv fn metadata(mode: str, data: [u8]) -> std.bytes.Bytes needs { std.sys.Fs, cuda.Api } fails { k80.Fault } {
+    let image = std.sys.Fs.read("/fitq.cubin") catch { std.sys.IoError { .. } => fail .Bounds("missing cubin") }
+    let dev = k80.K80.open(k80.Config {
+        generation: 1, bank_bytes: [1048576, 1048576],
+        headroom_bytes: k80.DEFAULT_HEADROOM, stage_bytes: 4096,
+        batch_enabled: false, two_streams: false, check_pci_bus: true,
+        wait_timeout_ms: k80.DEFAULT_WAIT_TIMEOUT_MS, ctx_flags: cuda.CTX_SCHED_SPIN,
+        lease: .Snapshot { pace: 44, age_ms: 0 },
+        fitq_module: .S30(image), resident_cubin: .None, codes: [1]
+    })?
+    defer k80.K80.release(move dev)
+    let rows: u64 = 17 * 128
+    let at: u64 = 0
+    let scales = take(data, mut at, rows)?
+    let signs = take(data, mut at, rows/32)?
+    let mask = data[at..data.len()]
+    let plan = dev.reserve_part(.Zero, 1, rows, 128, 0, mask.len() > 0)?
+    let foreign = k80.plan_part(1, rows, 128, 0, mask.len() > 0, plan.streams)?
+    if mode == "foreign-projection" {
+        let _ = dev.run_dual_projection([plan.clone(), foreign.clone()], [0u32; 128])?
+    } else if mode == "foreign-streams" {
+        dev.upload_stored_streams(.Zero, foreign, [])?
+    }
+    let target = if mode == "foreign-metadata" { foreign.clone() } else { plan.clone() }
+    dev.upload_part_metadata(.Zero, target, scales.view_of(), [1u32, 2u32, 3u32, 4u32], signs.view_of(), mask)?
+    let back = dev.download_chunked(.Zero, plan.scales, plan.scales_bytes)?
+    dev.close()?
+    let out = std.bytes.Bytes.new()
+    out.push_str(std.enc.hex_str(back.view_of()))
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, cuda.Api, Lock } {
+        if Lock.fake() != 1 { return 4 }
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        let mode = args[0]
+        let stress = mode == "metadata" || mode == "foreign-metadata" || mode == "foreign-streams"
+            || mode == "foreign-projection"
+        if !stress && mode != "v4" && mode != "raw" { return 2 }
+        let data = std.sys.Fs.read("/vector") catch { std.sys.IoError { .. } => return 2 }
+        let run = if stress { try metadata(mode, data.view_of()) } else { try project(data.view_of(), mode == "raw") }
+        let result = match run {
+            .Ok(bytes) => bytes
+            .Err(f) => {
+                std.sys.Stdio.eprintln("vector fault $f")
+                return 3
+            }
+        }
+        std.sys.Stdio.write_out(result.view_of()) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

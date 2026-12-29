@@ -1,0 +1,157 @@
+namespace drm_ffi
+
+// Attention rows that stay on die 0 from one token to the next. Off unless
+// somebody calls keep_rows.
+//
+// The decoder owns the history. With every operation it hands over all rows
+// that count, and a table here only saves sending them again. The host has a
+// copy of what each table holds: written to the card, and come back the same.
+// Rows that are equal stay. From the first other one on, all are written. So
+// a clear, a step that was given up and another session need no signal.
+//
+// No answer counts that is not what the rows of the decoder give, word for
+// word. That is the same check as for all other math.
+
+// Where a table begins, and what its size is a multiple of. The kernel hands
+// out memory of the card in these steps.
+priv const TABLE_STEP: u64 = 0x20000
+
+// `most` rows of `width` words. `there` is what the card has of them.
+priv struct Shelf {
+    holds: decode.Table
+    // The buffer of the bank, and the pages of it that launches get.
+    all: buffers.Mapping
+    home: buffers.Mapping
+    most: u64
+    width: u64
+    there: Vec<u32>
+}
+
+priv fn table_bytes(rows: u64, width: u64) -> u64 { (4 * rows * width + TABLE_STEP - 1) / TABLE_STEP * TABLE_STEP }
+
+// Every table for so many positions, with the words of a row. As long as
+// attention looks at all of them, nobody reads the index.
+priv fn tables(c: decode.Config, rows: u64) -> Vec<(decode.Table, u64)> {
+    let out: Vec<(decode.Table, u64)> = []
+    if rows == 0 { return out }
+    for layer in 0..c.blocks.len() {
+        if !(c.blocks[layer].mixer is .Attention) { continue }
+        out.push((decode.Table { layer, part: .Keys }, c.head))
+        out.push((decode.Table { layer, part: .Values }, c.head))
+        if rows > c.nearest { out.push((decode.Table { layer, part: .Index }, c.index_head)) }
+    }
+    out
+}
+
+/// What `keep_rows` takes for the tables of the first `rows` positions, in one buffer of die 0. A multiple of 128 KiB. No
+/// device is needed to know it. The rows that attention picks take two more buffers, in `System` memory.
+priv fn kept_bytes(c: decode.Config, rows: u64) -> u64 {
+    let most = std.num.min(rows, c.context)
+    let all: u64 = 0
+    for (_, width) in tables(c, most) { all += table_bytes(most, width) }
+    all
+}
+
+/// The most positions whose tables fit into so many bytes.
+priv fn kept_rows(c: decode.Config, bytes: u64) -> u64 {
+    let low: u64 = 0
+    let high = c.context
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if kept_bytes(c, middle) <= bytes { low = middle } else { high = middle - 1 }
+    }
+    low
+}
+
+/// Keeps the keys, values and index of up to `rows` positions on die 0, in `place`, for as long as the board is open. Call it once,
+/// before the first stage. While a text is longer than that, all of its rows are sent with every operation, as they are without
+/// this. After a failure the board is lost, so ask `kept_bytes` first whether there is room.
+priv fn keep_rows(mut n: Native, c: decode.Config, rows: u64, place: submission.Place) needs { queue.Kernel } fails { Stop } {
+    if n.board.lost { fail .Lost }
+    make_tables(mut n.math_work, mut n.board.dies[0], c, std.num.min(rows, c.context), place) catch { why => {
+        n.board.poison()
+        if n.why.is_none() { n.why = .Some(why) }
+        fail why
+    } }
+}
+
+priv fn make_tables(mut m: MathWork, mut die: Die, c: decode.Config, rows: u64, place: submission.Place) needs { queue.Kernel } fails { Stop } {
+    // The CPU cannot reach `Video`. That is for the stack.
+    if !m.kept.is_empty() || place is .Video { fail .Invalid(.Shape) }
+    let bytes = kept_bytes(c, rows)
+    if bytes > 0 {
+        let all = die.bank.allocate(bytes, place) catch { why => fail .Bank(why) }
+        let at = all.at
+        for (holds, width) in tables(c, rows) {
+            let size = table_bytes(rows, width)
+            let home = buffers.Mapping { at, buffer: queue.Buffer { bytes: size, ..all.buffer } }
+            m.kept.push(Shelf { holds, all, home, most: rows, width, there: [] })
+            at += size
+        }
+    }
+    if c.context <= c.nearest { return }
+    // Launches write these, and the CPU reads all of them to compare. So they
+    // are in its own memory, with room for the 128 words behind every Y.
+    for part in [decode.Part.PickedKeys, .PickedValues] {
+        let all = die.bank.allocate(4 * (c.nearest * c.head + 128), .System) catch { why => fail .Bank(why) }
+        m.kept.push(Shelf { holds: decode.Table { layer: 0, part }, all, home: all, most: c.nearest, width: c.head, there: [] })
+    }
+}
+
+// The shelf for these rows, if there is one and it takes so many. All layers
+// pick into the same two.
+priv fn shelf_for(kept: [Shelf], from: decode.Table, rows: u64, width: u64) -> Option<u64> {
+    let layer = if from.part is .PickedKeys || from.part is .PickedValues { 0 } else { from.layer }
+    let .Some(i) = std.slice.find_index(kept, { s => s.holds.layer == layer && s.holds.part == from.part }) else { return .None }
+    if rows > kept[i].most || width != kept[i].width { return .None }
+    .Some(i)
+}
+
+// `arithmetic` for the first rows of a table. If the table has no shelf that
+// takes them, they are sent like any others.
+fn Native.recall(mut n: Native, from: decode.Table, op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32])
+    -> Vec<u32> needs { queue.Kernel } fails { Stop } {
+    if n.board.lost { fail .Lost }
+    let .Some(i) = shelf_for(n.math_work.kept, from, rows, width) else { return n.arithmetic(op, rows, width, a, b, 0)? }
+    // What a Gather takes is a table itself, for the launches behind it.
+    let to: Option<u64> = .None
+    if op is .Gather {
+        let picked: decode.Part = if from.part is .Values { .PickedValues } else { .PickedKeys }
+        to = shelf_for(n.math_work.kept, decode.Table { layer: 0, part: picked }, b.len(), width)
+        if to.is_none() || to == .Some(i) { return n.arithmetic(op, rows, width, a, b, 0)? }
+    }
+    n.math_work.kept[i].refresh(mut n.board.dies[0], a)?
+    if to is .Some(j) { n.math_work.kept[j].there.clear() }
+    let y = math_in_place(mut n.math_work, mut n.board.dies[0], i, to, op, rows, width, b)?
+    check_math(op, rows, width, a, b, 0, y)?
+    if to is .Some(j) { n.math_work.kept[j].there.append_copy(y) }
+    y
+}
+
+// Makes the card have the rows `a`. Those behind them are left as they are if
+// `a` is only the beginning of what is there.
+priv fn Shelf.refresh(mut s: Shelf, mut die: Die, a: [u32]) needs { queue.Kernel } fails { Stop } {
+    let same: u64 = 0
+    let both = std.num.min(s.there.len(), a.len())
+    while same < both && s.there.view_of()[same..same + s.width] == a[same..same + s.width] { same += s.width }
+    if same == a.len() { return }
+    s.there.truncate(same)
+    let bytes = std.bytes.Bytes.with_capacity(4 * (a.len() - same))
+    for word in a[same..] { bytes.push_u32_le(word) }
+    // Earlier launches have read this buffer. The bank waits until the kernel
+    // has no work for it, and all of it has come back when this returns.
+    die.bank.write(s.all, s.home.at - s.all.at + 4 * same, bytes.view_of()) catch { why => fail .Bank(why) }
+    s.there.append_move(a[same..].to_vec())
+}
+
+// One launch over the rows of shelf `from`, however many. A Gather writes
+// into shelf `to`.
+priv fn math_in_place(mut m: MathWork, mut die: Die, from: u64, to: Option<u64>, op: fitq37.MathOp, rows: u64, width: u64, b: [u32])
+    -> Vec<u32> needs { queue.Kernel } fails { Stop } {
+    let seq = next_math(mut m, mut die)?
+    let slots = m.slots.clone()
+    slots[0] = m.kept[from].home
+    if to is .Some(j) { slots[6] = m.kept[j].home }
+    let y = m.programs.run_kept(die.card, slots.view_of(), seq, PATIENCE, op, rows, width, b) catch { why => fail .Launch(why) }
+    words(y.view_of())
+}

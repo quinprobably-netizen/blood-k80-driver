@@ -1,0 +1,123 @@
+namespace decode
+
+// What is refused before anything runs. Each case changes one thing of the small model of fixture.blood.
+
+priv fn swapped(text: str, old: str, new: str) -> str {
+    assert text.contains(old)
+    text.replace(old, new)
+}
+
+priv fn why<T>(r: Result<T, Unusable>) -> str { if r is .Err(e) { e.what.clone() } else { "accepted" } }
+
+test "a config that this engine does not implement" {
+    let good = Fixture.make(1, [16])?.config
+    assert Config.parse(good)?.blocks.len() == 4
+    for (old, new, what) in [
+        ("squared_relu\"", "silu\"", "config: only squared_relu is implemented"),
+        ("\"score\"", "\"logit\"", "config: router biases must be added to the scores"),
+        ("\"num_key_value_heads\": 1", "\"num_key_value_heads\": 2", "config: only one head of keys and values is implemented"),
+        ("\"moe_num_shared_experts\": 1", "\"moe_num_shared_experts\": 2", "config: only one shared expert is implemented"),
+        ("\"gdp_n_v_heads\": 2", "\"gdp_n_v_heads\": 4", "config: key and value heads differ"),
+        ("\"gdp_decay_lower_bound\": null", "\"gdp_decay_lower_bound\": 0.5", "config: a lower bound of the decay is not implemented"),
+        ("\"gdp_conv_kernel_size\": 4", "\"gdp_conv_kernel_size\": 3", "config: only a filter of four taps is implemented"),
+        ("\"num_hidden_layers\": 4", "\"num_hidden_layers\": 5", "config: the pattern does not have num_hidden_layers"),
+        ("M-M*EME", "M-MX", "config: hybrid_layer_pattern at 3"),
+        ("\"moe_num_experts\": 8", "\"moe_num_experts\": 2", "config: more experts chosen than there are"),
+        ("\"dsa_topk\": 6", "\"dsa_topk\": 0", "config: dsa_topk is 0"),
+        ("\"hidden_size\": 128", "\"hidden_size\": -128", "config: hidden_size"),
+        ("\"rms_norm_eps\": 1e-05", "\"rms_norm_eps\": 0", "config: rms_norm_eps"),
+        ("\"head_dim\": 128,", "", "config: head_dim"),
+        ("text_config", "vision_config", "config: text_config"),
+    ] {
+        assert why(try Config.parse(swapped(good, old, new))) == what
+    }
+    let far = swapped(good, "\"max_position_embeddings\": 80", "\"max_position_embeddings\": 1048576")
+    assert Config.parse(far)?.context == MOST_CONTEXT
+}
+
+/// The index with one word of a line changed.
+priv fn changed(index: str, line: str, at: u64, new: str) -> str {
+    let words = line.split(" ")
+    words[at] = new.clone()
+    swapped(index, line, std.text.join(words, " "))
+}
+
+test "an index that does not fit its files" {
+    let good = Fixture.make(1, [16])?.index
+    assert Index.parse(good)?.tensors.len() == 128
+    let lines = good.lines()
+    let packed = lines.find_index { l => l.contains(" P ") } ?? 0
+    let old = lines[packed].clone()
+    // name P rows inputs words unit data scales input-signs output-signs mask
+    assert why(try Index.parse(changed(good, old, 4, "17"))).ends_with("no format has 17 words")
+    assert why(try Index.parse(changed(good, old, 4, "14"))).ends_with("not the unit of fq1p75")
+    assert why(try Index.parse(changed(good, old, 2, "120"))).ends_with("120 by 128")
+    assert why(try Index.parse(changed(good, old, 6, "${3 * PLACE + 2}"))).ends_with("outside its file")
+    assert why(try Index.parse(changed(good, old, 7, "${5 * PLACE}"))).ends_with("outside its file")
+    assert why(try Index.parse(changed(good, old, 8, "${12 * PLACE}"))).ends_with("outside its file")
+    assert why(try Index.parse(changed(good, old, 1, "Q"))).ends_with("unknown type")
+    assert why(try Index.parse(changed(good, old, 0, "embed_tokens.weight"))) == "index: embed_tokens.weight twice"
+    assert why(try Index.parse(swapped(good, "nano1 128", "nano1 127"))) == "index: more than 127 tensors"
+    assert why(try Index.parse(swapped(good, "nano1 128", "nano1 129"))) == "index: fewer than 129 tensors"
+    assert why(try Index.parse(swapped(good, "nano1", "nano2"))) == "index: it does not start with nano1"
+    assert why(try Index.parse("nano1 0 1 2")) == "index: a number is missing"
+}
+
+test "a plan that does not match the config" {
+    let f = Fixture.make(1, [16])?
+    let c = Config.parse(f.config)?
+    assert Plan.of(c, Index.parse(f.index)?)?.layers.len() == 4
+    for (old, new, what) in [
+        ("layers.2.mixer.q_proj ", "layers.2.mixer.r_proj ", "layers.2.mixer.q_proj: missing"),
+        ("layers.0.mixer.beta_proj.weight F16", "layers.0.mixer.beta_proj.weight BF16", "layers.0.mixer.beta_proj.weight: a type that nothing here can read"),
+        ("layers.1.mixer.A_log BF16 2 1", "layers.1.mixer.A_log BF16 1 2", "layers.1.mixer.A_log: 1 by 2, not 2 by 1"),
+    ] {
+        let x = Index.parse(swapped(f.index, old, new))?
+        assert why(try Plan.of(c, x)) == what
+    }
+    // One layer is dense instead of routed: its tensors are not there, and the experts are left over.
+    let dense = Config.parse(swapped(f.config, "M-M*EME", "M-M*EM-"))?
+    assert why(try Plan.of(dense, Index.parse(f.index)?)) == "layers.3.ffn.w1: missing"
+    let bare = Config.parse(swapped(f.config, "M-M*EME", "M-M*EM"))?
+    assert why(try Plan.of(bare, Index.parse(f.index)?)).contains("tensors have no place in this network")
+}
+
+test "a small tensor that is not a number" {
+    let f = Fixture.make(1, [16])?
+    // The last bytes of the file of plain numbers belong to norm.weight.
+    let end = f.files[4].len()
+    f.files[4][end - 2] = 0x80
+    f.files[4][end - 1] = 0x7f
+    let got = try f.load()
+    let what = match move got {
+        .Err(e) => e.what.clone(),
+        .Ok(pair) => {
+            let (w, _) = move pair
+            w.close()
+            "accepted"
+        },
+    }
+    assert what == "norm.weight: not finite"
+}
+
+test "files that are not the ones of the index" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("decode")?
+        defer std.r#test.TempDir.close(move dir)?
+        let f = Fixture.make(1, [16])?
+        for i in 0..f.files.len() { if f.files[i].len() > 0 { std.sys.Fs.write(dir.join(file_name(i)), f.files[i])? } }
+        let w = Weights.open(Index.parse(f.index)?, dir.path())?
+        assert std.slice.eq(w.data(0), f.files[4].view_of()[0..w.data(0).len()])
+        w.close()
+        std.sys.Fs.write(dir.join(file_name(3)), [0])?
+        let got = try Weights.open(Index.parse(f.index)?, dir.path())
+        let what = match move got {
+            .Err(e) => e.what.clone(),
+            .Ok(w) => {
+                w.close()
+                "accepted"
+            },
+        }
+        assert what == "model-00003-of-00010.safetensors: missing, or not ${f.files[3].len()} bytes"
+    }
+}

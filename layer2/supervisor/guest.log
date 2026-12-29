@@ -1,0 +1,91 @@
+ok: built supervisor.main -> ./k80-supervisor
+ok: built guest.main -> ./probe
+kernel 7.4.0-rc7-1-mainline
+
+boot
+  STEP /k80-supervisor look --policy /policy.json 0000:03:00.0 0000:04:00.0
+  {"schema":"k80-supervisor-look/1","source":"live","boot_id":"22222222-3333-4444-8555-666666666666","board":["0000:03:00.0","0000:04:00.0"],"complete":false,"lacking":["the driver nouveau: it isn't there","nouveau's build ID: it isn't there","die 0 vendor: '0x1af4' instead of '0x10de'","die 0 device: '0x1044' instead of '0x102d'","die 0 class: '0x00ff00' instead of '0x030200'","die 0 driver: it leads to '../../../../../../bus/pci/drivers/virtio-pci'","die 0 hwmon: it isn't there","die 0 memory_health: it isn't there","die 1 vendor: '0x1af4' instead of '0x10de'","die 1 device: '0x1044' instead of '0x102d'","die 1 class: '0x00ff00' instead of '0x030200'","die 1 driver: it leads to '../../../../../../bus/pci/drivers/virtio-pci'","die 1 hwmon: it isn't there","die 1 memory_health: it isn't there"],"problem":null,"dies":[]}
+  EXIT 4, no lease
+  STEP nobody /k80-supervisor look --policy /policy.json 0000:03:00.0 0000:04:00.0
+  {"schema":"k80-supervisor-look/1","source":"live","boot_id":"22222222-3333-4444-8555-666666666666","board":["0000:03:00.0","0000:04:00.0"],"complete":false,"lacking":["the kernel's log: it can't be read without more rights","the driver nouveau: it isn't there","nouveau's build ID: it isn't there","0000:00:02.0 config: its registers of PCIe errors can't be read without more rights","0000:01:00.0 config: its registers of PCIe errors can't be read without more rights","0000:02:08.0 config: its registers of PCIe errors can't be read without more rights","0000:03:00.0 config: its registers of PCIe errors can't be read without more rights","0000:02:10.0 config: its registers of PCIe errors can't be read without more rights","0000:04:00.0 config: its registers of PCIe errors can't be read without more rights","die 0 vendor: '0x1af4' instead of '0x10de'","die 0 device: '0x1044' instead of '0x102d'","die 0 class: '0x00ff00' instead of '0x030200'","die 0 driver: it leads to '../../../../../../bus/pci/drivers/virtio-pci'","die 0 hwmon: it isn't there","die 0 memory_health: it isn't there","die 1 vendor: '0x1af4' instead of '0x10de'","die 1 device: '0x1044' instead of '0x102d'","die 1 class: '0x00ff00' instead of '0x030200'","die 1 driver: it leads to '../../../../../../bus/pci/drivers/virtio-pci'","die 1 hwmon: it isn't there","die 1 memory_health: it isn't there"],"problem":null,"dies":[]}
+  EXIT 4, no lease
+  STEP /k80-supervisor live --policy /policy.json 0000:03:00.0 0000:04:00.0
+  k80-supervisor: 14 missing: the driver nouveau: it isn't there, nouveau's build ID: it isn't there, die 0 vendor: '0x1af4' instead of '0x10de', die 0 device: '0x1044' instead of '0x102d', die 0 class: '0x00ff00' instead of '0x030200', die 0 driver: it leads to '../../../../../../bus/pci/drivers/virtio-pci', die 0 hwmon: it isn't there, die 0 memory_health: it isn't there, die 1 vendor: '0x1af4
+  EXIT 4, no lease
+  STEP granted /k80-supervisor live --policy /policy.json 0000:03:00.0 0000:04:00.0
+  k80-supervisor: 14 missing: the driver nouveau: it isn't there, nouveau's build ID: it isn't there, die 0 vendor: '0x1af4' instead of '0x10de', die 0 device: '0x1044' instead of '0x102d', die 0 class: '0x00ff00' instead of '0x030200', die 0 driver: it leads to '../../../../../../bus/pci/drivers/virtio-pci', die 0 hwmon: it isn't there, die 0 memory_health: it isn't there, die 1 vendor: '0x1af4
+  EXIT 4, no lease
+  STEP /probe errors 0000:03:00.0 0000:04:00.0 /policy.json
+  PROBE found 0000:00:02.0 0000:01:00.0 0000:02:08.0 0000:03:00.0 0000:02:10.0 0000:04:00.0
+  PROBE rights: 0000000000000000 and 0000000000000000
+  PROBE the log had 467 records
+  PROBE a look: nothing is wrong
+  [    2.334883] BUG: a program says so
+  PROBE a program wrote BUG: nothing is wrong, 1 record
+  PROBE HOST inject die1
+  PROBE told not to report: breach, 0000:04:00.0 config: PCIe errors in its registers, uncorrectable 00100000 and correctable 00000000
+  PROBE counters above zero: 0
+  PROBE cleared: nothing is wrong
+  PROBE HOST inject die1
+  PROBE masked: breach, 0000:04:00.0 config: PCIe errors in its registers, uncorrectable 00100000 and correctable 00000000
+  PROBE counters above zero: 0
+  PROBE cleared: nothing is wrong
+  PROBE HOST inject die0
+  PROBE a device that reports: breach, the kernel's log: pcieport 0000:00:02.0: AER: Uncorrectable (Non-Fatal) Error message received from 0000:03:00.0
+  PROBE counter 0000:03:00.0 aer_dev_nonfatal: UnsupReq 1
+  PROBE counter 0000:00:02.0 aer_rootport_total_err_nonfatal: 1
+  PROBE removed: 0000:04:00.0 aer_dev_fatal: its device is gone
+  PROBE another in its place: true, and the open file: 0000:04:00.0 aer_dev_fatal: its device is gone
+  EXIT 0, no lease
+  GUEST DONE
+
+boot
+  STEP /probe short-sleep 0000:03:00.0 0000:04:00.0 /policy.json
+  PROBE found 0000:00:02.0 0000:01:00.0 0000:02:08.0 0000:03:00.0 0000:02:10.0 0000:04:00.0
+  PROBE rights: 0000000000000000 and 0000000000000000
+  PROBE the log had 467 records
+  PROBE a look: nothing is wrong
+  PROBE HOST short-sleep
+  PROBE short-sleep: breach, the kernel's log: PM: suspend entry (deep)
+  PROBE short-sleep: breach, the kernel's log: Freezing user space processes
+  PROBE short-sleep: breach, the kernel's log: Freezing user space processes completed (elapsed 0.001 seconds)
+  PROBE short-sleep: refused, 0000:00:02.0 config: its registers of PCIe errors are gone
+  PROBE short-sleep, with the registers: nothing is wrong
+  EXIT 0, no lease
+  STEP /probe look 0000:03:00.0 0000:04:00.0 /policy.json
+  PROBE found 0000:00:02.0 0000:01:00.0 0000:02:08.0 0000:03:00.0 0000:02:10.0 0000:04:00.0
+  PROBE rights: 0000000000000000 and 0000000000000000
+  PROBE the log had 490 records
+  PROBE a look: nothing is wrong
+  EXIT 0, no lease
+  GUEST DONE
+
+boot
+  STEP /probe long-sleep 0000:03:00.0 0000:04:00.0 /policy.json
+  PROBE found 0000:00:02.0 0000:01:00.0 0000:02:08.0 0000:03:00.0 0000:02:10.0 0000:04:00.0
+  PROBE rights: 0000000000000000 and 0000000000000000
+  PROBE the log had 468 records
+  PROBE a look: nothing is wrong
+  PROBE HOST long-sleep
+  PROBE long-sleep: breach, the kernel's log: PM: suspend entry (deep)
+  PROBE long-sleep: breach, the kernel's log: Freezing user space processes
+  PROBE long-sleep: breach, the kernel's log: Freezing user space processes completed (elapsed 0.001 seconds)
+  PROBE long-sleep: refused, 0000:00:02.0 config: its registers of PCIe errors are gone
+  PROBE long-sleep, with the registers: breach, the machine slept for 4129 ms
+  EXIT 0, no lease
+  STEP /probe look 0000:03:00.0 0000:04:00.0 /policy.json
+  PROBE found 0000:00:02.0 0000:01:00.0 0000:02:08.0 0000:03:00.0 0000:02:10.0 0000:04:00.0
+  PROBE rights: 0000000000000000 and 0000000000000000
+  PROBE the log had 492 records
+  PROBE a look: nothing is wrong
+  EXIT 0, no lease
+  GUEST DONE
+
+boot pcie_ports=compat
+  STEP /k80-supervisor look --policy /policy.json 0000:03:00.0 0000:04:00.0
+  {"schema":"k80-supervisor-look/1","source":"live","boot_id":"33333333-4444-4555-8666-777777777777","board":["0000:03:00.0","0000:04:00.0"],"complete":false,"lacking":["the driver nouveau: it isn't there","nouveau's build ID: it isn't there","0000:00:02.0 error service: it isn't there","die 0 vendor: '0x1af4' instead of '0x10de'","die 0 device: '0x1044' instead of '0x102d'","die 0 class: '0x00ff00' instead of '0x030200'","die 0 driver: it leads to '../../../../../../bus/pci/drivers/virtio-pci'","die 0 hwmon: it isn't there","die 0 memory_health: it isn't there","die 1 vendor: '0x1af4' instead of '0x10de'","die 1 device: '0x1044' instead of '0x102d'","die 1 class: '0x00ff00' instead of '0x030200'","die 1 driver: it leads to '../../../../../../bus/pci/drivers/virtio-pci'","die 1 hwmon: it isn't there","die 1 memory_health: it isn't there"],"problem":null,"dies":[]}
+  EXIT 4, no lease
+  GUEST DONE
+
+guest: all as expected
+check.sh: all passed

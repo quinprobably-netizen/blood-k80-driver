@@ -1,0 +1,338 @@
+namespace execute
+
+// The least card that can carry out what run.blood sends: buffers at addresses, one channel, one EXEC at a time. It follows the
+// commands to the descriptor, from there to the bank and the code, and computes with fitq37's CPU reference what the kernel of
+// this code does with the buffers that the bank names. So a wrong address or number anywhere on the way gives a wrong y or
+// stops the test. No evidence about a GK210.
+//
+// Time passes with every question about the kernel's work, every read and every sleep.
+
+/// What goes wrong, in the EXEC of number `Card.sick`. Every EXEC counts, from 0, also the ones without commands.
+@derive(Copy, Eq, Show)
+priv enum Ill {
+    None
+    /// The shader stops after half its words, of each vector. The fence comes, as on a stock nouveau.
+    Trap
+    /// Nothing of this vector is written, 0 or 1.
+    Skips(u64)
+    /// The second x is still the one that the card read for the run before. It did not drop its data cache.
+    Old
+    /// One word of the output, by its place, holds this instead.
+    Word(u64, u32)
+    /// The kernel also writes this word to this address.
+    Stray(u64, u32)
+    /// The kernel has nothing left to do, and no fence came.
+    Lost
+    /// It never ends.
+    Stuck
+    /// The fence comes, and the kernel's own never.
+    Hangs
+    /// The fence gets this number.
+    Foreign(u32)
+    /// The channel ends with this job.
+    Dies
+}
+
+@derive(Copy, Eq, Show)
+priv enum How { Refuse(u32), Vanish, Hollow }
+
+priv struct Object { bytes: Vec<u8>, at: u64, video: bool }
+
+priv struct Card {
+    objects: Vec<Object>
+    /// Commands of the EXEC under way, if it has any.
+    job: Option<(u64, u64)>
+    /// How long it goes on until its last command, and from there until the kernel knows.
+    runs: u64
+    tail: u64
+    /// The same for the next one.
+    pace: (u64, u64)
+    execs: u64
+    killed: bool
+    ill: Ill
+    sick: u64
+    /// The call of this number goes wrong.
+    fault: Option<(u64, How)>
+    calls: Vec<str>
+    /// Everything about each call, to compare one run with another. 0 is a sleep.
+    said: Vec<u64>
+    /// Of these, what was written or submitted.
+    deeds: Vec<u64>
+    /// Objects that may be written while it works: those of the next run.
+    next: Vec<u64>
+    /// Every program, in the order of fitq37.ALL: those for one vector, then those for two.
+    code: Vec<Vec<u8>>
+    /// The second x that it read last.
+    second: Vec<u32>
+}
+
+priv fn new_card() -> Card fails { fitq37.Refused } {
+    Card {
+        objects: [], job: .None, runs: 0, tail: 0, pace: (2, 1), execs: 0, killed: false, ill: .None, sick: 0, fault: .None, calls: []
+        said: [], deeds: [], next: [], second: []
+        code: [compiled(fitq37.ALL[i % 10], 1 + i / 10)?.bytes().into_vec() for i in 0u64..20]
+    }
+}
+
+priv fn compiled(kernel: fitq37.Kernel, vectors: u64) -> fitq37.Built fails { fitq37.Refused } {
+    if vectors == 2 { fitq37.build_pair(kernel)? } else { fitq37.build(kernel)? }
+}
+
+priv fn call(mut c: Card, name: str) -> Option<How> {
+    c.calls.push(name.clone())
+    if c.fault is .Some((at, how)) && at == c.calls.len() - 1 { .Some(how) } else { .None }
+}
+
+const EXEC: u64 = 1
+const STORE: u64 = 2
+const LOAD: u64 = 3
+const OTHER: u64 = 4
+
+/// One number for what a call says. Never 0.
+priv fn note(mut c: Card, numbers: [u64], bytes: [u8]) {
+    let h: u64 = 0xcbf29ce484222325
+    for n in numbers { h = (h ^ n).wrapping_mul(0x100000001b3) }
+    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    c.said.push(h | 1)
+    if numbers[0] == STORE || numbers[0] == EXEC { c.deeds.push(h | 1) }
+}
+
+/// Buffer and place of an address that some buffer has.
+priv fn find(c: Card, at: u64, bytes: u64) -> (u64, u64) {
+    for i in 0..c.objects.len() {
+        let o = c.objects[i]
+        if o.at != 0 && at >= o.at && at + bytes <= o.at + o.bytes.len() { return (i, at - o.at) }
+    }
+    assert false
+    (0, 0)
+}
+
+priv fn fetch(c: Card, at: u64, count: u64) -> Vec<u32> {
+    let (i, from) = find(c, at, 4 * count)
+    [std.bytes.load_u32_le(c.objects[i].bytes, from + 4 * k) for k in 0..count]
+}
+
+priv fn put(mut c: Card, at: u64, words: [u32]) {
+    let (i, from) = find(c, at, 4 * words.len())
+    for k in 0..words.len() { for b in 0..4 { c.objects[i].bytes[from + 4 * k + b] = (words[k] >> (8 * b).to_u32()).to_u8() } }
+}
+
+priv fn wide(high: u32, low: u32) -> u64 { high.to_u64() << 32 | low.to_u64() }
+
+/// What a method was last given.
+priv fn reg(set: Map<u64, u32>, method: u64) -> u32 { set.lookup(method) ?? 0 }
+
+/// Takes the commands of one push apart. A launch ends before the words behind it are read.
+priv fn perform(mut c: Card, at: u64, bytes: u64, ill: Ill) {
+    let words = fetch(c, at, bytes / 4)
+    let set: Map<u64, u32> = Map.new()
+    let i: u64 = 0
+    while i < words.len() {
+        let head = words[i]
+        let count = (head >> 16 & 0x1fff).to_u64()
+        let method = 4 * (head & 0xfff).to_u64()
+        i += 1
+        if head >> 29 == 4 { continue }
+        for k in 0..count { set.insert(if head >> 29 == 3 { method } else { method + 4 * k }, words[i + k]) }
+        i += count
+        if method == 0x2bc { compute(mut c, set, ill) }
+        if method == 0x10 && !(ill is .Lost) {
+            let number = if ill is .Foreign(n) { n } else { reg(set, 0x18) }
+            put(mut c, wide(reg(set, 0x10), reg(set, 0x14)), [number, 0, 7, 0])
+        }
+    }
+    assert i == words.len()
+}
+
+priv fn compute(mut c: Card, set: Map<u64, u32>, ill: Ill) {
+    let (stack, _) = find(c, wide(reg(set, 0x790), reg(set, 0x794)), 13 * 0x20000)
+    assert c.objects[stack].video && wide(reg(set, 0x2e4), reg(set, 0x2e8)) == 0x20000
+    let descriptor = fetch(c, reg(set, 0x2b4).to_u64() << 8, 64)
+    let bank = fetch(c, wide(descriptor[30] & 0xff, descriptor[29]), 128)
+    let pointer: [u64; 8] = [0; 8]
+    for k in 0..8 { pointer[k] = wide(bank[0x51 + 2 * k], bank[0x50 + 2 * k]) }
+    let rows = bank[0x60].to_u64()
+    let inputs = bank[0x61].to_u64()
+    assert bank[10] == 32 && bank[11] == 1 && descriptor[8] == 0
+    let kernel: Option<fitq37.Kernel> = .None
+    let vectors: u64 = 0
+    // With the 256 bytes behind it that the card may read ahead.
+    let (home, from) = find(c, wide(reg(set, 0x1608), reg(set, 0x160c)), 64)
+    let room = c.objects[home].bytes.len() - from
+    for k in 0..c.code.len() {
+        let bytes = c.code[k].len()
+        if bytes + 256 > room || c.objects[home].bytes.view_of()[from..from + bytes] != c.code[k].view_of() { continue }
+        kernel = .Some(fitq37.ALL[k % 10])
+        vectors = 1 + k / 10
+        for b in c.objects[home].bytes.view_of()[from + bytes..from + bytes + 256] { assert b == 0 }
+    }
+    // Else this is code of nobody.
+    assert vectors > 0
+    // A program for two ends without a store if this is not 2. One for one vector never looks.
+    assert bank[99] == (if vectors == 2 { 2u32 } else { 0 })
+    let to = if kernel is .Some(.Input) { pointer[7] } else { pointer[6] }
+    for v in 0..vectors {
+        let out: Vec<u32> = []
+        let each: u64 = 0
+        if kernel is .Some(.Input) {
+            assert descriptor[12].to_u64() == inputs / 128
+            each = inputs + 128
+            let x = fetch(c, pointer[5] + 4 * v * inputs, inputs)
+            if v == 1 {
+                if ill is .Old { x = c.second.clone() }
+                c.second = x.clone()
+            }
+            out = fitq37.rotate(fetch(c, pointer[2], inputs / 32), x) ?? []
+            // It leaves the sums of blocks that are not there alone.
+            out.truncate(inputs + inputs / 128)
+        }
+        if kernel is .Some(.Project(code)) {
+            assert descriptor[12].to_u64() == rows / 128
+            each = rows
+            let mask: Vec<u8> = []
+            if pointer[4] != 0 { for w in fetch(c, pointer[4], rows / 4) { for b in 0u32..4 { mask.push((w >> (8 * b)).to_u8()) } } }
+            out = fitq37.project(fitq37.Job {
+                code, rows, inputs, streams: fetch(c, pointer[0], rows / 16 * (inputs / 16) * (fitq37.tile_bytes(code) / 4))
+                row_scales: fetch(c, pointer[1], rows), output_signs: fetch(c, pointer[3], rows / 32), mask
+                scratch: fetch(c, pointer[7] + 4 * v * (inputs + 128), inputs + 128)
+            }) ?? []
+        }
+        assert !out.is_empty()
+        if ill is .Trap { out.truncate(out.len() / 2) }
+        if ill is .Skips(n) && n == v { continue }
+        put(mut c, to + 4 * v * each, out)
+    }
+    if ill is .Word(place, word) { put(mut c, to + 4 * place, [word]) }
+    if ill is .Stray(place, word) { put(mut c, place, [word]) }
+}
+
+priv fn busy(c: Card) -> bool { c.runs + c.tail > 0 }
+
+priv fn exec(mut c: Card, p: queue.Packet) -> queue.Answer {
+    if c.killed { return .Refused(19) }
+    // One at a time, by the rules of run.blood.
+    assert !busy(c)
+    c.job = .None
+    if p.record.get("push_count") == 1 {
+        let .Some(one) = queue.Record.from_bytes(.ExecPush, p.bytes) else { return .Refused(22) }
+        c.job = .Some((one.get("va"), one.get("va_len")))
+    }
+    c.runs = c.pace.0
+    c.tail = c.pace.1
+    c.execs += 1
+    .Done(p.record.bytes.clone())
+}
+
+priv fn tick(mut c: Card) {
+    let ill = if c.execs > 0 && c.execs - 1 == c.sick { c.ill } else { Ill.None }
+    if !busy(c) || ill is .Stuck || ill is .Hangs && c.runs == 0 { return }
+    if c.runs > 0 {
+        c.runs -= 1
+        if c.runs == 0 && c.job is .Some((at, bytes)) { perform(mut c, at, bytes, ill) }
+    } else { c.tail -= 1 }
+    if !busy(c) && ill is .Dies { c.killed = true }
+}
+
+priv fn answer(mut c: Card, p: queue.Packet) -> queue.Answer {
+    let whole = p.record.bytes.clone()
+    for b in p.bytes { whole.push(b) }
+    note(mut c, [if p.record.shape is .Exec { EXEC } else { OTHER }, p.request.to_u64()], whole)
+    match call(mut c, p.record.shape.name()) {
+        .Some(.Refuse(errno)) => return .Refused(errno)
+        .Some(.Vanish) => return .Silent
+        _ => {}
+    }
+    let r = queue.Record.new(p.record.shape)
+    r.bytes = p.record.bytes.clone()
+    match p.record.shape {
+        .GemNew => {
+            let video = r.get("info.domain") == queue.DOMAIN_VRAM.to_u64()
+            // Garbage, so that nobody takes fresh memory for zeros.
+            c.objects.push(Object { bytes: Vec.filled(r.get("info.size"), 0xa7), at: 0, video })
+            r.set("info.handle", c.objects.len())
+            r.set("info.domain", r.get("info.domain") & 6)
+            r.set("info.map_handle", c.objects.len() << 32)
+        }
+        .VmBind => {
+            let .Some(one) = queue.Record.from_bytes(.BindOp, p.bytes) else { return .Refused(22) }
+            assert one.get("op") == queue.BIND_MAP.to_u64()
+            c.objects[one.get("handle") - 1].at = one.get("addr")
+        }
+        .CpuPrep => {
+            let was = busy(c)
+            tick(mut c)
+            if was { return .Refused(16) }
+        }
+        .Exec => return exec(mut c, p)
+        .ChannelAlloc => r.set("channel", 3)
+        .VmInit | .GrobjAlloc => {}
+        // Nothing in this package gives anything back.
+        _ => return .Refused(1)
+    }
+    .Done(r.bytes)
+}
+
+/// Whether the call does what it says. A hollow one says so and has not.
+priv fn through(mut c: Card, name: str) -> bool fails { queue.Trouble } {
+    match call(mut c, name) {
+        .Some(.Refuse(errno)) => fail .Refused(errno)
+        .Some(.Vanish) => fail .Silent
+        .Some(.Hollow) => false
+        .None => true
+    }
+}
+
+priv fn store_bytes(mut c: Card, window: u64, from: u64, bytes: [u8]) fails { queue.Trouble } {
+    note(mut c, [STORE, window, from], bytes)
+    if !through(mut c, "store")? { return }
+    let i = (window >> 32) - 1
+    assert !c.objects[i].video && (!busy(c) || c.next.contains(i))
+    for k in 0..bytes.len() { c.objects[i].bytes[from + k] = bytes[k] }
+}
+
+priv fn load_bytes(mut c: Card, window: u64, from: u64, bytes: u64) -> Vec<u8> fails { queue.Trouble } {
+    note(mut c, [LOAD, window, from, bytes], [])
+    if !through(mut c, "load")? { return [0xee for _ in 0..bytes] }
+    let got = c.objects[(window >> 32) - 1].bytes.view_of()[from..from + bytes].to_vec()
+    tick(mut c)
+    got
+}
+
+priv layer Bench(at: view std.sync.Mutex<Card>): queue.Kernel {
+    fn open_file(_die: u64) -> u64 fails { queue.Trouble } { 5 }
+    fn ioctl(_file: u64, p: queue.Packet) -> queue.Answer { at.with { mut c => answer(mut c, p) } }
+    fn store(_file: u64, window: u64, from: u64, bytes: [u8]) fails { queue.Trouble } {
+        match (at.with { mut c => try store_bytes(mut c, window, from, bytes) }) { .Ok(_) => {}, .Err(why) => fail why }
+    }
+    fn load(_file: u64, window: u64, from: u64, bytes: u64) -> Vec<u8> fails { queue.Trouble } {
+        match move (at.with { mut c => try load_bytes(mut c, window, from, bytes) }) { .Ok(got) => got, .Err(why) => fail why }
+    }
+    fn close_file(_file: u64) fails { queue.Trouble } { fail .Odd }
+    fn sleep() { at.with { mut c => rest(mut c) } }
+}
+
+priv fn rest(mut c: Card) {
+    c.said.push(0)
+    tick(mut c)
+}
+
+/// Two cards behind one kernel, as files 5 and 6. Time passes on both at once.
+priv layer Pair(a: view std.sync.Mutex<Card>, b: view std.sync.Mutex<Card>): queue.Kernel {
+    fn open_file(die: u64) -> u64 fails { queue.Trouble } { 5 + die }
+    fn ioctl(file: u64, p: queue.Packet) -> queue.Answer {
+        if file == 5 { a.with { mut c => answer(mut c, p) } } else { b.with { mut c => answer(mut c, p) } }
+    }
+    fn store(file: u64, window: u64, from: u64, bytes: [u8]) fails { queue.Trouble } {
+        let r = if file == 5 { a.with { mut c => try store_bytes(mut c, window, from, bytes) } } else { b.with { mut c => try store_bytes(mut c, window, from, bytes) } }
+        match r { .Ok(_) => {}, .Err(why) => fail why }
+    }
+    fn load(file: u64, window: u64, from: u64, bytes: u64) -> Vec<u8> fails { queue.Trouble } {
+        let r = if file == 5 { a.with { mut c => try load_bytes(mut c, window, from, bytes) } } else { b.with { mut c => try load_bytes(mut c, window, from, bytes) } }
+        match move r { .Ok(got) => got, .Err(why) => fail why }
+    }
+    fn close_file(_file: u64) fails { queue.Trouble } { fail .Odd }
+    fn sleep() {
+        a.with { mut c => rest(mut c) }
+        b.with { mut c => rest(mut c) }
+    }
+}

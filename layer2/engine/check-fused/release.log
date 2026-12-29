@@ -1,0 +1,141 @@
+2026-12-28, Blood 0.0.19, offline, on the files with the SHA-256 at the end. Nothing here ran on a card or was timed.
+The checks of the fused kernels ran at commit 5df54d5 and the others at c6a2982, which has the same compiler.
+
+$ engine/check-fused/check.sh --release
+ok: check
+ok listed=0 picked=11 executed=11 passed=11 failed=0 skipped=0 refused=0
+built
+153 checks of fitq_input2 (236 instructions, 37 registers), fitq_project2_fq1p5 (615 instructions, 92 registers), fitq_project2_fq1p75 (631 instructions, 88 registers), fitq_project2_fq2 (663 instructions, 92 registers), fitq_project2_fq2p5 (673 instructions, 92 registers), fitq_project2_fq4 (708 instructions, 100 registers), fitq_project2_fq4p5 (718 instructions, 100 registers), fitq_project2_fq5 (773 instructions, 100 registers), fitq_project2_fq5p5 (776 instructions, 100 registers), fitq_project2_fq6 (799 instructions, 100 registers)
+PASSED
+
+$ CUDA_BIN=... engine/check-fused/check.sh --renew     # nvdisasm and cuobjdump 11.4, and pairs.tsv stays the same
+NVIDIA's nvdisasm and cuobjdump read all 10 fused kernels as decode.py does
+
+Other checks that use this compiler:
+
+$ fitq37/projection/check.sh --release
+ok: check
+ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
+built
+112 checks of fitq_input (147 instructions), fitq_project_fq1p5 (437 instructions), fitq_project_fq1p75 (453 instructions), fitq_project_fq2 (485 instructions), fitq_project_fq2p5 (495 instructions), fitq_project_fq4 (530 instructions), fitq_project_fq4p5 (540 instructions), fitq_project_fq5 (595 instructions), fitq_project_fq5p5 (598 instructions), fitq_project_fq6 (621 instructions)
+no wait is shorter than the shortest of its kind in NVIDIA's code
+PASSED
+
+$ engine/check-math/check.sh --release
+check: ok: check
+lint: compiler/waits.blood:148:9: advice lint[manual_for_else] (fitq37.within): manual search loop sets `again` and breaks; use `for ... else` | fix: write `let again = for ... { ... break true } else { false }`
+test: ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
+built
+177 checks of dot 106 instructions and 48 registers, mix 142 instructions and 44 registers, scale 48 instructions and 16 registers, rank 208 instructions and 45 registers, gather 103 instructions and 13 registers
+PASSED
+
+$ fitq37/check-disassembly.sh
+ok: check
+ok: 0 lint findings
+ok listed=0 picked=6 executed=6 passed=6 failed=0 skipped=0 refused=0
+ok: built fitq37.main -> ./emit
+ok: check
+ok: built fitq37.main -> ./emit
+ok: built planner.main -> ./plan
+packed: nvdisasm matches 6 kernels, 1505 instructions and all control fields
+projection: nvdisasm matches 10 kernels, 4942 instructions and all control fields
+packed: cuobjdump matches 6 kernels, 1505 instructions and all control fields
+projection: cuobjdump matches 10 kernels, 4942 instructions and all control fields
+fq1p5 d0: 128 rows, relative L2 4.8804456e-07, displaced rows rejected
+fq1p5 d1: 128 rows, relative L2 4.1121465e-07, displaced rows rejected
+fq1p75 d0: 128 rows, relative L2 6.3354386e-07, displaced rows rejected
+fq1p75 d1: 256 rows, relative L2 5.6337394e-07, displaced rows rejected
+fq2 d0: 128 rows, relative L2 4.1519219e-07, displaced rows rejected
+fq2 d1: 128 rows, relative L2 5.7087129e-07, displaced rows rejected
+fq2p5 d0: 128 rows, relative L2 1.069157e-06, displaced rows rejected
+fq2p5 d1: 128 rows, relative L2 1.1997822e-06, displaced rows rejected
+planner: 81 invalid shapes, spans, masks, formats and lengths refused before output
+fq4 d0: 128 rows, relative L2 7.3354694e-07, displaced rows rejected
+fq4 d1: 128 rows, relative L2 7.6208391e-07, displaced rows rejected
+fq4p5 d0: 128 rows, relative L2 4.5330914e-07, displaced rows rejected
+fq4p5 d1: 128 rows, relative L2 4.4844282e-07, displaced rows rejected
+fq5 d0: 128 rows, relative L2 7.081289e-07, displaced rows rejected
+fq5 d1: 128 rows, relative L2 7.4120337e-07, displaced rows rejected
+fq5p5 d0: 128 rows, relative L2 6.4536932e-07, displaced rows rejected
+fq5p5 d1: 128 rows, relative L2 5.5670829e-07, displaced rows rejected
+fq6 d0: 128 rows, relative L2 5.2607952e-07, displaced rows rejected
+fq6 d1: 128 rows, relative L2 4.7469174e-07, displaced rows rejected
+native launch pairs: 18 bank and descriptor pairs agree bitwise with direct launches
+native launch pairs: unequal input and output grids verified for all nine formats
+packed2_affine: 512 FP32 outputs match scalar reference bitwise
+packed2_dot4: 128 FP32 outputs match scalar reference bitwise
+fq2_partial: 640 FP32 outputs match scalar reference bitwise
+fq2_affine: 512 FP32 outputs match scalar reference bitwise
+fq4_partial: 640 FP32 outputs match scalar reference bitwise
+fq4_affine: 512 FP32 outputs match scalar reference bitwise
+lm_head: 131072 x 3072 FQ6 per die, 301989888-byte sparse stream, one byte short refused
+lm_head: all 24 input blocks and projection block 1023 of 1024 match Blood scalar results bitwise
+
+$ engine/check-decode/check.sh
+ok: check
+decode/weights.blood:198:44: advice lint[silent_try_discard] (decode.Weights.close): discarded `try` result silently swallows any failure | fix: propagate with `?`, handle expected failures in `catch { ... }`, or log the error
+ok listed=0 picked=39 executed=39 passed=39 failed=0 skipped=0 refused=0
+ok: built decode.main -> ./decode-run
+seed 7, 13 tokens in 6 runs, 0 ties, matrices used by words a tile {'12': 6, '14': 7, '16': 7, '20': 7, '32': 7, '36': 7, '40': 7, '44': 6, '48': 4}
+  decode and the K80 engine 5.9e-06, decode and the oracle 5.9e-06
+seed 1, 10 tokens in 4 runs, 0 ties, matrices used by words a tile {'16': 20, '32': 21, '48': 19}
+  decode and the K80 engine 3.7e-06, decode and the oracle 3.3e-06
+seed 23, 14 tokens in 4 runs, 1 ties, matrices used by words a tile {'12': 11, '14': 11, '20': 10, '36': 10, '40': 10, '44': 10}
+  decode and the K80 engine 1.3e-05, decode and the oracle 1.2e-05
+a full context of 80, 70 tokens at once: decode and the K80 engine 3.5e-06
+serve: 5 sets of best tokens, 15 chosen tokens and a stop as the oracle has them, 12 lines that had to fail
+refusals: 8, each with exit 2 and nothing on standard output
+all as expected
+
+$ engine/check.sh
+ok: check
+query-v2 test scope=local release=true omitted=12 (use --all-reaching)
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+ok: built drm_ffi.main -> ./real
+ok: built decode.main -> ./scalar
+ok: built drm_ffi.main -> ./fake
+production binary: no fake hooks or NVIDIA library names; nonexistent node refused
+admission: 20 malformed requests, zero device calls; two different names for one device refused
+fq1p5: paired launches from upload and stored order agree with reference
+fq1p75: paired launches from upload and stored order agree with reference
+fq2: paired launches from upload and stored order agree with reference
+fq2p5: paired launches from upload and stored order agree with reference
+fq4: paired launches from upload and stored order agree with reference
+fq4p5: paired launches from upload and stored order agree with reference
+fq5: paired launches from upload and stored order agree with reference
+fq5p5: paired launches from upload and stored order agree with reference
+fq6: paired launches from upload and stored order agree with reference
+faults: scratch, y, bank, second die, second frame, last close all withhold the entire result
+tiles: 2048 x 256 attention, row and column splits, repeated and unsorted KV positions agree with integer oracle
+independent dense reference: 11 arrays, max relative L2 3.7755216e-06
+die 0: 200 weight addresses, 38 mappings including workspaces
+die 1: 40 weight addresses, 34 mappings including workspaces
+decoder: 36 launches with compute pending on the other die, {'dot': 40, 'scale': 36, 'input': 102, 'project': 102, 'mix': 4, 'rank': 4}
+decoder: scores and cache agree bitwise over two feeds, 134912 bytes, 288 launches
+decoder: sampled tokens [112, 11] agree, 432 launches including both generated tokens
+decoder: wrong finite projection, dot and rank, and peer fault all withhold the answer
+batch: causal KV selection agrees with scalar, partial gather withholds the entire trace
+serve: lease revoked with the first submission pending, no completion or subsequent reply
+serve: fresh lease required before open, clean QUIT and EOF, malformed or partial request retires the worker
+serve: repeated prompt and sample match scalar, CLEAR reuses weights, partial launch emits no tokens or later reply
+
+dedd3e83eec72d0d504e3f8f6a817e24cfa9792a39551b5c767fa7302e92105a  layer2/fitq37/projection/compiler/decoder.blood
+5114f3cf317d64280985c57e62ba70888f7f2ffe02b55f820b88a4bbb38e2863  layer2/fitq37/projection/compiler/decoder_tests.blood
+3a16c3895e0fa94c10350517848e289fbf2bfb6118e1ca25d2d0730b41cf35b4  layer2/fitq37/projection/compiler/image.blood
+515ad8c85eb2e9a20040670bf10ef288ec100bbb37808b932fb52a8bdb9b5376  layer2/fitq37/projection/compiler/image_tests.blood
+00b4b5c06794ddcadb8625f441d0c171d15a299c956478ff9885d26243b01593  layer2/fitq37/projection/compiler/isa.blood
+6464bb73da63e34971393ced40a39aae7d19268a8f59084910754a1681943371  layer2/fitq37/projection/compiler/isa_tests.blood
+23cea0e2e3fe88c9ca9ee771d204c49ae97dc4155d9ed51d59cbfd480a4cf104  layer2/fitq37/projection/compiler/kernel.blood
+3d2d10c5a9edf8117f6fe82615438f48c0578413fde89cf7ca63919751fae676  layer2/fitq37/projection/compiler/kernel_tests.blood
+f7171ae10a525719a10d6b042c46d75a2660902dcfc95cd2ecfafb920658c65d  layer2/fitq37/projection/compiler/main.blood
+68e98d676bc9aa156741b660368164d38becd85859240910c0d3445b7a476e0f  layer2/fitq37/projection/compiler/oracle.blood
+0179729536cff7e226c90b4d43bdfaf90b9d1efab6db9bce692a6caa40760194  layer2/fitq37/projection/compiler/oracle_tests.blood
+2a75037d6798fc69a133b8fd14d91971d094b63a993ddb35208787970d496bf0  layer2/fitq37/projection/compiler/order.blood
+6e8f81f9c086e96717b90330030ec9a0fe27d893a51807b128aa04b1f395429d  layer2/fitq37/projection/compiler/package.blood
+0aa0d5174223ed0dabc9183ee9bfd68e8b4df8efa289db96282cfbf09a7f04dc  layer2/fitq37/projection/compiler/pair_tests.blood
+75d0ccf2d76a4f83e2ae49b4f94a6a1738ba9b349c5e34ee808305234966a60a  layer2/fitq37/projection/compiler/source.blood
+dcda52ced1bdc2fa3a0c96d58c54e9b796a030c965c50a7efcaf3e4279f34b6a  layer2/fitq37/projection/compiler/waits.blood
+f0bf32bf81b836658c0cb13f5fb2bd5b29ce4195e44e9777ab2a181098a2acd1  layer2/engine/check-fused/check.sh
+2b321b7b3ef43d2fc0634823f7af602c18e5a8f0a00162e48c9d71d07d5d493c  layer2/engine/check-fused/fused.py
+34e349f97b71ef4ec063edcb9902ec40cdde8cc24d0b1bb6ee076e45df68a4e9  layer2/engine/check-fused/pairs.tsv
+d3cee1d08767e2ee3e9d74ede08653ee1031cd41515cad251a0e31c75e001624  layer2/engine/check-fused/single.sha256

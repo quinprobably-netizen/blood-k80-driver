@@ -1,0 +1,436 @@
+namespace qmodel
+
+// Token inference of the FITQ model on a Tesla K80 with NVIDIA's R470 driver and our own kernels. One command, one process.
+// Nothing is written to standard output unless every projection held and both dies were given back without an error.
+
+priv const USAGE: str = """
+usage: qmodel [OPTION]... trace CONFIG INDEX ROOT RUN...
+              feed runs of tokens such as 5,9,2. Writes the scores after each run, then what each layer remembers, as FP32
+       qmodel [OPTION]... generate CONFIG INDEX ROOT PROMPT COUNT SEED TEMPERATURE TOP_P
+              feed PROMPT and choose COUNT tokens. Writes their numbers as 32-bit words
+       qmodel [OPTION]... serve CONFIG INDEX ROOT
+              resident session on standard input and output with weights kept warm across turns (no --unchecked)
+       qmodel [OPTION]... matrix INDEX ROOT TENSOR
+              one projection of the FP32 vector on standard input
+       qmodel [--bank BYTES] check CONFIG INDEX
+              can this model run, and does it stay on the card? Does not touch the driver
+       qmodel cubin
+              the image of the kernels
+options: --bank BYTES    most memory of a die for weights. Older ones make room for newer ones. 11274289152 if not given
+         --exact         use original-engine host math, exact-order SM37 kernels (fitq_compat_*), and compat CPU replay
+         --parallel-replay run CPU row replay in bounded parallel rounds (BLOOD_THREADS limits workers; serial by default)
+         --group-experts submit up to ten independent expert output projections together, with CPU checks
+         --shared-workspace keep weights-only halves in the ring and reuse shared activation workspaces per die
+         --fuse-pairs    launch 2-vector paired SM37 kernels for repeated matrices in a stage (implies --shared-workspace)
+         --unchecked     take the answers of the card as they are. Without it the CPU repeats every projection and compares
+         --progress PATH keep the work in flight and the time of each phase in PATH, a new or empty file that progress.py reads.
+                         Only for trace, generate, serve and matrix
+Everything that opens the card needs NANO_GUARD_FD, CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_AUTO_BOOST=0.
+Exit 0 done, 1 stopped or could not write, 2 refused before the driver was called, 3 quarantined. Only 0 has output.
+"""
+
+/// 10.5 GiB. A die of a K80 shows 11441 MiB, and the driver wants some of it for contexts, code and streams.
+priv const BANK: u64 = 11274289152
+/// Bytes of scores that a trace may give.
+priv const MOST_SCORES: u64 = 64 << 20
+
+priv struct Options { bank: u64, replay: bool, group: bool, exact: bool, parallel_replay: bool, shared_ws: bool, fuse_pairs: bool, progress: Option<str> }
+
+/// The options and how many arguments they take. Nothing twice.
+priv fn options(args: [str]) -> Option<(Options, u64)> {
+    let o = Options { bank: BANK, replay: true, group: false, exact: false, parallel_replay: false, shared_ws: false, fuse_pairs: false, progress: .None }
+    let bank = false
+    let at: u64 = 0
+    while at < args.len() && args[at].starts_with("--") {
+        if args[at] == "--exact" && !o.exact && o.replay {
+            o.exact = true
+            at += 1
+        } else if args[at] == "--parallel-replay" && !o.parallel_replay && o.replay {
+            o.parallel_replay = true
+            at += 1
+        } else if args[at] == "--group-experts" && !o.group && o.replay {
+            o.group = true
+            at += 1
+        } else if args[at] == "--shared-workspace" && !o.shared_ws && o.replay {
+            o.shared_ws = true
+            at += 1
+        } else if args[at] == "--fuse-pairs" && !o.fuse_pairs && o.replay {
+            o.fuse_pairs = true
+            at += 1
+        } else if args[at] == "--unchecked" && o.replay && !o.group && !o.exact && !o.parallel_replay && !o.shared_ws && !o.fuse_pairs {
+            o.replay = false
+            at += 1
+        } else if args[at] == "--bank" && !bank && at + 1 < args.len() {
+            o.bank = std.num.parse_u64(args[at + 1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+            bank = true
+            at += 2
+        } else if args[at] == "--progress" && o.progress is .None && at + 1 < args.len() {
+            o.progress = .Some(args[at + 1].clone())
+            at += 2
+        } else { return .None }
+    }
+    .Some((o, at))
+}
+
+priv fn refused(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("qmodel: $what")
+    2
+}
+
+priv fn failed() -> u8 needs { cuda.Api } { if cuda.quarantined() { 3 } else { 1 } }
+
+priv fn image(exact: bool = false, fuse_pairs: bool = false) -> Vec<u8> fails { Stop } {
+    let built: Vec<fitq37.Built> = []
+    for k in fitq37.ALL {
+        built.push(try {
+            if exact { fitq37.build_compat(k, 1)? } else { fitq37.build(k)? }
+        } catch { _ => fail .Unusable("a kernel does not compile") })
+    }
+    if fuse_pairs {
+        for k in fitq37.ALL {
+            built.push(try {
+                if exact { fitq37.build_compat(k, 2)? } else { fitq37.build_pair(k)? }
+            } catch { _ => fail .Unusable("a paired kernel does not compile") })
+        }
+    }
+    let elf = fitq37.image(built) catch { _ => fail .Unusable("the kernels do not fit an image") }
+    std.bytes.Bytes.into_vec(move elf)
+}
+
+/// Everything that can be wrong with a request is found before the driver is called.
+priv fn generation(args: [str], c: decode.Config) -> Option<Generate> {
+    let count = std.num.parse_u64(args[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let seed = std.num.parse_u32(args[2]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let temperature = std.num.parse_f64(args[3]) catch { std.Malformed { .. } => return .None }
+    let top_p = std.num.parse_f64(args[4]) catch { std.Malformed { .. } => return .None }
+    let how = decode.Choice { temperature, top_p }
+    let .Some(ids) = tokens(args[0], c) else { return .None }
+    if count == 0 || count > c.context || ids.len() > c.context - count || !how.right() { return .None }
+    .Some(Generate { ids, count, seed, how })
+}
+
+priv fn tokens(run: str, c: decode.Config) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    for word in run.split(",") {
+        let t = std.num.parse_u32(word) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if t.to_u64() >= c.vocabulary || out.len() == c.context { return .None }
+        out.push(t)
+    }
+    .Some(out)
+}
+
+/// Gives both dies back. The result stays only if nothing went wrong until then.
+priv fn settle(move card: Card, move result: Option<std.bytes.Bytes>, mut meter: Meter) -> Option<std.bytes.Bytes>
+    needs { cuda.Api, Recorder, std.sys.Stdio } {
+    meter.enter(.Close)
+    let end = Card.close(move card)
+    if end.left.is_some() { meter.stop() }
+    if end.why is .Some(problem) { std.sys.Stdio.eprintln("qmodel: stopped, $problem") }
+    if end.left is .Some(problem) { std.sys.Stdio.eprintln("qmodel: closing, $problem") }
+    let work = end.work
+    std.sys.Stdio.eprintln("qmodel: ${work.projections} projections, ${work.checked_rows} rows compared, ${work.placed} matrices loaded, ${work.evicted} displaced")
+    if end.why.is_some() || end.left.is_some() { return .None }
+    result
+}
+
+/// The only way out for results, after `settle`. The last look of k80 at the lease comes before the comparison of the last
+/// matrix, the decoder's work on it and the teardown. So the lease has to hold once more, and its page has to go without an
+/// error, before anything is written.
+priv fn publish(move page: cuda.ControlPage, move result: Option<std.bytes.Bytes>, mut meter: Meter) -> u8
+    needs { cuda.Api, Recorder, std.sys.Stdio } {
+    meter.enter(.Write)
+    let lease = try fresh(page)
+    let gone = try cuda.ControlPage.unmap(move page)
+    let .Some(output) = result else {
+        std.sys.Stdio.eprintln("qmodel: no output")
+        return failed()
+    }
+    if lease is .Err(why) {
+        std.sys.Stdio.eprintln("qmodel: no output, $why")
+        return failed()
+    }
+    if gone.is_err() {
+        std.sys.Stdio.eprintln("qmodel: no output, the guard's page cannot be unmapped")
+        return failed()
+    }
+    std.sys.Stdio.write_out(output.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+/// The rule that k80 applies before each piece of work.
+priv fn fresh(page: cuda.ControlPage) needs { cuda.Api } fails { k80.Fault } {
+    let r = page.read() catch { cuda.Refused { .. } => fail .LeaseExpired { pace: 0, age_ms: k80.MAX_LEASE_AGE_MS } }
+    if r.pace == 0 || r.pace > 100 || r.age_ms >= k80.MAX_LEASE_AGE_MS { fail .LeaseExpired { pace: r.pace, age_ms: r.age_ms } }
+}
+
+priv fn open(w: decode.Weights, o: Options, page: cuda.ControlPage, mut meter: Meter) -> Card needs { cuda.Api, Recorder } fails { Stop } {
+    meter.enter(.Compile)
+    let kernels = image(o.exact, o.fuse_pairs)?
+    meter.enter(.Open)
+    let card = Card.open(w, Terms {
+        lease: .ControlPage(page), image: move kernels, limit: o.bank, replay: o.replay, group: o.group
+        exact: o.exact, parallel_replay: o.parallel_replay, shared_ws: o.shared_ws, fuse_pairs: o.fuse_pairs, replay_exact: .Some(o.exact)
+    })?
+    meter.count(card.work, card.dev.last_pace())
+    card
+}
+
+priv fn run_tokens(args: [str], o: Options, mut meter: Meter) -> u8
+    needs { cuda.Api, Recorder, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { decode.Unusable } {
+    // The card and the decoder map the files on their own but know a matrix by its place in the index. So both get the same
+    // reading of it, whatever happens to the file in the meantime.
+    let config = decode.Config.parse(read(args[1])?)?
+    let index = decode.Index.parse(read(args[2])?)?
+    let w = decode.Weights.open(index.clone(), args[3])?
+    defer decode.Weights.close(move w)
+    let m = decode.Model.load(config, w)?
+    if o.exact { m.enter_compat() }
+    let c = m.plan.config
+    let runs = args[4..]
+    // Tokens that go through all layers, and scores that are made, for the meter.
+    let fed: u64 = 0
+    let heads: u64 = 0
+    let job: Job = if args[0] == "generate" {
+        let .Some(g) = generation(runs, c) else { return refused("invalid prompt, token count or sampling parameters") }
+        // A chosen token goes through as well, the last one too.
+        fed = g.ids.len() + g.count
+        heads = 1 + g.count
+        .Generate(g)
+    } else {
+        for run in runs {
+            let .Some(ids) = tokens(run, c) else { return refused("a token outside the vocabulary, or a full context") }
+            fed += ids.len()
+            if fed > c.context { return refused("the context is full") }
+        }
+        heads = runs.len()
+        if runs.len() * c.vocabulary * 4 > MOST_SCORES { return refused("too many scores") }
+        .Trace(runs.to_vec())
+    }
+    if refuse_weights(w, o) is .Some(why) { return refused(why) }
+    meter.plan(m.plan, w.index.tensors.len(), fed, heads)
+    let same = decode.Weights.open(move index, args[3])?
+    let page = guard() catch { Refusal { what } => {
+        decode.Weights.close(move same)
+        return refused(what)
+    } }
+    let card = open(w, o, page, mut meter) catch { why => {
+        meter.stop()
+        std.sys.Stdio.eprintln("qmodel: opening, $why")
+        decode.Weights.close(move same)
+        return publish(move page, .None, mut meter)
+    } }
+    let result: Option<std.bytes.Bytes> = match card.decode(m, w, move same, job, mut meter) {
+        .Ok(data) => .Some(data)
+        .Err(e) => {
+            meter.stop()
+            std.sys.Stdio.eprintln("qmodel: ${decode.reason(e)}")
+            .None
+        }
+    }
+    let kept = settle(move card, move result, mut meter)
+    publish(move page, move kept, mut meter)
+}
+
+priv fn run_serve(args: [str], o: Options, mut meter: Meter) -> u8
+    needs { cuda.Api, Recorder, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { decode.Unusable } {
+    if !o.replay { return refused("--unchecked is not allowed with serve") }
+    let config = decode.Config.parse(read(args[1])?)?
+    let index = decode.Index.parse(read(args[2])?)?
+    let w = decode.Weights.open(index.clone(), args[3])?
+    defer decode.Weights.close(move w)
+    let m = decode.Model.load(config, w)?
+    if o.exact { m.enter_compat() }
+    if refuse_weights(w, o) is .Some(why) { return refused(why) }
+    meter.plan(m.plan, w.index.tensors.len(), 0, 0)
+    let same = decode.Weights.open(move index, args[3])?
+    let page = guard() catch { Refusal { what } => {
+        decode.Weights.close(move same)
+        return refused(what)
+    } }
+    let card = open(w, o, page, mut meter) catch { why => {
+        meter.stop()
+        std.sys.Stdio.eprintln("qmodel: opening, $why")
+        decode.Weights.close(move same)
+        return publish(move page, .None, mut meter)
+    } }
+    let clean = card.serve(m, w, move same, page, mut meter)
+    let result: Option<std.bytes.Bytes> = if clean { .Some(std.bytes.Bytes.new()) } else { .None }
+    let kept = settle(move card, move result, mut meter)
+    publish(move page, move kept, mut meter)
+}
+
+priv fn matrix(index: str, root: str, tensor: str, o: Options, mut meter: Meter) -> u8
+    needs { cuda.Api, Recorder, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { decode.Unusable } {
+    let text = std.sys.Fs.read_text(index) catch { std.sys.IoError { .. } | std.Malformed { .. } => return refused("cannot read $index") }
+    let x = decode.Index.parse(text)?
+    let id = x.find(tensor)?
+    let t = x.tensors[id].clone()
+    if !(t.kind is .Packed(_)) { return refused("$tensor is not a packed matrix") }
+    let data = std.sys.Stdio.read_all_bytes(4 * t.inputs + 1) catch { std.sys.IoError { .. } => return refused("cannot read the vector") }
+    let input = [std.f32.from_bits(v) for v in words(data.view_of())]
+    if data.len() != 4 * t.inputs || !decode.finite(input.view_of()) { return refused("expected ${t.inputs} finite FP32 numbers") }
+    let w = decode.Weights.open(move x, root)?
+    defer decode.Weights.close(move w)
+    if refuse_weights(w, o) is .Some(why) { return refused(why) }
+    let page = guard() catch { Refusal { what } => return refused(what) }
+    let card = open(w, o, page, mut meter) catch { why => {
+        meter.stop()
+        std.sys.Stdio.eprintln("qmodel: opening, $why")
+        return publish(move page, .None, mut meter)
+    } }
+    let stage = decode.Stage { inputs: [move input], calls: [decode.Call { matrix: id, input: 0 }] }
+    let result: Option<std.bytes.Bytes> = .None
+    if (try card.stage(w, stage, mut meter)) is .Ok(y) {
+        let out = std.bytes.Bytes.with_capacity(4 * t.rows)
+        for v in y[0] { out.push_u32_le(v.to_bits()) }
+        result = .Some(move out)
+    }
+    let kept = settle(move card, move result, mut meter)
+    publish(move page, move kept, mut meter)
+}
+
+/// What `Card.open` would refuse, while the exit status can still say that the driver was not called.
+priv fn refuse_weights(w: decode.Weights, o: Options) -> Option<str> {
+    if o.shared_ws || o.fuse_pairs {
+        let need = Need.of_weights(w.index, masks(w).view_of()) catch { why => return .Some("$why") }
+        let spec = WorkspaceSpec.of(w.index) catch { why => return .Some("$why") }
+        let ws_bytes = spec.bytes(o.group, if o.fuse_pairs { 2 } else { 1 }) catch { why => return .Some("$why") }
+        let _ = need.bank_with_ws(ws_bytes, o.bank) catch { why => return .Some("$why") }
+    } else {
+        let need = Need.of(w.index, masks(w).view_of()) catch { why => return .Some("$why") }
+        let _ = need.bank(o.bank) catch { why => return .Some("$why") }
+    }
+    .None
+}
+
+priv struct Refusal { what: str }
+
+/// The page through which the guard on this machine allows or stops work.
+priv fn guard() -> cuda.ControlPage needs { cuda.Api, std.sys.Env } fails { Refusal } {
+    if std.sys.Env.var("CUDA_DEVICE_ORDER") != .Some("PCI_BUS_ID") || std.sys.Env.var("CUDA_AUTO_BOOST") != .Some("0") {
+        fail Refusal { what: "needs CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_AUTO_BOOST=0" }
+    }
+    let .Some(text) = std.sys.Env.var("NANO_GUARD_FD") else { fail Refusal { what: "needs the guard's NANO_GUARD_FD" } }
+    let fd = std.num.parse_i32(text) catch { std.Malformed { .. } | std.Overflow { .. } => fail Refusal { what: "NANO_GUARD_FD is no file" } }
+    cuda.ControlPage.map_fd(fd) catch { cuda.Refused { .. } => fail Refusal { what: "NANO_GUARD_FD is not a guard page" } }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { decode.Unusable } {
+    std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => fail decode.Unusable { what: "cannot read $path" } }
+}
+
+priv fn check(config: str, index: str, o: Options) -> str needs { std.sys.Fs } fails { decode.Unusable } {
+    let c = decode.Config.parse(read(config)?)?
+    let text = read(index)?
+    let x = decode.Index.parse(text)?
+    let p = decode.Plan.of(c, x)?
+    let use_ws = o.shared_ws || o.fuse_pairs
+    let need = if use_ws {
+        Need.of_weights(x, listed_masks(text).view_of()) catch { why => fail decode.Unusable { what: "$why" } }
+    } else {
+        Need.of(x, listed_masks(text).view_of()) catch { why => fail decode.Unusable { what: "$why" } }
+    }
+    let ws_bytes: u64 = if use_ws {
+        let spec = WorkspaceSpec.of(x) catch { why => fail decode.Unusable { what: "$why" } }
+        spec.bytes(o.group, if o.fuse_pairs { 2 } else { 1 }) catch { why => fail decode.Unusable { what: "$why" } }
+    } else { 0 }
+    let bank = need.bank_with_ws(ws_bytes, o.bank) catch { why => fail decode.Unusable { what: "$why" } }
+    let whole: u64 = 0
+    for t in x.tensors { if t.kind is .Packed(_) && t.rows < 256 { whole += 1 } }
+    let formats = ""
+    for (f, n) in x.formats() { formats.push(" ${f.name()}:$n") }
+    let fits = need.most() <= bank - START - ws_bytes
+    if use_ws {
+        """
+        layers ${p.layers.len()}, vocabulary ${p.config.vocabulary}, context ${p.config.context}
+        packed matrices$formats
+        on both dies whole $whole
+        bytes a die ${need.all[0]} ${need.all[1]}, largest half ${need.largest}
+        workspace a die $ws_bytes
+        bank a die $bank, ${if fits { "holds all of it" } else { "older matrices make room for newer ones" }}
+
+        """
+    } else {
+        """
+        layers ${p.layers.len()}, vocabulary ${p.config.vocabulary}, context ${p.config.context}
+        packed matrices$formats
+        on both dies whole $whole
+        bytes a die ${need.all[0]} ${need.all[1]}, largest half ${need.largest}
+        bank a die $bank, ${if fits { "holds all of it" } else { "older matrices make room for newer ones" }}
+
+        """
+    }
+}
+
+/// Which tensors have a mask, from a text that `decode.Index.parse` has accepted. `decode.Weights` knows it as well, but only
+/// with the files at hand. Words and numbers are read as decode reads them: anything up to a space divides words, and a mask
+/// is absent if its place is 0, however many digits that has.
+priv fn listed_masks(text: str) -> Vec<bool> {
+    let b: [u8] = text
+    let at: u64 = 0
+    // nano1, the number of tensors and eleven sizes.
+    for _ in 0..13 { let _ = next(b, mut at) }
+    let out: Vec<bool> = []
+    while next(b, mut at).len() != 0 {
+        let packed = std.slice.eq(next(b, mut at), "P")
+        // Rows, inputs and a place. For P words, unit, stream, row scales, both signs and the mask come after the inputs.
+        let last = b[0..0]
+        for _ in 0..(if packed { 9u64 } else { 3 }) { last = next(b, mut at) }
+        out.push(packed && std.slice.any(last, { c => c != '0' }))
+    }
+    out
+}
+
+/// The next word, or nothing at the end.
+priv fn next(text: [u8], mut at: u64) -> [u8] {
+    while at < text.len() && text[at] <= ' ' { at += 1 }
+    let from = at
+    while at < text.len() && text[at] > ' ' { at += 1 }
+    text[from..at]
+}
+
+priv fn command(args: [str], o: Options) -> u8
+    needs { cuda.Api, Recorder, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { decode.Unusable } {
+    let tokens = (args.len() > 4 && args[0] == "trace") || (args.len() == 9 && args[0] == "generate")
+    let serving = args.len() == 4 && args[0] == "serve"
+    let checking = args.len() == 3 && args[0] == "check"
+    let use_ws = o.shared_ws || o.fuse_pairs
+    if o.group && !tokens && !serving && !(checking && use_ws) { return refused("--group-experts needs trace, generate or serve") }
+    if o.fuse_pairs && args.len() == 4 && args[0] == "matrix" { return refused("--fuse-pairs cannot be used with matrix") }
+    if tokens || serving || (args.len() == 4 && args[0] == "matrix") {
+        if serving && !o.replay { return refused("--unchecked is not allowed with serve") }
+        let meter = Meter.off()
+        if o.progress is .Some(path) { meter = Meter.open(path) ?? return refused("cannot keep the progress in $path, which has to be a new or empty file") }
+        let ended = if tokens { try run_tokens(args, o, mut meter) }
+            else if serving { try run_serve(args, o, mut meter) }
+            else { try matrix(args[1], args[2], args[3], o, mut meter) }
+        let status = match move ended { .Ok(status) => status, .Err(why) => refused(why.what) }
+        meter.end(status)
+        return status
+    }
+    let out: Vec<u8> = []
+    if o.group && checking && !use_ws {
+        return refused("--group-experts needs trace, generate, serve or --shared-workspace check")
+    }
+    if args.len() == 3 && args[0] == "check" && o.replay && !o.exact && !o.parallel_replay && o.progress is .None {
+        out = std.bytes.of_str(check(args[1], args[2], o)?)
+    } else if args.len() == 1 && args[0] == "cubin" && o.replay && !o.parallel_replay && !o.shared_ws && o.bank == BANK && o.progress is .None {
+        out = image(o.exact, o.fuse_pairs) catch { why => return refused("$why") }
+    } else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    std.sys.Stdio.write_out(out.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, cuda.Api, Recorder, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let .Some((o, skip)) = options(args.view_of()) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        command(args.view_of()[skip..], o) catch { decode.Unusable { what } => refused(what) }
+    }
+}

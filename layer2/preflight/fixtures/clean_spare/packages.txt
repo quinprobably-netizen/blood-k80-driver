@@ -1,0 +1,8 @@
+base-files 13
+bash 5.2
+libdrm2:amd64 2.4.123
+libdrm-nouveau2:amd64 2.4.123
+linux-image-7.4.0-rc7-gk210 1
+nvme-cli 2.11
+pciutils 3.13.0
+systemd 256

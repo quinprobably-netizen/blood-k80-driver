@@ -1,0 +1,805 @@
+namespace fitq37
+
+// The two kernels of a FITQ 2.0 projection as instructions on registers without a place. order.blood decides on the
+// order and the registers, waits.blood on the time between them.
+//
+// Format, constants and arguments are those of version 4 of fitq_projection.h, for one warp a block and one token, or two
+// in the fused kernels. The order of the FP32 operations is the one that NVIDIA's compiler gives the CUDA source, so the
+// results can be compared bit for bit. Format by Morrowmake, CC BY 4.0.
+//
+// A fused kernel projects two vectors in one block. Its loop loads and unpacks each weight once and multiplies it with
+// the input of either vector, and each vector has sums of its own. The code for one vector is what is left of that with
+// `vectors` at 1, instruction for instruction.
+
+/// The nine codes. The card reads the streams of fq2, fq4 and fq6 as stored, and the others in the order of version 4,
+/// which `reorder_streams` of ../../../k80/reorder.blood makes. The arguments do not tell the two orders apart.
+@derive(Copy, Eq, std.Show)
+pub enum Code { Fq1p5, Fq1p75, Fq2, Fq2p5, Fq4, Fq4p5, Fq5, Fq5p5, Fq6 }
+
+/// Bytes of the streams for 16 rows by 16 inputs, in either order.
+pub fn tile_bytes(c: Code) -> u64 { shape(c).tile }
+
+@derive(Copy, Eq, std.Show)
+pub enum Kernel {
+    /// Signs, rotates and scales the inputs. Once for each input.
+    Input
+    /// y = mask * sign * H128(unit * scale * (W - centre) * rotated input)
+    Project(Code)
+}
+
+/// Whose order of additions a kernel has.
+@derive(Copy, Eq, std.Show)
+pub enum Order {
+    /// That of the kernels that NVIDIA's compiler made: one FP32 sum a row
+    Card
+    /// That of the CPU side of the original engine
+    Compat
+}
+
+/// What sets the codes apart.
+@derive(Eq)
+priv struct Shape {
+    /// Bytes of a tile of 16 rows by 16 inputs: the ring of states and 32 for each extra bit of a weight.
+    tile: u64
+    /// Weights a step of the trellis, 4 or 8, and the bits that a step adds to the ring.
+    weights: u64 = 4
+    step: u64
+    /// Bits of a state.
+    state: u64 = 32
+    /// Nibbles that add up to a level, and extra bits a weight.
+    nibbles: u64
+    fine: u64
+    /// Level = scale * sum + 4 * extra bits, or 4 * sum + 7 * extra bits.
+    scale: u64
+    /// FP32 bits of minus the centre and of the unit.
+    centre: u64
+    unit: u64
+}
+
+priv fn shape(c: Code) -> Shape {
+    match c {
+        .Fq1p5 => Shape { tile: 48, weights: 8, step: 12, nibbles: 2, fine: 0, scale: 1, centre: 0xc1700000, unit: 0x3e19eed5 }, // 15
+        .Fq1p75 => Shape { tile: 56, step: 7, nibbles: 2, fine: 0, scale: 1, centre: 0xc1700000, unit: 0x3e24ed9b }, // 15
+        .Fq2 => Shape { tile: 64, step: 8, nibbles: 3, fine: 0, scale: 1, centre: 0xc1b40000, unit: 0x3e004030 }, // 22.5
+        .Fq2p5 => Shape { tile: 80, step: 10, nibbles: 3, fine: 0, scale: 1, centre: 0xc1b40000, unit: 0x3e05617a }, // 22.5
+        .Fq4 => Shape { tile: 128, step: 8, nibbles: 3, fine: 2, scale: 1, centre: 0xc1e40000, unit: 0x3df62acf }, // 28.5
+        .Fq4p5 => Shape { tile: 144, step: 10, nibbles: 3, fine: 2, scale: 1, centre: 0xc1e40000, unit: 0x3dfce181 }, // 28.5
+        .Fq5 => Shape { tile: 160, step: 8, nibbles: 3, fine: 3, scale: 4, centre: 0xc2e50000, unit: 0x3d073d59 }, // 114.5
+        .Fq5p5 => Shape { tile: 176, step: 6, state: 24, nibbles: 3, fine: 4, scale: 3, centre: 0xc2c30000, unit: 0x3d1ddc2b }, // 97.5
+        .Fq6 => Shape { tile: 192, step: 8, nibbles: 4, fine: 4, scale: 3, centre: 0xc2f00000, unit: 0x3d116618 }, // 120
+    }
+}
+
+/// The multipliers of the trellis step t, by t % 4.
+priv const FIRST: [u64; 4] = [0xa4b0a0d3, 0x56a38bfb, 0x67bc822d, 0xed744423]
+priv const SECOND: [u64; 4] = [0xca260199, 0xe0a3bae7, 0x30541ca5, 0x6764aa37]
+priv const NIBBLES: u64 = 0x0f0f0f0f
+
+// Arguments in constant bank 0.
+priv const STREAMS: u64 = 0x140
+priv const ROW_SCALES: u64 = 0x148
+priv const INPUT_SIGNS: u64 = 0x150
+priv const OUTPUT_SIGNS: u64 = 0x158
+priv const MASK: u64 = 0x160
+priv const X: u64 = 0x168
+priv const Y: u64 = 0x170
+priv const SCRATCH: u64 = 0x178
+priv const N_OUT: u64 = 0x180
+priv const N_IN: u64 = 0x184
+/// The vectors that the buffers hold. Only the fused kernels look at it.
+priv const VECTORS: u64 = 0x18c
+/// The block's own shape.
+priv const BLOCK_X: u64 = 0x28
+priv const BLOCK_Y: u64 = 0x2c
+
+pub const MOST_ROWS: u64 = 1048576
+pub const MOST_INPUTS: u64 = 16384
+
+const ONE: u64 = 0x3f800000
+const MINUS_ONE: u64 = 0xbf800000
+const SIGN: u64 = 0x80000000
+/// 1 / sqrt(128)
+const NORM: u64 = 0x3db504f3
+/// 2^85 takes the scale of the inputs and that of a byte read as a subnormal back out.
+const UNSCALE: u64 = 0x6a000000
+
+/// Blocks in layout order. Only the last instruction of one leaves it. A branch has the number of its target in `imm`.
+priv struct Draft { blocks: Vec<Vec<Inst>>, next: u64 }
+
+priv fn Draft.new() -> Draft { Draft { blocks: [[]], next: 0x10000 } }
+
+/// Four registers in a row without a place.
+priv fn Draft.value(mut d: Draft) -> u64 {
+    d.next += 4
+    d.next - 4
+}
+
+priv fn Draft.put(mut d: Draft, i: Inst) { d.blocks[d.blocks.len() - 1].push(i) }
+
+/// The last instruction of a block.
+priv fn Draft.leave(mut d: Draft, i: Inst) {
+    d.put(i)
+    d.blocks.push([])
+}
+
+/// A new value from one register and a literal.
+priv fn Draft.with(mut d: Draft, op: Op, a: u64, imm: u64) -> u64 {
+    let v = d.value()
+    d.put(Inst { op, d: v, a, imm })
+    v
+}
+
+/// A new value from two registers.
+priv fn Draft.of(mut d: Draft, op: Op, a: u64, b: u64) -> u64 {
+    let v = d.value()
+    d.put(Inst { op, d: v, a, b })
+    v
+}
+
+priv fn Draft.fresh(mut d: Draft, op: Op, imm: u64) -> u64 {
+    let v = d.value()
+    d.put(Inst { op, d: v, imm })
+    v
+}
+
+/// The address of an argument plus fewer than 2^32 bytes.
+priv fn Draft.address(mut d: Draft, argument: u64, bytes: u64) -> u64 {
+    let v = d.value()
+    d.put(Inst { op: .AddBankCarry, d: v, a: bytes, imm: argument })
+    d.put(Inst { op: .AddBankHigh, d: v + 1, a: ZERO, imm: argument + 4 })
+    v
+}
+
+/// The same place in every vector, `apart` bytes from one to the next.
+priv fn Draft.repeated(mut d: Draft, place: u64, apart: u64, vectors: u64) -> Vec<u64> {
+    let out: Vec<u64> = [place]
+    while out.len() < vectors { out.push(d.of(.Add, out[out.len() - 1], apart)) }
+    out
+}
+
+/// Leaves without a store if a > b, or a >= b, or a != b.
+priv fn Draft.refuse(mut d: Draft, op: Op, a: u64, b: u64) {
+    d.put(Inst { op, a, b, p: 0 })
+    d.leave(Inst { op: .Exit, when: 0 })
+}
+
+/// What both kernels start with.
+@derive(Copy)
+priv struct Start { lane: u64, block: u64, rows: u64, inputs: u64 }
+
+/// A launch that this code would get wrong ends here, with nothing written. y keeps what the host put there.
+priv fn start(mut d: Draft, vectors: u64) -> Start {
+    // As NVIDIA starts every kernel. R1 is the stack, which nothing here uses.
+    d.put(Inst { op: .MovBank, d: 1, imm: 0x44 })
+    let rows = d.fresh(.MovBank, N_OUT)
+    let inputs = d.fresh(.MovBank, N_IN)
+    let lane = d.fresh(.Special, 0x21)
+    let block = d.fresh(.Special, 0x25)
+    let token = d.fresh(.Special, 0x26)
+    let wide = d.fresh(.MovBank, BLOCK_X)
+    let warps = d.fresh(.MovBank, BLOCK_Y)
+    let wrong = d.with(.AddImm, wide, 0xffffffe0) // 32 lanes
+    let more = d.with(.AddImm, warps, 0xffffffff) // one warp
+    wrong = d.of(.Or, wrong, more)
+    wrong = d.of(.Or, wrong, token)
+    if vectors > 1 {
+        // Buffers for another number of vectors are too short, or have places that nobody would write.
+        wrong = d.of(.Or, wrong, d.with(.AddImm, d.fresh(.MovBank, VECTORS), 0x100000000 - vectors))
+    }
+    let edges = d.of(.Or, rows, inputs)
+    wrong = d.of(.Or, wrong, d.with(.AndImm, edges, 127))
+    d.refuse(.TestNe, wrong, ZERO)
+    // 0 becomes the largest number of all.
+    d.refuse(.TestGt, d.with(.AddImm, rows, 0xffffffff), d.fresh(.MovImm, MOST_ROWS - 1))
+    d.refuse(.TestGt, d.with(.AddImm, inputs, 0xffffffff), d.fresh(.MovImm, MOST_INPUTS - 1))
+    Start { lane, block, rows, inputs }
+}
+
+/// 1.0 or -1.0 for each step of a transform. Minus for the upper lane of a pair.
+priv fn signs(mut d: Draft, lane: u64) -> Vec<u64> {
+    let plus = d.fresh(.MovImm, ONE)
+    let minus = d.fresh(.MovImm, MINUS_ONE)
+    let out: Vec<u64> = []
+    for k in 0u64..5 {
+        let v = d.value()
+        d.put(Inst { op: .Pick, d: v, a: minus, b: plus, c: d.with(.AndImm, lane, 1 << k) })
+        out.push(v)
+    }
+    out
+}
+
+/// The part of the 128-wide transform that crosses lanes, and its norm, for each vector. They take every step side by side,
+/// so one has something to do while the other waits for its exchanges.
+priv fn across(mut d: Draft, lane: u64, vectors: Vec<[u64; 4]>) -> Vec<[u64; 4]> {
+    let s = signs(mut d, lane)
+    let now = vectors.clone()
+    for k in 0u64..5 { for v in mut now { for r in 0..4 {
+        let other = d.with(.Swap, v[r], 1 << k)
+        let sum = d.value()
+        d.put(Inst { op: .Fma, d: sum, a: v[r], b: s[k], c: other })
+        v[r] = sum
+    } } }
+    for v in mut now { for r in 0..4 { v[r] = d.with(.FMulImm, v[r], NORM) } }
+    now
+}
+
+/// The sum over all lanes, in every lane, of each value.
+priv fn totals(mut d: Draft, ones: Vec<u64>) -> Vec<u64> {
+    let now = ones.clone()
+    for k in 0u64..5 { for v in mut now { v = d.of(.FAdd, v, d.with(.Swap, v, 1 << k)) } }
+    now
+}
+
+/// The four bits of this lane at the bottom of a word of signs. `at` counts in fours of rows or inputs.
+priv fn sign_word(mut d: Draft, argument: u64, at: u64) -> u64 {
+    let word = d.value()
+    let place = d.address(argument, d.with(.ShlImm, d.with(.ShrImm, at, 3), 2))
+    d.put(Inst { op: .Load32, d: word, a: place })
+    let v = d.value()
+    d.put(Inst { op: .ShrReg, d: v, a: word, b: d.with(.AndImm, d.with(.ShlImm, at, 2), 28), c: ZERO })
+    v
+}
+
+/// The sign that bit r of `bits` turns, as a word for an exclusive or.
+priv fn turned(mut d: Draft, bits: u64, r: u64) -> u64 {
+    let top = d.with(.ShlImm, bits, 31 - r)
+    // A shift by 31 leaves nothing else.
+    if r == 0 { top } else { d.with(.AndImm, top, SIGN) }
+}
+
+priv fn input_source(vectors: u64, order: Order) -> Draft {
+    let d = Draft.new()
+    let s = start(mut d, vectors)
+    d.refuse(.TestGe, s.block, d.with(.ShrImm, s.inputs, 7))
+    let at = d.of(.Add, d.with(.ShlImm, s.block, 5), s.lane)
+    let bytes = d.with(.ShlImm, at, 4)
+    // Bytes from the inputs of one vector to those of the next.
+    let wide = if vectors > 1 { d.with(.ShlImm, s.inputs, 2) } else { ZERO }
+    let x: Vec<u64> = []
+    for place in d.repeated(bytes, wide, vectors) {
+        let v = d.value()
+        d.put(Inst { op: .Load128, d: v, a: d.address(X, place) })
+        x.push(v)
+    }
+    // One word of signs serves every vector.
+    let bits = sign_word(mut d, INPUT_SIGNS, at)
+    let v: Vec<[u64; 4]> = Vec.filled(vectors, [0, 0, 0, 0])
+    for r in 0..4 {
+        let sign = turned(mut d, bits, r)
+        for t in 0..vectors { v[t][r] = d.of(.Xor, sign, x[t] + r) }
+    }
+    for t in 0..vectors {
+        let a = d.of(.FAdd, v[t][0], v[t][1])
+        let b = d.of(.FSub, v[t][0], v[t][1])
+        let c = d.of(.FAdd, v[t][2], v[t][3])
+        let e = d.of(.FSub, v[t][2], v[t][3])
+        v[t] = [d.of(.FAdd, a, c), d.of(.FAdd, b, e), d.of(.FSub, a, c), d.of(.FSub, b, e)]
+    }
+    v = across(mut d, s.lane, v)
+    // In the scratch there are 128 words for the sums behind the inputs of each.
+    let apart = if vectors > 1 { d.with(.AddImm, wide, 512) } else { ZERO }
+    // Byte k of a level will be read as a subnormal, u * 2^(8k - 149). The projection moves byte 3 down to byte 0.
+    let scales: [u64; 4] = [0x5f800000, 0x5b800000, 0x57800000, 0x5f800000] // 2^64, 2^56, 2^48, 2^64
+    let scratch = d.repeated(bytes, apart, vectors)
+    for t in 0..vectors {
+        let out = d.value()
+        for r in 0..4 { d.put(Inst { op: .FMulImm, d: out + r, a: v[t][r], imm: scales[r] }) }
+        d.put(Inst { op: .Store128, d: out, a: d.address(SCRATCH, scratch[t]) })
+    }
+    let sum = if order == .Compat { in_series(mut d, v) } else {
+        totals(mut d, [d.of(.FAdd, d.of(.FAdd, w[0], w[1]), d.of(.FAdd, w[2], w[3])) for w in v])
+    }
+    let sums = d.repeated(d.of(.Add, d.with(.ShlImm, s.inputs, 2), d.with(.ShlImm, s.block, 2)), apart, vectors)
+    let places = [d.address(SCRATCH, p) for p in sums]
+    // Lane 0 alone writes the sums.
+    d.refuse(.TestNe, s.lane, ZERO)
+    for t in 0..vectors { d.put(Inst { op: .Store32, d: sum[t], a: places[t] }) }
+    d.put(Inst { op: .Exit })
+    d
+}
+
+/// 32 bits of the ring, the last one being bit `end` of the lane's part. `w` has the word before that part and then its own.
+priv fn window(mut d: Draft, w: Vec<u64>, end: u64) -> u64 {
+    let n = (end + 31) / 32
+    let right = 32 * n - end
+    if right == 0 { return w[n] }
+    let v = d.value()
+    d.put(if right % 8 == 0 {
+        Inst { op: .Bytes, d: v, a: w[n], c: w[n - 1], imm: 0x3210 + 0x1111 * (right / 8) }
+    } else {
+        Inst { op: .ShrPair, d: v, a: w[n], c: w[n - 1], imm: right }
+    })
+    v
+}
+
+/// Three extra bits a weight for step t of the lane, one weight a byte. Six steps of eight have the low six bits of
+/// three words, and the other two what is left at the top.
+priv fn three_bits(mut d: Draft, extra: Vec<u64>, t: u64) -> u64 {
+    let w = t / 8 * 3
+    let j = t % 8
+    if j < 6 {
+        let word = extra[w + j / 2]
+        return d.with(.AndImm, if j % 2 == 0 { word } else { d.with(.ShrImm, word, 3) }, 0x07070707)
+    }
+    let low = d.with(.AndImm, d.with(.ShrImm, extra[w + j - 6], if j == 6 { 6 } else { 7 }), if j == 6 { 0x03030303 } else { 0x01010101 })
+    let high = d.with(.AndImm, d.with(.ShrImm, extra[w + j - 5], if j == 6 { 4 } else { 5 }), if j == 6 { 0x04040404 } else { 0x06060606 })
+    d.of(.Or, low, high)
+}
+
+/// Four levels, one a byte, for row r of the lane and inputs 4q to 4q + 3. `state` is that of their step.
+priv fn levels(mut d: Draft, k: Shape, state: u64, extra: Vec<u64>, r: u64, q: u64) -> u64 {
+    let t = (16 * r + 4 * q) / k.weights
+    // A step of eight weights takes its first four from one multiplier and the others from the other.
+    let a = d.with(.MulImm, state, if k.weights == 8 && q % 2 == 1 { SECOND[t % 4] } else { FIRST[t % 4] })
+    let b = if k.nibbles > 2 { d.with(.MulImm, state, SECOND[t % 4]) } else { ZERO }
+    let sum = d.of(.Add, d.with(.AndImm, a, NIBBLES), d.with(.AndImm, d.with(.ShrImm, a, 4), NIBBLES))
+    if k.nibbles > 2 { sum = d.of(.Add, sum, d.with(.AndImm, b, NIBBLES)) }
+    if k.nibbles == 4 { sum = d.of(.Add, sum, d.with(.AndImm, d.with(.ShrImm, b, 4), NIBBLES)) }
+    if k.fine == 0 { return sum }
+    if k.fine == 3 {
+        // 4 * sum + 8 * extra - extra. No byte goes beyond 255 or below 0 on the way.
+        let bits = three_bits(mut d, extra, t)
+        return d.of(.Sub, d.of(.Add, d.with(.ShlImm, sum, 2), d.with(.ShlImm, bits, 3)), bits)
+    }
+    // Four times the extra bits of the four weights, straight from where they are packed.
+    let four = if k.fine == 2 {
+        let w = extra[r]
+        let moved = if q == 0 { d.with(.ShlImm, w, 2) } else if q == 1 { w } else { d.with(.ShrImm, w, 2 * q - 2) }
+        d.with(.AndImm, moved, 0x0c0c0c0c)
+    } else {
+        let w = extra[t / 2]
+        d.with(.AndImm, if q % 2 == 0 { d.with(.ShlImm, w, 2) } else { d.with(.ShrImm, w, 2) }, 0x3c3c3c3c)
+    }
+    if k.scale == 1 { return d.of(.Add, sum, four) }
+    d.of(.Add, d.of(.Add, sum, sum), d.of(.Add, sum, four))
+}
+
+/// Where the words of a lane's part of the ring are in the order of version 4.
+@derive(Copy, Eq)
+priv enum Layout {
+    /// Four in a row, all that there are.
+    Four
+    /// Four in a row, and the fifth of each lane behind them.
+    Five
+    /// Three in a row for the first 24 lanes of a block. Those of the last eight lanes are the fourth words there.
+    Three
+    /// Three in a row for the first 28 lanes, which have those of the last four beside them. Two lanes share the half
+    /// word that is left.
+    Half
+}
+
+priv fn layout(k: Shape) -> Layout {
+    match (k.tile - 32 * k.fine) / 4 {
+        12 => .Three,
+        14 => .Half,
+        20 => .Five,
+        _ => .Four,
+    }
+}
+
+/// What a lane needs in every turn to find its words, set once.
+@derive(Copy)
+priv struct Finder {
+    layout: Layout
+    /// The lane that has the four rows before, by its number among four.
+    before: u64
+    /// Not 0 in a lane whose words are spread over the fourth words of others.
+    far: u64
+    /// The lane that has the half word, and how far that has to turn to come to the top: 0 or 16.
+    half: u64
+    turn: u64
+}
+
+/// The word before a lane's part of the ring, and then those of the part. `word` is the four words that the lane has
+/// loaded and `fifth` the one more of .Five.
+priv fn ring_words(mut d: Draft, f: Finder, word: u64, fifth: u64) -> Vec<u64> {
+    let own: Vec<u64> = [word, word + 1, word + 2]
+    // The end of the lane's part, which the next lane starts with.
+    let last = word + 3
+    if f.layout == .Four { own.push(word + 3) }
+    if f.layout == .Five {
+        own.push(word + 3)
+        own.push(fifth)
+        last = fifth
+    }
+    if f.layout == .Three {
+        // Lane 24 + n has loaded the words of lane 16 + n. The fourth word there is its third, that of lane 8 + n its
+        // second and that of lane n its first.
+        let second = d.with(.Swap, word + 3, 16)
+        let first = d.with(.Swap, second, 8)
+        own = [spread(mut d, first, word, f.far), spread(mut d, second, word + 1, f.far), spread(mut d, word + 3, word + 2, f.far)]
+        last = own[2]
+    }
+    if f.layout == .Half {
+        // Lane 28 + n has loaded the words of lane 24 + n. The fourth word there is its first, that of lane 20 + n its
+        // second and that of lane 16 + n its third.
+        let second = d.with(.Swap, word + 3, 8)
+        let third = d.with(.Swap, second, 4)
+        own = [spread(mut d, word + 3, word, f.far), spread(mut d, second, word + 1, f.far), spread(mut d, third, word + 2, f.far)]
+        // The half word goes to the top. Nobody looks at the other one below it.
+        let two = d.of(.Fetch, word + 3, f.half)
+        let top = d.value()
+        d.put(Inst { op: .ShrReg, d: top, a: two, b: f.turn, c: two })
+        own.push(top)
+        last = d.value()
+        d.put(Inst { op: .Bytes, d: last, a: top, c: own[2], imm: 0x5432 })
+    }
+    // The ring closes: the four rows before the first ones are the last ones.
+    let out: Vec<u64> = [d.of(.Quad, last, f.before)]
+    for w in own { out.push(w) }
+    out
+}
+
+/// `theirs` in the lanes that are far, else `mine`.
+priv fn spread(mut d: Draft, theirs: u64, mine: u64, far: u64) -> u64 {
+    let v = d.value()
+    d.put(Inst { op: .Pick, d: v, a: theirs, b: mine, c: far })
+    v
+}
+
+priv fn project_source(code: Code, vectors: u64, order: Order) -> Draft {
+    let k = shape(code)
+    let how = layout(k)
+    // The words of eight tiles, the rows of a block, lie among each other.
+    let wide = how is .Three | .Half
+    let d = Draft.new()
+    let s = start(mut d, vectors)
+    d.refuse(.TestGe, s.block, d.with(.ShrImm, s.rows, 7))
+
+    // A lane has four neighbouring rows of one tile.
+    let at = d.of(.Add, d.with(.ShlImm, s.block, 5), s.lane)
+    let first: u64 = 0
+    let group: u64 = 0
+    let far: u64 = ZERO
+    let ring: u64 = 0
+    if wide {
+        first = d.with(.MulImm, s.block, 8 * k.tile)
+        // The last lanes load what the ones before them load too, for its fourth word.
+        let few: u64 = if how == .Three { 8 } else { 4 }
+        far = d.with(.AndImm, d.with(.AddImm, s.lane, few), 32)
+        let piece = d.of(.Xor, s.lane, d.with(.ShrImm, far, if few == 8 { 2 } else { 3 }))
+        ring = d.address(STREAMS, d.of(.Add, first, d.with(.ShlImm, piece, 4)))
+    } else {
+        let tile = d.of(.Add, d.with(.ShlImm, s.block, 3), d.with(.ShrImm, s.lane, 2))
+        first = d.with(.MulImm, tile, k.tile)
+        group = d.with(.AndImm, s.lane, 3)
+        ring = d.address(STREAMS, d.of(.Add, first, d.with(.ShlImm, group, 4)))
+    }
+    // Up to four words of extra bits follow the ring in the same steps of four words. What else a lane has, be it the
+    // fifth word of the ring or more extra bits, has a pointer of its own, and `beside` is where that starts.
+    let beside: u64 = 64
+    let more = ZERO
+    if how == .Five {
+        beside = 64 + 32 * k.fine
+        more = d.address(STREAMS, d.of(.Add, first, d.with(.ShlImm, group, 2)))
+    } else if k.fine == 3 {
+        beside = 128
+        more = d.address(STREAMS, d.of(.Add, first, d.with(.ShlImm, group, 3)))
+    } else if k.fine == 4 && wide {
+        // Eight rings of 48 bytes, then 32 bytes a lane.
+        beside = 0
+        more = d.address(STREAMS, d.of(.Add, d.with(.AddImm, first, 384), d.with(.ShlImm, s.lane, 5)))
+    } else if k.fine == 4 {
+        more = d.address(STREAMS, d.of(.Add, first, d.with(.ShlImm, group, 5)))
+    }
+    let stride = if k.tile % 16 == 0 { d.with(.MulImm, s.rows, k.tile / 16) } else { d.with(.MulImm, d.with(.ShrImm, s.rows, 4), k.tile) }
+    // A pointer into the rotated inputs of each vector. 128 words for their sums come between.
+    let inputs: Vec<u64> = [d.address(SCRATCH, ZERO)]
+    let apart = ZERO
+    if vectors > 1 {
+        apart = d.with(.AddImm, d.with(.ShlImm, s.inputs, 2), 512)
+        inputs.push(d.address(SCRATCH, apart))
+    }
+    let left = d.with(.ShrImm, s.inputs, 4)
+    let finder = Finder { layout: how, before: d.with(.AndImm, d.with(.AddImm, s.lane, 3), 3), far, half: ZERO, turn: ZERO }
+    if how == .Half {
+        finder.half = d.with(.ShrImm, s.lane, 1)
+        finder.turn = d.with(.ShlImm, d.with(.AndImm, s.lane, 1), 4)
+    }
+    // Four sums for each vector, of one word or of two.
+    let acc: Vec<u64> = []
+    for _ in 0..(if order == .Compat { 2 * vectors } else { vectors }) {
+        let zeros = d.value()
+        for r in 0..4 { d.put(Inst { op: .MovReg, d: zeros + r, b: ZERO }) }
+        acc.push(zeros)
+    }
+    d.blocks.push([])
+
+    // One turn: 16 inputs of every vector, 64 weights.
+    let turn = d.blocks.len() - 1
+    let word = d.value()
+    d.put(Inst { op: .Load128, d: word, a: ring })
+    let extra: Vec<u64> = []
+    let fifth = ZERO
+    if k.fine == 2 || k.fine == 3 {
+        let e = d.value()
+        d.put(Inst { op: .Load128, d: e, a: ring, imm: 64 })
+        for n in 0..4 { extra.push(e + n) }
+    }
+    if how == .Five {
+        fifth = d.value()
+        d.put(Inst { op: .Load32, d: fifth, a: more, imm: beside })
+    }
+    if k.fine == 3 {
+        let e = d.value()
+        d.put(Inst { op: .Load64, d: e, a: more, imm: beside })
+        for n in 0..2 { extra.push(e + n) }
+    }
+    if k.fine == 4 {
+        for half in 0..2 {
+            let e = d.value()
+            d.put(Inst { op: .Load128, d: e, a: more, imm: beside + 16 * half })
+            for n in 0..4 { extra.push(e + n) }
+        }
+    }
+    let x: Vec<[u64; 4]> = Vec.filled(vectors, [0, 0, 0, 0])
+    for t in 0..vectors { for q in 0..4 {
+        x[t][q] = d.value()
+        d.put(Inst { op: .Load128, d: x[t][q], a: inputs[t], imm: 16 * q })
+    } }
+    let pointers: Vec<u64> = [ring]
+    if more != ZERO { pointers.push(more) }
+    for p in pointers {
+        d.put(Inst { op: .AddCarry, d: p, a: p, b: stride })
+        d.put(Inst { op: .AddHigh, d: p + 1, a: ZERO, b: p + 1 })
+    }
+    for p in inputs {
+        d.put(Inst { op: .AddImmCarry, d: p, a: p, imm: 64 })
+        d.put(Inst { op: .AddHigh, d: p + 1, a: ZERO, b: p + 1 })
+    }
+    d.put(Inst { op: .AddImm, d: left, a: left, imm: 0xffffffff })
+    let words = ring_words(mut d, finder, word, fifth)
+    let eight = [Eight.new() for _ in 0..(4 * vectors)]
+    // One state for each row, for as long as its step lasts.
+    let states: [u64; 4] = [0, 0, 0, 0]
+    for q in 0..4 { for r in 0..4 {
+        if 4 * q % k.weights == 0 {
+            states[r] = window(mut d, words, ((16 * r + 4 * q) / k.weights + 1) * k.step)
+            if k.state == 24 { states[r] = d.with(.AndImm, states[r], 0xffffff) }
+        }
+        let u = levels(mut d, k, states[r], extra, r, q)
+        for i in 0..4 {
+            let byte = if i == 3 {
+                let v = d.value()
+                d.put(Inst { op: .Bytes, d: v, a: ZERO, c: u, imm: 7 })
+                v
+            } else { d.with(.AndImm, u, 0xff << (8 * i)) }
+            // One weight, and the same input of each vector.
+            for t in 0..vectors {
+                if order == .Compat { eight[4 * t + r].weigh(mut d, 4 * q + i, x[t][q] + i, byte, wide_sum(acc, t, r)) }
+                else { d.put(Inst { op: .Fma, d: acc[t] + r, a: x[t][q] + i, b: byte, c: acc[t] + r }) }
+            }
+        }
+    } }
+    d.put(Inst { op: .TestNe, a: left, b: ZERO, p: 0 })
+    d.leave(Inst { op: .Branch, when: 0, imm: turn })
+    let sums = Sums { acc, apart, vectors }
+    if order == .Compat { compat_end(mut d, k, s, at, sums) } else { card_end(mut d, k, s, at, sums) }
+    d
+}
+
+/// What the loop leaves: the sums of every row, and the bytes from the inputs of one vector to those of the next.
+priv struct Sums { acc: Vec<u64>, apart: u64, vectors: u64 }
+
+/// What the four rows of a lane bring besides their weights. `bytes` is the place of the first one in `y`.
+@derive(Copy)
+priv struct Rows { bytes: u64, scale: u64, bits: u64, keep: u64 }
+
+priv fn row_facts(mut d: Draft, at: u64) -> Rows {
+    let scale = d.value()
+    let bytes = d.with(.ShlImm, at, 4)
+    d.put(Inst { op: .Load128, d: scale, a: d.address(ROW_SCALES, bytes) })
+    let bits = sign_word(mut d, OUTPUT_SIGNS, at)
+    // No mask is a mask of ones.
+    let keep = d.fresh(.MovImm, 0x01010101)
+    let mask = d.address(MASK, d.with(.ShlImm, at, 2))
+    d.put(Inst { op: .TestNe, a: d.of(.Or, d.fresh(.MovBank, MASK), d.fresh(.MovBank, MASK + 4)), b: ZERO, p: 4 })
+    d.put(Inst { op: .Load32, d: keep, a: mask, when: 4 })
+    Rows { bytes, scale, bits, keep }
+}
+
+/// The centre off, the scales on and the transform, in FP32.
+priv fn card_end(mut d: Draft, k: Shape, s: Start, at: u64, all_rows: Sums) {
+    let (acc, apart, vectors) = (all_rows.acc.clone(), all_rows.apart, all_rows.vectors)
+    // The centre: up to 128 sums of 128 inputs, four a lane.
+    let groups = d.with(.ShrImm, s.inputs, 7)
+    let first_sum = d.of(.Add, d.with(.ShlImm, s.inputs, 2), d.with(.ShlImm, s.lane, 2))
+    let sums = [d.address(SCRATCH, p) for p in d.repeated(first_sum, apart, vectors)]
+    let all: Vec<u64> = []
+    for _ in 0..vectors {
+        let zero = d.value()
+        d.put(Inst { op: .MovReg, d: zero, b: ZERO })
+        all.push(zero)
+    }
+    for i in 0..4 {
+        let number = if i == 0 { s.lane } else { d.with(.AddImm, s.lane, 32 * i) }
+        d.put(Inst { op: .TestGe, a: number, b: groups, p: i })
+        for t in 0..vectors {
+            let one = d.value()
+            d.put(Inst { op: .Load32, d: one, a: sums[t], imm: 128 * i, when: i, unless: true })
+            d.put(Inst { op: .FAdd, d: all[t], a: all[t], b: one, when: i, unless: true })
+        }
+    }
+    let own = row_facts(mut d, at)
+
+    let sum = totals(mut d, all)
+    let centre = d.fresh(.MovImm, k.centre)
+    let raw: Vec<[u64; 4]> = Vec.filled(vectors, [0, 0, 0, 0])
+    let f: [u64; 4] = [0, 0, 0, 0]
+    for r in 0..4 {
+        for t in 0..vectors {
+            raw[t][r] = d.value()
+            d.put(Inst { op: .Fma, d: raw[t][r], a: sum[t], b: centre, c: d.with(.FMulImm, acc[t] + r, UNSCALE) })
+        }
+        f[r] = d.with(.FMulImm, own.scale + r, k.unit)
+    }
+    // The first two steps of the transform, with the scaling of every second row inside.
+    let halves: Vec<[u64; 4]> = []
+    for v in raw {
+        let pairs: [u64; 4] = [0, 0, 0, 0]
+        for h in 0..2 {
+            let odd = d.of(.FMul, v[2 * h + 1], f[2 * h + 1])
+            for (n, op) in [(0u64, Op.Fma), (1u64, Op.FmaSub)] {
+                pairs[2 * h + n] = d.value()
+                d.put(Inst { op, d: pairs[2 * h + n], a: v[2 * h], b: f[2 * h], c: odd })
+            }
+        }
+        halves.push([
+            d.of(.FAdd, pairs[0], pairs[2]), d.of(.FAdd, pairs[1], pairs[3]),
+            d.of(.FSub, pairs[0], pairs[2]), d.of(.FSub, pairs[1], pairs[3]),
+        ])
+    }
+    store_rows(mut d, s, own, halves)
+}
+
+/// The steps of the transform that cross lanes, signs and mask, and the last instructions of a projection.
+priv fn store_rows(mut d: Draft, s: Start, own: Rows, halves: Vec<[u64; 4]>) {
+    let vectors = halves.len()
+    let y = across(mut d, s.lane, halves)
+    let out = [d.value() for _ in 0..vectors]
+    for r in 0..4 {
+        let kept = d.with(.AndImm, own.keep, 0xff << (8 * r))
+        let sign = turned(mut d, own.bits, r)
+        for t in 0..vectors { d.put(Inst { op: .Pick, d: out[t] + r, a: d.of(.Xor, sign, y[t][r]), b: ZERO, c: kept }) }
+    }
+    let rows = d.repeated(own.bytes, if vectors > 1 { d.with(.ShlImm, s.rows, 2) } else { ZERO }, vectors)
+    for t in 0..vectors { d.put(Inst { op: .Store128, d: out[t], a: d.address(Y, rows[t]) }) }
+    d.put(Inst { op: .Exit })
+}
+
+// --- The order of the original engine
+//
+// Kernels that round like the CPU side of the original K80 engine, fitq_cpu.cpp as GCC builds it for x86-64-v3. That adds
+// each 16 products of a row as eight FP32 sums of two, those one after the other in FP32, and the results of all turns in
+// FP64. The centre goes off and the scales on in FP64, with one rounding to FP32 at the end. The transform has no fused step.
+//
+// Arguments, launch, streams and scratch are those of the other kernels. Only the last bits of the scratch differ, in the
+// sums behind the inputs, so an input kernel and its projections belong together in one order.
+//
+// The scratch holds inputs times 2^64 and more, and a byte is read as a subnormal, so every product and sum of the loop is
+// 2^-85 of the CPU's. That scales what is rounded and nothing else, as long as no product or sum of a turn is below 2^-41.
+
+/// 2^-85, what the scratch and a byte read as a subnormal leave on every sum. As the bits of an FP64 number.
+priv const SCALED: u64 = 0x3aa0000000000000
+
+/// An FP64 number in a pair of registers, the lower word first.
+priv fn Draft.number(mut d: Draft, v: f64) -> u64 {
+    let bits = v.to_bits()
+    let pair = d.value()
+    d.put(Inst { op: .MovImm, d: pair, imm: bits & 0xffffffff })
+    d.put(Inst { op: .MovImm, d: pair + 1, imm: bits >> 32 })
+    pair
+}
+
+priv fn Draft.nothing(mut d: Draft) -> u64 {
+    let pair = d.value()
+    for k in 0..2 { d.put(Inst { op: .MovReg, d: pair + k, b: ZERO }) }
+    pair
+}
+
+/// Adds one FP32 number to an FP64 sum.
+priv fn Draft.join(mut d: Draft, sum: u64, one: u64, when: u64 = ALWAYS) {
+    let wide = d.value()
+    d.put(Inst { op: .Widen, d: wide, b: one })
+    d.put(Inst { op: .DAdd, d: sum, a: sum, b: wide, when })
+}
+
+priv fn Draft.narrowed(mut d: Draft, pair: u64) -> u64 {
+    let v = d.value()
+    d.put(Inst { op: .Narrow, d: v, b: pair })
+    v
+}
+
+/// The FP64 sum of row r of a lane for vector t.
+priv fn wide_sum(acc: Vec<u64>, t: u64, r: u64) -> u64 { acc[2 * t + r / 2] + 2 * (r % 2) }
+
+/// One turn of one row: the eight sums of two products, and those that are finished added up in series.
+priv struct Eight { sums: [u64; 8], series: u64 }
+
+priv fn Eight.new() -> Eight { Eight { sums: [0; 8], series: 0 } }
+
+/// Weight n of the 16, times its input. The last one adds the turn to `total`.
+priv fn Eight.weigh(mut e: Eight, mut d: Draft, n: u64, x: u64, weight: u64, total: u64) {
+    if n < 8 {
+        e.sums[n] = d.of(.FMul, x, weight)
+        return
+    }
+    let one = e.sums[n - 8]
+    d.put(Inst { op: .Fma, d: one, a: x, b: weight, c: one })
+    e.series = if n == 8 { one } else { d.of(.FAdd, e.series, one) }
+    if n == 15 { d.join(total, e.series) }
+}
+
+/// The sum of the 128 values of a block for each vector, one after the other in FP64. Every lane adds them all up.
+priv fn in_series(mut d: Draft, v: Vec<[u64; 4]>) -> Vec<u64> {
+    let sums = [d.nothing() for _ in 0..v.len()]
+    for lane in 0u64..32 { for r in 0..4 { for t in 0..v.len() { d.join(sums[t], d.with(.Take, v[t][r], lane)) } } }
+    [d.narrowed(s) for s in sums]
+}
+
+/// The FP64 sum over all inputs of each vector, from the sums behind its inputs in the scratch, one after the other. Every
+/// lane loads and adds them all, four a turn.
+priv fn input_sums(mut d: Draft, s: Start, apart: u64, vectors: u64) -> Vec<u64> {
+    let left = d.with(.ShrImm, s.inputs, 7)
+    let turns = d.with(.ShrImm, d.with(.AddImm, left, 3), 2)
+    let places = [d.address(SCRATCH, p) for p in d.repeated(d.with(.ShlImm, s.inputs, 2), apart, vectors)]
+    let numbers = [ZERO, d.fresh(.MovImm, 1), d.fresh(.MovImm, 2), d.fresh(.MovImm, 3)]
+    let sums = [d.nothing() for _ in 0..vectors]
+    d.blocks.push([])
+
+    let turn = d.blocks.len() - 1
+    let four: Vec<u64> = []
+    for p in places {
+        let v = d.value()
+        d.put(Inst { op: .Load128, d: v, a: p })
+        d.put(Inst { op: .AddImmCarry, d: p, a: p, imm: 16 })
+        d.put(Inst { op: .AddHigh, d: p + 1, a: ZERO, b: p + 1 })
+        four.push(v)
+    }
+    // Behind the last sum there is whatever was there before.
+    for n in 1..4 { d.put(Inst { op: .TestGt, a: left, b: numbers[n], p: n }) }
+    for n in 0..4 { for t in 0..vectors { d.join(sums[t], four[t] + n, if n == 0 { ALWAYS } else { n }) } }
+    d.put(Inst { op: .AddImm, d: left, a: left, imm: 0xfffffffc })
+    d.put(Inst { op: .AddImm, d: turns, a: turns, imm: 0xffffffff })
+    d.put(Inst { op: .TestNe, a: turns, b: ZERO, p: 0 })
+    d.leave(Inst { op: .Branch, when: 0, imm: turn })
+    sums
+}
+
+/// What follows the loop: the centre off and the scales on in FP64, then the transform.
+priv fn compat_end(mut d: Draft, k: Shape, s: Start, at: u64, sums: Sums) {
+    let own = row_facts(mut d, at)
+    let inputs = input_sums(mut d, s, sums.apart, sums.vectors)
+    let scaled = std.f64.from_bits(SCALED)
+    let centre = d.number(-real(k.centre.to_u32()).to_f64() * scaled)
+    let unit = d.number(real(k.unit.to_u32()).to_f64() / scaled)
+    let middle = [d.of(.DMul, i, centre) for i in inputs]
+    let v: Vec<[u64; 4]> = Vec.filled(sums.vectors, [0, 0, 0, 0])
+    for r in 0..4 {
+        let scale = d.value()
+        d.put(Inst { op: .Widen, d: scale, b: own.scale + r })
+        for t in 0..sums.vectors {
+            let off = d.of(.DSub, wide_sum(sums.acc, t, r), middle[t])
+            v[t][r] = d.narrowed(d.of(.DMul, d.of(.DMul, off, unit), scale))
+        }
+    }
+    let halves = [within_lane(mut d, x) for x in v]
+    store_rows(mut d, s, own, halves)
+}
+
+/// The first two steps of the transform.
+priv fn within_lane(mut d: Draft, v: [u64; 4]) -> [u64; 4] {
+    let a = d.of(.FAdd, v[0], v[1])
+    let b = d.of(.FSub, v[0], v[1])
+    let c = d.of(.FAdd, v[2], v[3])
+    let e = d.of(.FSub, v[2], v[3])
+    [d.of(.FAdd, a, c), d.of(.FAdd, b, e), d.of(.FSub, a, c), d.of(.FSub, b, e)]
+}
+
+/// The kernel for one vector, or the fused one for two.
+priv fn source(k: Kernel, vectors: u64, order: Order = .Card) -> Draft {
+    match k {
+        .Input => input_source(vectors, order),
+        .Project(code) => project_source(code, vectors, order),
+    }
+}

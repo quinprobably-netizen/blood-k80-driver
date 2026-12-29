@@ -1,0 +1,443 @@
+/// NVML-independent Linux sysfs hwmon sensor reader for a dual-die Tesla K80 (GK210).
+///
+/// Reads ONLY two explicit PCI device directories through `std.sys.Fs`, with optional
+/// containment inside a caller-chosen mock root. Never scans outside those directories,
+/// never defaults to host `/sys`, performs no telemetry authorization, and writes no lease.
+namespace hwmon
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PowerSupport {
+    BothDies,
+    SingleDieOnly,
+    Unsupported,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DieReading {
+    /// Canonical resolved PCI device directory path.
+    pub pci_dir: str
+    /// Verified PCI vendor ID (`0x10de`).
+    pub vendor_id: u16
+    /// Verified PCI device ID (`0x102d`).
+    pub device_id: u16
+    /// Unambiguous hwmon class directory name (e.g. `"hwmon0"`).
+    pub hwmon_chip: str
+    /// Verified hwmon driver name (`"nouveau"`).
+    pub driver_name: str
+    /// Required `temp1_input` in millidegrees Celsius (`1_000 ..= 150_000`).
+    pub temp_millicelsius: u32
+    /// Optional `power1_input` in microwatts (`1_000_000 ..= 300_000_000`).
+    /// `.None` when `power1_input` is absent; never faked as 0.
+    pub power_microwatts: Option<u64>
+    /// Optional `power1_cap` in microwatts, same range. The hwmon ABI allows this file only for a cap that the hardware
+    /// enforces. nouveau in Linux 7.4-rc7 has none.
+    pub power_cap_microwatts: Option<u64>
+}
+
+/// Explicit inventory of what this hwmon reader provides and what NVML safety capabilities
+/// remain missing on Layer 2 (`nouveau` + Linux hwmon).
+@derive(Eq, Show, std.Json)
+pub struct SafetyCapabilities {
+    pub temperature: bool
+    pub power_usage: PowerSupport
+    pub power_cap_enforcement: bool
+    pub ecc_counters: bool
+    pub retired_pages: bool
+    pub clock_telemetry: bool
+    pub throttle_reasons: bool
+    pub compute_process_isolation: bool
+    /// Always `false`: this package is a sensor reader only, not a telemetry authorizer or lease writer.
+    pub telemetry_authorized: bool
+    /// Names of NVML safety capabilities missing from this reading.
+    pub missing_nvml_capabilities: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BoardReport {
+    pub die0: DieReading
+    pub die1: DieReading
+    /// Sum of both dies' `power_microwatts` only when both dies expose valid `power1_input`.
+    pub combined_power_microwatts: Option<u64>
+    pub capabilities: SafetyCapabilities
+}
+
+@derive(Eq, Show)
+pub enum ReadError {
+    InvalidPath { which: str, detail: str },
+    OutsideRoot { which: str, path: str, root: str },
+    NotDirectory { which: str, path: str },
+    NotRegularFile { which: str, path: str },
+    DuplicateDevice { die0: str, die1: str },
+    DuplicateHwmonChip { chip0: str, chip1: str },
+    IoFailure { which: str, path: str, kind: str },
+    FileTooLarge { which: str, path: str, limit: u64 },
+    NonUtf8 { which: str, path: str },
+    InvalidFormat { which: str, path: str, detail: str },
+    UnexpectedVendor { path: str, got: u16, want: u16 },
+    UnexpectedDevice { path: str, got: u16, want: u16 },
+    NoHwmonChip { path: str },
+    AmbiguousHwmonChip { path: str, count: u64 },
+    InvalidHwmonChipName { path: str, name: str },
+    UnexpectedDriver { path: str, got: str, want: str },
+    OutOfRange { which: str, path: str, value: i64, min: i64, max: i64 },
+}
+
+struct ResolvedDir {
+    path: str
+    file_id: Option<std.sys.FileId>
+}
+
+struct ChipResult {
+    reading: DieReading
+    chip_dir: ResolvedDir
+}
+
+/// Reads two explicit PCI device directories (with no root confinement beyond the two dirs).
+pub fn read_board(die0_dir: str, die1_dir: str) -> BoardReport needs { std.sys.Fs } fails { ReadError } {
+    read_board_opt(.None, die0_dir, die1_dir)?
+}
+
+/// Reads two explicit PCI device directories and requires both resolved directories to lie
+/// strictly inside `mock_root`. Relative `die0_dir`/`die1_dir` paths are joined to `mock_root`.
+pub fn read_board_under(mock_root: str, die0_dir: str, die1_dir: str) -> BoardReport
+needs { std.sys.Fs } fails { ReadError } {
+    read_board_opt(.Some(mock_root.clone()), die0_dir, die1_dir)?
+}
+
+struct RootBounds {
+    resolved: str
+    raw_abs: Option<str>
+}
+
+priv fn read_board_opt(mock_root: Option<str>, die0_dir: str, die1_dir: str) -> BoardReport
+needs { std.sys.Fs } fails { ReadError } {
+    let confined_root: Option<RootBounds> = match mock_root {
+        .Some(root) => {
+            let r = resolve_dir("mock_root", root)?
+            let raw_abs: Option<str> = if std.path.is_abs_in(.Posix, root) {
+                .Some(std.path.normalize_in(.Posix, root))
+            } else {
+                .None
+            }
+            .Some(RootBounds { resolved: r.path, raw_abs })
+        }
+        .None => .None
+    }
+    let dir0 = resolve_pci_dir("die0", die0_dir, confined_root)?
+    let dir1 = resolve_pci_dir("die1", die1_dir, confined_root)?
+    if same_dir(dir0, dir1) {
+        fail .DuplicateDevice { die0: dir0.path.clone(), die1: dir1.path.clone() }
+    }
+    let res0 = read_die("die0", dir0.path)?
+    let res1 = read_die("die1", dir1.path)?
+    if same_dir(res0.chip_dir, res1.chip_dir) || res0.reading.hwmon_chip == res1.reading.hwmon_chip {
+        fail .DuplicateHwmonChip { chip0: res0.chip_dir.path.clone(), chip1: res1.chip_dir.path.clone() }
+    }
+    BoardReport.of(res0.reading, res1.reading)
+}
+
+/// Both dies, with their sum and what they lack.
+pub fn BoardReport.of(move die0: DieReading, move die1: DieReading) -> BoardReport {
+    let combined: Option<u64> = match (die0.power_microwatts, die1.power_microwatts) {
+        (.Some(p0), .Some(p1)) => .Some(p0 + p1)
+        _ => .None
+    }
+    let capabilities = build_capabilities(die0, die1)
+    BoardReport { die0, die1, combined_power_microwatts: combined, capabilities }
+}
+
+priv fn build_capabilities(die0: DieReading, die1: DieReading) -> SafetyCapabilities {
+    let support: PowerSupport = match (die0.power_microwatts, die1.power_microwatts) {
+        (.Some(_), .Some(_)) => .BothDies
+        (.None, .None) => .Unsupported
+        _ => .SingleDieOnly
+    }
+    let missing: Vec<str> = []
+    match support {
+        .BothDies => {}
+        .SingleDieOnly => missing.push("power_usage_incomplete_single_die")
+        .Unsupported => missing.push("power_usage")
+    }
+    let capped = die0.power_cap_microwatts is .Some(_) && die1.power_cap_microwatts is .Some(_)
+    if !capped { missing.push("power_cap_enforcement") }
+    missing.push("ecc_counters")
+    missing.push("retired_pages")
+    missing.push("clock_telemetry")
+    missing.push("throttle_reasons")
+    missing.push("compute_process_isolation")
+    SafetyCapabilities {
+        temperature: true
+        power_usage: support
+        power_cap_enforcement: capped
+        ecc_counters: false
+        retired_pages: false
+        clock_telemetry: false
+        throttle_reasons: false
+        compute_process_isolation: false
+        telemetry_authorized: false
+        missing_nvml_capabilities: missing
+    }
+}
+
+priv fn validate_path_text(which: str, path: str) fails { ReadError } {
+    if path.len() == 0 {
+        fail .InvalidPath { which: which.clone(), detail: "path is empty" }
+    }
+    for i in 0..path.len() {
+        if path.byte(i) == 0 {
+            fail .InvalidPath { which: which.clone(), detail: "path contains NUL byte" }
+        }
+    }
+}
+
+priv fn resolve_dir(which: str, path: str) -> ResolvedDir needs { std.sys.Fs } fails { ReadError } {
+    validate_path_text(which, path)?
+    let resolved = std.sys.Fs.resolve(path) catch {
+        err => fail io_err(which, path, err)
+    }
+    let st = std.sys.Fs.stat(resolved) catch {
+        err => fail io_err(which, resolved, err)
+    }
+    if st.kind != .Dir {
+        fail .NotDirectory { which: which.clone(), path: resolved }
+    }
+    ResolvedDir { path: resolved, file_id: st.file_id() }
+}
+
+priv fn resolve_pci_dir(which: str, raw_dir: str, confined_root: Option<RootBounds>) -> ResolvedDir
+needs { std.sys.Fs } fails { ReadError } {
+    validate_path_text(which, raw_dir)?
+    let candidate = match confined_root {
+        .Some(bounds) => {
+            let joined = if std.path.is_abs_in(.Posix, raw_dir) {
+                raw_dir.clone()
+            } else {
+                std.path.join_in(.Posix, bounds.resolved, raw_dir)
+            }
+            let norm = std.path.normalize_in(.Posix, joined)
+            let under_resolved = std.path.is_under_in(.Posix, norm, bounds.resolved)
+            let under_raw = match bounds.raw_abs {
+                .Some(raw_root) => std.path.is_under_in(.Posix, norm, raw_root)
+                .None => false
+            }
+            if !under_resolved && !under_raw {
+                fail .OutsideRoot { which: which.clone(), path: norm, root: bounds.resolved.clone() }
+            }
+            norm
+        }
+        .None => raw_dir.clone()
+    }
+    let resolved = resolve_dir(which, candidate)?
+    if confined_root is .Some(bounds) {
+        if !std.path.is_under_in(.Posix, resolved.path, bounds.resolved) {
+            fail .OutsideRoot { which: which.clone(), path: resolved.path, root: bounds.resolved.clone() }
+        }
+    }
+    resolved
+}
+
+priv fn same_dir(a: ResolvedDir, b: ResolvedDir) -> bool {
+    if a.path == b.path { return true }
+    if a.file_id is .Some(id0) && b.file_id is .Some(id1) {
+        return id0 == id1
+    }
+    false
+}
+
+priv fn read_die(label: str, pci_dir: str) -> ChipResult needs { std.sys.Fs } fails { ReadError } {
+    let vendor_path = std.path.join_in(.Posix, pci_dir, "vendor")
+    let vendor_raw = read_regular_sysfs("$label.vendor", vendor_path)?
+    let vendor_id = map_parse("$label.vendor", vendor_path, try parse_pci_id(vendor_raw))?
+    if vendor_id != PCI_VENDOR_NVIDIA {
+        fail .UnexpectedVendor { path: vendor_path, got: vendor_id, want: PCI_VENDOR_NVIDIA }
+    }
+
+    let device_path = std.path.join_in(.Posix, pci_dir, "device")
+    let device_raw = read_regular_sysfs("$label.device", device_path)?
+    let device_id = map_parse("$label.device", device_path, try parse_pci_id(device_raw))?
+    if device_id != PCI_DEVICE_K80 {
+        fail .UnexpectedDevice { path: device_path, got: device_id, want: PCI_DEVICE_K80 }
+    }
+
+    let (chip_name, chip_dir) = find_unambiguous_hwmon(label, pci_dir)?
+
+    let name_path = std.path.join_in(.Posix, chip_dir.path, "name")
+    let name_raw = read_regular_sysfs("$label.hwmon.name", name_path)?
+    let driver_name = map_parse("$label.hwmon.name", name_path, try parse_hwmon_name(name_raw))?
+    if driver_name != HWMON_DRIVER_NAME {
+        fail .UnexpectedDriver { path: name_path, got: driver_name, want: HWMON_DRIVER_NAME }
+    }
+
+    let temp_path = std.path.join_in(.Posix, chip_dir.path, "temp1_input")
+    let temp_raw = read_regular_sysfs("$label.temp1_input", temp_path)?
+    let temp_mc = map_parse("$label.temp1_input", temp_path, try parse_temp_millicelsius(temp_raw))?
+
+    let power_uw = read_optional_power(label, chip_dir.path, "power1_input")?
+    let cap_uw = read_optional_power(label, chip_dir.path, "power1_cap")?
+
+    ChipResult {
+        reading: DieReading {
+            pci_dir: pci_dir.clone()
+            vendor_id
+            device_id
+            hwmon_chip: chip_name
+            driver_name
+            temp_millicelsius: temp_mc
+            power_microwatts: power_uw
+            power_cap_microwatts: cap_uw
+        }
+        chip_dir
+    }
+}
+
+priv fn find_unambiguous_hwmon(label: str, pci_dir: str) -> (str, ResolvedDir)
+needs { std.sys.Fs } fails { ReadError } {
+    let hwmon_parent = std.path.join_in(.Posix, pci_dir, "hwmon")
+    let parent_st = std.sys.Fs.lstat(hwmon_parent) catch {
+        err => fail io_err("$label.hwmon", hwmon_parent, err)
+    }
+    if parent_st.kind != .Dir {
+        fail .NotDirectory { which: "$label.hwmon", path: hwmon_parent }
+    }
+    let listing = std.sys.Fs.list_lossless(hwmon_parent) catch {
+        err => fail io_err("$label.hwmon", hwmon_parent, err)
+    }
+    if listing.invalid.len() > 0 {
+        fail .InvalidHwmonChipName { path: hwmon_parent, name: "<non-utf8>" }
+    }
+    if listing.entries.len() == 0 {
+        fail .NoHwmonChip { path: hwmon_parent }
+    }
+    if listing.entries.len() > 1 {
+        fail .AmbiguousHwmonChip { path: hwmon_parent, count: listing.entries.len() }
+    }
+    let entry_name = listing.entries[0].name.clone()
+    let _chip_id = parse_hwmon_chip_id(entry_name) catch {
+        _ => fail .InvalidHwmonChipName { path: hwmon_parent, name: entry_name }
+    }
+    let chip_path = std.path.join_in(.Posix, hwmon_parent, entry_name)
+    let chip_st = std.sys.Fs.lstat(chip_path) catch {
+        err => fail io_err("$label.hwmon_chip", chip_path, err)
+    }
+    if chip_st.kind != .Dir {
+        fail .NotDirectory { which: "$label.hwmon_chip", path: chip_path }
+    }
+    (entry_name, ResolvedDir { path: chip_path, file_id: chip_st.file_id() })
+}
+
+priv fn read_optional_power(label: str, chip_dir: str, file: str) -> Option<u64>
+needs { std.sys.Fs } fails { ReadError } {
+    let power_path = std.path.join_in(.Posix, chip_dir, file)
+    let probed = try std.sys.Fs.lstat(power_path)
+    match probed {
+        .Err(err) => {
+            if err.kind == .NotFound { return .None }
+            fail io_err("$label.$file", power_path, err)
+        }
+        .Ok(st) => {
+            if st.kind != .File {
+                fail .NotRegularFile { which: "$label.$file", path: power_path }
+            }
+            let raw = read_regular_sysfs("$label.$file", power_path)?
+            let uw = map_parse("$label.$file", power_path, try parse_power_microwatts(raw))?
+            .Some(uw)
+        }
+    }
+}
+
+/// Reads a single regular sysfs attribute without following a symlink at the final component,
+/// rejecting non-regular entries, reads larger than `MAX_SYSFS_BYTES`, and non-UTF-8 content.
+priv fn read_regular_sysfs(which: str, path: str) -> str needs { std.sys.Fs } fails { ReadError } {
+    let lst = std.sys.Fs.lstat(path) catch {
+        err => fail io_err(which, path, err)
+    }
+    if lst.kind != .File {
+        fail .NotRegularFile { which: which.clone(), path: path.clone() }
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        err => fail io_err(which, path, err)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        err => fail io_err(which, path, err)
+    }
+    if st.kind != .File {
+        fail .NotRegularFile { which: which.clone(), path: path.clone() }
+    }
+    let buf = std.bytes.Bytes.with_capacity(64)
+    loop {
+        let want = (MAX_SYSFS_BYTES + 1) - buf.len()
+        let got = std.sys.Fs.read_some_max(fd, mut buf, want) catch {
+            err => fail io_err(which, path, err)
+        }
+        if buf.len() > MAX_SYSFS_BYTES {
+            fail .FileTooLarge { which: which.clone(), path: path.clone(), limit: MAX_SYSFS_BYTES }
+        }
+        if got == 0 { break }
+    }
+    buf.to_str() catch {
+        std.Malformed { .. } => fail .NonUtf8 { which: which.clone(), path: path.clone() }
+    }
+}
+
+priv fn map_parse<T>(which: str, path: str, move res: Result<T, ParseError>) -> T fails { ReadError } {
+    match res {
+        .Ok(v) => v
+        .Err(err) => match err {
+            .Empty => fail .InvalidFormat { which: which.clone(), path: path.clone(), detail: "empty file" }
+            .MissingNewline => fail .InvalidFormat { which: which.clone(), path: path.clone(), detail: "missing trailing newline" }
+            .Malformed { detail } => fail .InvalidFormat { which: which.clone(), path: path.clone(), detail: detail.clone() }
+            .OutOfRange { value, min, max } => fail .OutOfRange { which: which.clone(), path: path.clone(), value, min, max }
+        }
+    }
+}
+
+priv fn io_err(which: str, path: str, err: std.sys.IoError) -> ReadError {
+    .IoFailure { which: which.clone(), path: path.clone(), kind: io_kind_name(err.kind) }
+}
+
+priv fn io_kind_name(k: std.sys.IoKind) -> str {
+    match k {
+        .NotFound => "not_found"
+        .Denied => "denied"
+        .Exists => "exists"
+        .NotDir => "not_dir"
+        .IsDir => "is_dir"
+        .Invalid => "invalid"
+        .Other { code } => "os_error_$code"
+        .NotEmpty => "not_empty"
+        .TimedOut => "timed_out"
+        .BrokenPipe => "broken_pipe"
+        .UnexpectedEof => "unexpected_eof"
+        .WouldBlock => "would_block"
+    }
+}
+
+/// Formats a `ReadError` into a single human-readable diagnostic line.
+pub fn ReadError.describe(err: ReadError) -> str {
+    match err {
+        .InvalidPath { which, detail } => "$which: invalid path: $detail"
+        .OutsideRoot { which, path, root } => "$which: resolved path '$path' escapes root '$root'"
+        .NotDirectory { which, path } => "$which: '$path' is not a directory"
+        .NotRegularFile { which, path } => "$which: '$path' is not a regular file"
+        .DuplicateDevice { die0, die1 } => "duplicate PCI device directories: '$die0' and '$die1'"
+        .DuplicateHwmonChip { chip0, chip1 } => "duplicate hwmon chip directories: '$chip0' and '$chip1'"
+        .IoFailure { which, path, kind } => "$which: failed to read '$path' ($kind)"
+        .FileTooLarge { which, path, limit } => "$which: '$path' exceeds $limit bytes"
+        .NonUtf8 { which, path } => "$which: '$path' is not valid UTF-8"
+        .InvalidFormat { which, path, detail } => "$which: malformed '$path': $detail"
+        .UnexpectedVendor { path, got, want } => "unexpected PCI vendor in '$path': got 0x${hex4(got)}, want 0x${hex4(want)}"
+        .UnexpectedDevice { path, got, want } => "unexpected PCI device in '$path': got 0x${hex4(got)}, want 0x${hex4(want)}"
+        .NoHwmonChip { path } => "no hwmon chip directory found under '$path'"
+        .AmbiguousHwmonChip { path, count } => "ambiguous hwmon directory '$path': expected 1 chip, found $count"
+        .InvalidHwmonChipName { path, name } => "invalid hwmon chip name '$name' under '$path'"
+        .UnexpectedDriver { path, got, want } => "unexpected hwmon driver in '$path': got '$got', want '$want'"
+        .OutOfRange { which, path, value, min, max } => "$which: value $value in '$path' outside valid range [$min, $max]"
+    }
+}
+
+priv fn hex4(v: u16) -> str {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_hex(v.to_u64(), 4, .Lower)
+    b.to_str() ?? "????"
+}

@@ -1,0 +1,34 @@
+namespace supervisor
+
+const BOOT: str = "6,1,0,-;NVRM: loading NVIDIA UNIX x86_64 Kernel Module  470.256.02\n6,2,9,-;pcieport 0000:00:01.0: AER: enabled with IRQ 30\n"
+
+priv fn error_in(text: str) -> bool { first_error(std.bytes.of_str(text)) is .Some(_) }
+
+test "kernel log lines" {
+    assert !error_in(BOOT)
+    assert error_in("4,3,9,-;NVRM: Xid (PCI:0000:03:00): 79, GPU has fallen off the bus.\n")
+    assert error_in("4,3,9,-;pcieport 0000:02:08.0: AER: Corrected error received: 0000:03:00.0\n")
+    assert error_in("${BOOT}4,3,9,-;pcieport: AER: Uncorrected (Fatal) ERROR")
+    assert !error_in("6,1,0,-;AER: enabled\n6,1,0,-;some other error\n")
+}
+
+test "a message cut in two is found in the overlap" {
+    let line = "4,3,9,-;NVRM: Xid (PCI:0000:03:00): 79"
+    assert !error_in(line[0..14])
+    assert error_in("${line[0..14]}${line[14..]}")
+    assert line.len() < OVERLAP
+}
+
+test "PCIe error totals" {
+    assert (clean_totals("f", "RxErr 0\nBadTLP 0\nTOTAL_ERR_COR 0\n")?) == 1
+    assert (clean_totals("f", "RxErr 0\n")?) == 0
+    assert (try clean_totals("f", "RxErr 1\nTOTAL_ERR_COR 1\n")) is .Err(_)
+    assert (try clean_totals("f", "TOTAL_ERR_COR 10\n")) is .Err(_)
+}
+
+test "free memory" {
+    assert enough_memory(available_kib("MemTotal:       16000000 kB\nMemAvailable:    1500001 kB\n")?)
+    assert !enough_memory(available_kib("MemTotal:       16000000 kB\nMemAvailable:    1500000 kB\n")?)
+    assert (try available_kib("MemTotal:       16000000 kB\n")) is .Err(_)
+    assert (try available_kib("MemAvailable:\n")) is .Err(_)
+}

@@ -1,0 +1,216 @@
+/// The pace controller, ported statement by statement from `pace()` in fitq-pace-v2/sensors.py.
+/// sense/check.py replays the same readings through both and compares every pace and every state bit.
+///
+/// The pace is the percentage of 63 / 66 W reference power above idle that the worker may use. It runs
+/// every 0.5 s. `previous` is the pace now in force, the result is the next one.
+namespace supervisor
+
+/// Milliwatts to hold each die at.
+@derive(Copy, Eq, Show)
+pub struct Targets {
+    pub die0: i64 = 92000
+    pub die1: i64 = 105000
+}
+
+/// A +1% probe above the idle cap, kept until it is known whether power followed.
+@derive(Copy, Eq, Show)
+pub struct Probe {
+    pub step: i64
+    pub pace: i64
+    pub e0: f64
+    pub e1: f64
+    /// Power didn't follow: the pace stays at `pace` until a die moves by 2 W.
+    pub locked: bool
+}
+
+/// What one tick leaves for the next. `PaceState.new()` is the first tick.
+@derive(Eq, Show)
+pub struct PaceState {
+    /// False until the first tick has stored readings.
+    pub seeded: bool
+    /// Smoothed milliwatts of each die.
+    pub e0: f64
+    pub e1: f64
+    pub idle: bool
+    pub step: i64
+    /// Ticks left in which a power cut waits for its effect.
+    pub hold: i64
+    /// Ticks left after waking from idle in which the pace doesn't rise.
+    pub up_hold: i64
+    /// The pace that heat allows. `.None` until something set it.
+    pub heat: Option<i64>
+    pub probe: Option<Probe>
+}
+
+pub fn PaceState.new() -> PaceState {
+    PaceState {
+        seeded: false, e0: 0.0, e1: 0.0, idle: false, step: 0, hold: 0, up_hold: 0, heat: .None, probe: .None
+    }
+}
+
+priv fn least(a: i64, b: i64) -> i64 { if b < a { b } else { a } }
+priv fn most(a: i64, b: i64) -> i64 { if b > a { b } else { a } }
+priv fn higher(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+priv fn lower(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+
+/// Python's `int(x // 1000.0)` for a positive `x`. Rounding can't lift the quotient to the next integer: the
+/// f64 below 1000k is at least 512 / 1000 of k's own step away from k, which is more than half of it.
+priv fn thousands(x: f64) -> i64 { (x / 1000.0).to_i64() }
+
+pub fn pace(x: Reading, y: Reading, previous: i64, mut s: PaceState, t: Targets) -> i64 {
+    let temp = most(x.celsius.to_i64(), y.celsius.to_i64())
+    let p0 = x.milliwatts.to_i64()
+    let p1 = y.milliwatts.to_i64()
+    let sum = p0 + p1
+    let f0 = p0.to_f64()
+    let f1 = p1.to_f64()
+    let t0 = t.die0.to_f64()
+    let t1 = t.die1.to_f64()
+    let idle = p0 < 63000 && p1 < 76500
+
+    // The standby cap, the most the dies can use if the power model is 10% low, the hold band below
+    // the targets, and where the pace halves.
+    let standby = lower((t.die0 - 59500).to_f64() / 630.0, (t.die1 - 73000).to_f64() / 660.0)
+    let idle_cap = least(44, most(35, (standby / 1.10).to_i64()))
+    let reach = lower((t.die0 - 57000).to_f64() / 630.0, (t.die1 - 71000).to_f64() / 660.0)
+    let max_pace = least(100, most(idle_cap, (reach / 0.90).to_i64()))
+    let t_sum = least(t.die0 + t.die1, 200000)
+    let band0 = t0 - 2000.0
+    let band1 = t1 - 2000.0
+    let band_sum = t_sum.to_f64() - 4000.0
+    let halve0 = least(94500, t.die0 + 4500)
+    let halve1 = least(108500, t.die1 + 4500)
+    let halve_sum = least(202000, t_sum + 8000)
+    let raw0 = least(halve0 - 500, t.die0 + 3000)
+    let raw1 = least(halve1 - 500, t.die1 + 3000)
+    let raw_sum = least(halve_sum - 1000, t_sum + 6000)
+
+    // 1. Halve on the raw readings. No filter and no settling time may delay this.
+    if temp >= 68 || p0 > halve0 || p1 > halve1 || sum > halve_sum {
+        let next = most(5, previous / 2)
+        s.seeded = true
+        s.e0 = f0
+        s.e1 = f1
+        s.idle = idle
+        s.step += 1
+        s.hold = 0
+        s.up_hold = 0
+        s.probe = .None
+        if temp >= 68 { s.heat = .Some(least(s.heat ?? max_pace, next)) }
+        return next
+    }
+
+    // `hold` and `probe` here are this tick's view. Clearing them doesn't clear the stored ones.
+    let step = s.step
+    let hold = s.hold
+    let up_hold = s.up_hold
+    let heat = least(max_pace, s.heat ?? max_pace)
+    let probe = s.probe
+    let e0 = f0
+    let e1 = f1
+    let woke = s.idle && !idle
+    if !s.seeded || woke {
+        hold = 0
+        probe = .None
+        // The sensor lags by 115 ms, so wait 1 s after waking before the pace rises.
+        if woke { up_hold = 2 }
+    } else {
+        e0 = s.e0 + (if p0 > t.die0 { 0.30 } else { 0.10 }) * (f0 - s.e0)
+        e1 = s.e1 + (if p1 > t.die1 { 0.30 } else { 0.10 }) * (f1 - s.e1)
+        if p0 > t.die0 && s.e0 < t0 - 6000.0 {
+            e0 = f0
+            hold = 0
+        }
+        if p1 > t.die1 && s.e1 < t1 - 6000.0 {
+            e1 = f1
+            hold = 0
+        }
+    }
+    if temp <= 63 {
+        heat = max_pace
+    } else if temp == 64 && step % 4 == 0 {
+        heat = least(max_pace, heat + 1)
+    }
+    s.seeded = true
+    s.e0 = e0
+    s.e1 = e1
+    s.idle = idle
+    s.step = step + 1
+    s.heat = .Some(heat)
+    if hold > 0 { s.hold = hold - 1 }
+    if up_hold > 0 { s.up_hold = up_hold - 1 }
+
+    // 2. Idle: never above the standby cap, so any work can start. Heat still cuts from 66 C.
+    if idle {
+        s.hold = 0
+        s.up_hold = 0
+        s.probe = .None
+        if previous > idle_cap { return idle_cap }
+        if temp >= 66 {
+            if step % 4 != 0 { return previous }
+            let next = most(5, previous - (if temp >= 67 { 2 } else { 1 }))
+            s.heat = .Some(least(heat, next))
+            return next
+        }
+        let cap = least(idle_cap, heat)
+        if previous >= cap { return previous }
+        if temp >= 64 && step % 4 != 0 { return previous }
+        return least(cap, previous + (if temp <= 63 { 2 } else { 1 }))
+    }
+
+    // 3. Heat cuts from 66 C, no faster than the heatsink can answer.
+    let cut_heat: i64 = 0
+    if temp == 66 && step % 8 == 0 {
+        cut_heat = 1
+    } else if temp >= 67 && step % 2 == 0 {
+        cut_heat = 2
+    }
+
+    // 4. Power cuts in proportion to the smoothed excess, and at once on a raw reading near halving.
+    let over = higher(higher(0.0, e0 - t0), higher(e1 - t1, (e0 + e1 - t_sum.to_f64()) * 0.5))
+    let spike = higher(higher(0.0, f0 - raw0.to_f64()), higher(f1 - raw1.to_f64(), (sum - raw_sum).to_f64() * 0.5))
+    let cut_power: i64 = 0
+    if over > 0.0 && hold == 0 { cut_power = least(10, most(1, thousands(over * 1.5 + 999.0))) }
+    if spike > 0.0 { cut_power = most(cut_power, least(10, most(2, thousands(spike * 2.0 + 999.0)))) }
+    if cut_power > 0 || cut_heat > 0 {
+        let next = most(5, least(max_pace, previous - most(cut_power, cut_heat)))
+        if cut_power > 0 { s.hold = 5 }
+        if cut_heat > 0 { s.heat = .Some(least(heat, next)) }
+        s.probe = .None
+        return next
+    }
+
+    // 5. Hold in the 2 W band below the targets, at 66 C, and while an earlier change settles.
+    if previous > max_pace { return max_pace }
+    if temp >= 66 || e0 >= band0 || e1 >= band1 || e0 + e1 >= band_sum
+        || p0 >= t.die0 || p1 >= t.die1 || sum >= t_sum || hold > 0 || up_hold > 0 {
+        return previous
+    }
+
+    // 6. Above the standby cap, a +1% step has 3 s to raise power by 0.35 W. If it doesn't, the work
+    //    can't use more, and a higher pace would only be a surprise for the next heavy layer.
+    if previous >= idle_cap {
+        if probe is .Some(p) {
+            if (e0 - p.e0).abs() > 2000.0 || (e1 - p.e1).abs() > 2000.0 {
+                probe = .None
+            } else if p.locked {
+                return previous
+            } else if step - p.step >= 6 {
+                if e0 - p.e0 < 350.0 && e1 - p.e1 < 350.0 {
+                    s.probe = .Some(Probe { step, pace: p.pace, e0, e1, locked: true })
+                    return p.pace
+                }
+                probe = .None
+            } else if previous >= p.pace + 1 {
+                return previous
+            }
+        }
+        if probe is .None { s.probe = .Some(Probe { step, pace: previous, e0, e1, locked: false }) }
+    }
+
+    // 7. Rise by 1 near the band, above the standby cap or at 64 C and up, else by 2.
+    if previous >= heat { return previous }
+    if temp >= 64 { return if step % 4 != 0 { previous } else { least(heat, previous + 1) } }
+    let margin = lower(band0 - higher(e0, f0), band1 - higher(e1, f1)) / 1000.0
+    least(heat, previous + (if margin < 3.5 || previous >= idle_cap { 1 } else { 2 }))
+}

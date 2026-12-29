@@ -1,0 +1,8 @@
+namespace buffers
+
+/// A view of a bound GEM allocation. The bank owns its lifetime.
+@derive(Copy, Eq)
+pub struct Mapping {
+    pub buffer: queue.Buffer
+    pub at: u64
+}

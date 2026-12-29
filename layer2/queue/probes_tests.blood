@@ -1,0 +1,197 @@
+namespace queue
+
+// The five probes of review-queue-v1, against the repaired session. There, 1 and 2 published wrong output, 3 was refused, and 4
+// lost a buffer. The mock itself now maps as nouveau does, so probe 2 needs no kernel of its own.
+
+/// All that a run needs beside the mock.
+priv fn all_calls(launches: u64) -> Vec<str> fails { Stopped } {
+    let m = mock(submission.Card {})
+    defer done(move m)
+    let host = submission.Host.new()
+    let s = Session.new(1000)
+    provide { Kernel.Pretended(m) } {
+        s.open(mut host, 0, 1)?
+        for _ in 0..launches { let _ = s.run(mut host, wanted("dequant", 257))? }
+    }
+    let calls: Vec<str> = []
+    m.with { mut k => calls = k.calls.clone() }
+    calls
+}
+
+/// The numbers of all calls with this name, from the call `from` on.
+priv fn numbers(calls: Vec<str>, from: u64, name: str) -> Vec<u64> { [i for i in from..calls.len() if calls[i] == name] }
+
+// The unmap of Q in the first launch and the map of Q in the second say yes and do nothing. The card must not find the first
+// launch's input where the second one's should be.
+test "review 1: hollow unmap, then hollow map" {
+    let one = all_calls(1)?
+    let two = all_calls(2)?
+    // Nine maps, then nine unmaps, in the order of `Blocks.all`. Q is the fourth.
+    let unmap_q = numbers(one, 0, "drm_nouveau_vm_bind")[9 + 3]
+    let map_q = numbers(two, one.len(), "drm_nouveau_vm_bind")[3]
+    let m = mock(submission.Card {})
+    defer done(move m)
+    m.with { mut k => k.faults = [Fault { at: unmap_q, how: .Hollow }, Fault { at: map_q, how: .Hollow }] }
+    let host = submission.Host.new()
+    let s = Session.new(1000)
+    let first = wanted("dequant", 257)
+    let want = submission.expected("dequant", first)
+    let second = wanted("dequant", 257)
+    second.q = [0 for _ in 0..257]
+    provide { Kernel.Pretended(m) } {
+        s.open(mut host, 0, 1)?
+        assert s.run(mut host, move first)?.bytes == want
+        // The card runs into an address that leads nowhere, and the kernel ends the channel.
+        assert (try s.run(mut host, move second)) is .Err(Stopped.GivenUp)
+    }
+    m.with { mut k => assert k.hazards.len() == 0 && k.log.len() == 1 && k.log[0].starts_with("channel killed: fault") }
+    assert host.jobs[1].phase is .Quarantined(_)
+}
+
+// The commands get two pages for one, and by the request's addresses the second would be Q's.
+test "review 2: a buffer that the kernel made larger" {
+    let m = mock(submission.Card {})
+    defer done(move m)
+    m.with { mut k => k.grow = .Some((7, 0x1000)) }
+    let r = wanted("dequant", 257)
+    r.blocks.commands = submission.Block { at: 0x100000000, ..r.blocks.commands }
+    r.blocks.q = submission.Block { at: 0x100001000, ..r.blocks.q }
+    let want = submission.expected("dequant", r)
+    let got = provide { Kernel.Pretended(m) } { once(move r)? }
+    assert got.bytes == want
+    m.with { mut k => assert k.hazards.len() == 0 && k.log.len() == 0 && taken(k) == 0 }
+}
+
+// The same for every buffer, by one page, by a large one and by more than the gap between two.
+test "any buffer larger than asked for" {
+    for role in 0u64..9 {
+        for more in [0x1000u64, 0x20000, 0x60000] {
+            let m = mock(submission.Card {})
+            defer done(move m)
+            m.with { mut k => k.grow = .Some((role, more)) }
+            let host = submission.Host.new()
+            let s = Session.new(1000)
+            provide { Kernel.Pretended(m) } {
+                s.open(mut host, 0, 1)?
+                for kernel in ["dequant", "unsigned_offset"] {
+                    let r = wanted(kernel, 257)
+                    let want = submission.expected(kernel, r)
+                    assert s.run(mut host, move r)?.bytes == want
+                }
+                s.close(mut host)?
+            }
+            // The host was told the real size, and nothing lies within it.
+            let blocks = host.jobs[0].plan.blocks.all()
+            let (_, large) = blocks[role]
+            assert large.bytes > more
+            for i in 0u64..9 {
+                let (_, b) = blocks[i]
+                assert i == role || b.at + b.bytes <= large.at || large.at + large.bytes <= b.at
+            }
+            m.with { mut k => assert k.log.len() == 0 && taken(k) == 0 }
+        }
+    }
+}
+
+// Two dies are two kernels here, with the same handles in both. The first one's memory is lost, and the host knows its names.
+test "review 3: two dies on one host" {
+    let push = numbers(all_calls(1)?, 0, "drm_nouveau_exec")[0]
+    let first = mock(submission.Card {})
+    defer done(move first)
+    let second = mock(submission.Card {})
+    defer done(move second)
+    first.with { mut k => k.faults = [Fault { at: push, how: .Delay(200) }] }
+    let host = submission.Host.new()
+    let a = Session.new(1000)
+    provide { Kernel.Pretended(first) } {
+        a.open(mut host, 0, 1)?
+        assert (try a.run(mut host, wanted("dequant", 257))) is .Err(Stopped.At(.Push, .Silent))
+    }
+    for (die, context) in [(1u64, 1u64), (0, 1), (1, 1)] {
+        let b = Session.new(1000)
+        let r = wanted("dequant", 257)
+        let want = submission.expected("dequant", r)
+        provide { Kernel.Pretended(second) } {
+            b.open(mut host, die, context)?
+            assert b.run(mut host, move r)?.bytes == want
+            b.close(mut host)?
+        }
+    }
+    // 4 launches of nine buffers, and no name twice.
+    let names: Vec<u64> = []
+    for j in host.jobs {
+        for (_, b) in j.plan.blocks.all() {
+            assert !names.contains(b.backing)
+            names.push(b.backing)
+        }
+    }
+    assert names.len() == 36
+}
+
+// One page for the fence would fit below the kernel's own range, the 33 that it gets do not. It was not mapped, so it is not
+// unmapped, and every buffer goes back.
+test "review 4: no room for what the kernel added" {
+    let m = mock(submission.Card {})
+    defer done(move m)
+    m.with { mut k => k.grow = .Some((8, STEP)) }
+    let host = submission.Host.new()
+    let s = Session.new(1000)
+    provide { Kernel.Pretended(m) } {
+        s.open(mut host, 0, 1)?
+        // Seven of the eight before it take two steps each, the stack takes one for each of 13 units and one behind.
+        s.next = KERNEL_AT - STEP - (7 * 2 + 14) * STEP
+        let got = try s.run(mut host, wanted("dequant", 257))
+        assert got is .Err(Stopped.NoAddresses(role)) && role == .Fence
+    }
+    m.with { mut k =>
+        assert numbers(k.calls, 0, "drm_nouveau_gem_new").len() == 9 && numbers(k.calls, 0, "drm_gem_close").len() == 9
+        assert numbers(k.calls, 0, "drm_nouveau_vm_bind").len() == 16 && taken(k) == 0 && mappings_left(k) == 0 && k.log.len() == 0
+    }
+    assert s.lost.len() == 0 && host.jobs.len() == 0 && host.attached.len() == 0
+}
+
+// The first EXEC happens long after nobody waits for it, while a slow second launch runs in a session of its own.
+test "review 5: late work beside a slow launch" {
+    let calls = all_calls(1)?
+    let push = numbers(calls, 0, "drm_nouveau_exec")[0]
+    for late in [1u64, 25, 60] {
+        let m = mock(submission.Card {})
+        defer done(move m)
+        m.with { mut k => k.faults = [Fault { at: push, how: .Delay(late) }] }
+        let host = submission.Host.new()
+        let a = Session.new(1000)
+        let b = Session.new(1000)
+        let r = wanted("unsigned_offset", 257)
+        let want = submission.expected("unsigned_offset", r)
+        provide { Kernel.Pretended(m) } {
+            a.open(mut host, 0, 1)?
+            assert (try a.run(mut host, wanted("dequant", 257))) is .Err(Stopped.At(.Push, .Silent))
+            m.with { mut k => k.faults = [Fault { at: k.calls.len() + push, how: .Slow(15) }, Fault { at: k.calls.len() + push + 1, how: .Slow(15) }] }
+            b.open(mut host, 0, 2)?
+            assert b.run(mut host, move r)?.bytes == want
+            b.close(mut host)?
+            for _ in 0..600 { Kernel.sleep() }
+        }
+        m.with { mut k => assert k.hazards.len() == 0 && k.races.len() == 0 && k.log.len() == 0 && mappings_left(k) == 9 }
+    }
+}
+
+// Addresses run out in the end. Until then every launch is as good as the first.
+test "a session comes to its end" {
+    let m = mock(submission.Card {})
+    defer done(move m)
+    let host = submission.Host.new()
+    let s = Session.new(1000)
+    provide { Kernel.Pretended(m) } {
+        s.open(mut host, 0, 1)?
+        // Room for three launches: eight blocks of two steps, and the stack's 14.
+        s.next = KERNEL_AT - 3 * 30 * STEP
+        for _ in 0..3 { let _ = s.run(mut host, wanted("dequant", 33))? }
+        assert (try s.run(mut host, wanted("dequant", 33))) is .Err(Stopped.NoAddresses(.Code))
+        let next = Session.new(1000)
+        next.open(mut host, 0, 1)?
+        let _ = next.run(mut host, wanted("dequant", 33))?
+        next.close(mut host)?
+    }
+    m.with { mut k => assert taken(k) == 0 && k.log.len() == 0 }
+}

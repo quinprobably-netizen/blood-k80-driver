@@ -1,0 +1,60 @@
+namespace decode
+
+// Feasibility probe for an edit at a saved token boundary. No new command or
+// file format. A single worker owns the prefix throughout. To isolate what
+// must be saved, three controls deliberately carry old suffix state across
+// the edit. The fixture has recurrent layers and sparse indexed attention.
+test "editing a suffix needs both recurrent arrays beside the saved attention rows" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let edited: Vec<u32> = [i.to_u32() for i in 50..65]
+    let cut = edited.len()
+    edited.append_copy([114, 120, 121])
+    provide { Projector.Scalar(w) } {
+        let fresh = Session.new(m, 0)
+        fresh.feed(m, w, edited, true)?
+        let prefix = Session.new(m, 0)
+        prefix.feed(m, w, edited.view_of()[..cut], false)?
+        for (state, filter) in [(false, false), (false, true), (true, false), (true, true)] {
+            let s = prefix.clone()
+            let old = replace_tail(mut s, m, w, state, filter)?
+            assert bits(old) != bits(fresh.scores)
+            if state && filter { assert same(s, fresh) } else { assert bits(s.scores) != bits(fresh.scores) }
+        }
+    }
+}
+
+// Work on a disposable session. The separate check-kv test uses the serving commands.
+// Return the superseded scores so the test can tell the branches apart.
+priv fn replace_tail(mut s: Session, m: Model, w: Weights, state: bool, filter: bool) -> Vec<f32>
+    needs { Projector } fails { Error } {
+    let cut = s.cache.past
+    let (tail, scores) = forward(m, w, s.cache, [65, 120, 121], true)?
+
+    // Only after the forward pass succeeded. Commit replaces the
+    // recurrent arrays, so move the old ones out before it does.
+    // The prefix rows stay in the live attention tables.
+    let mark: Vec<History> = []
+    for h in mut s.cache.layers {
+        let saved = History.new()
+        saved.state = std.mem.take(mut h.state)
+        saved.filter = std.mem.take(mut h.filter)
+        mark.push(move saved)
+    }
+    s.cache.commit(move tail)
+    assert s.cache.past == cut + 3
+
+    // The old and new suffixes have the same length. An end
+    // position alone cannot tell the two histories apart.
+    for i in 0..mark.len() {
+        if state { s.cache.layers[i].state = std.mem.take(mut mark[i].state) }
+        if filter { s.cache.layers[i].filter = std.mem.take(mut mark[i].filter) }
+        s.cache.layers[i].keys.truncate(cut * m.plan.config.head)
+        s.cache.layers[i].values.truncate(cut * m.plan.config.head)
+        s.cache.layers[i].index.truncate(cut * m.plan.config.index_head)
+    }
+    s.cache.past = cut
+    s.scores = []
+    s.feed(m, w, [114, 120, 121], true)?
+    scores
+}

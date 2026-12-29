@@ -1,0 +1,343 @@
+/// FITQ 2.0 version 4 in-place stream word reorder and inverse for sm_37.
+///
+/// Stored (v1-v3) streams are input-major: `u32[n_in/16][n_out/16][TILE_WORDS[code]]`.
+/// Version 4 reorders words in place so GPU warps issue 16-byte (`uint4`) loads:
+/// - `fq2` (2), `fq4` (4), `fq6` (8): unchanged (no-op)
+/// - `fq2p5` (3), `fq4p5` (5), `fq5` (6): in place, 1 tile at a time (20, 36, 40 words)
+/// - `fq1p5` (0), `fq1p75` (1), `fq5p5` (7): in place, 8-tile slabs (96, 112, 352 words)
+///
+/// Exact parity with `grouped/fitq_projection.h::fitq_reorder` and `fitq_reorder_inverse`.
+namespace k80
+
+priv fn validate_reorder_args(streams_len: u64, n_out: u64, n_in: u64, code: u64) -> u64 fails { Fault } {
+    if code >= 9 { fail .Bounds("invalid FITQ2 code (expected 0..8)") }
+    if n_out == 0 || n_out % 128 != 0 { fail .Bounds("n_out must be a positive multiple of 128") }
+    if n_in == 0 || n_in % 16 != 0 { fail .Bounds("n_in must be a positive multiple of 16") }
+    let tiles_in = n_in / 16
+    let tiles_out = n_out / 16
+    if tiles_in > std.u64.MAX / tiles_out { fail .Bounds("tile count overflow") }
+    let tiles = tiles_in * tiles_out
+    let words = TILE_WORDS[code]
+    if tiles > std.u64.MAX / words { fail .Bounds("stream word count overflow") }
+    if streams_len != tiles * words { fail .Bounds("streams length mismatch") }
+    tiles
+}
+
+priv fn reorder_fq1p5(mut streams: [u32], slabs: u64) {
+    let tmp: [u32; 96] = [0; 96]
+    for s in 0..slabs {
+        let p = s * 96
+        for l in 0..24 {
+            tmp[l * 4] = streams[p + l * 3]
+            tmp[l * 4 + 1] = streams[p + l * 3 + 1]
+            tmp[l * 4 + 2] = streams[p + l * 3 + 2]
+        }
+        for k in 0..8 {
+            tmp[k * 4 + 3] = streams[p + (24 + k) * 3]
+            tmp[(k + 8) * 4 + 3] = streams[p + (24 + k) * 3 + 1]
+            tmp[(k + 16) * 4 + 3] = streams[p + (24 + k) * 3 + 2]
+        }
+        for i in 0..96 {
+            streams[p + i] = tmp[i]
+        }
+    }
+}
+
+priv fn reorder_fq1p5_inverse(mut streams: [u32], slabs: u64) {
+    let tmp: [u32; 96] = [0; 96]
+    for s in 0..slabs {
+        let p = s * 96
+        for l in 0..24 {
+            tmp[l * 3] = streams[p + l * 4]
+            tmp[l * 3 + 1] = streams[p + l * 4 + 1]
+            tmp[l * 3 + 2] = streams[p + l * 4 + 2]
+        }
+        for k in 0..8 {
+            tmp[(24 + k) * 3] = streams[p + k * 4 + 3]
+            tmp[(24 + k) * 3 + 1] = streams[p + (k + 8) * 4 + 3]
+            tmp[(24 + k) * 3 + 2] = streams[p + (k + 16) * 4 + 3]
+        }
+        for i in 0..96 {
+            streams[p + i] = tmp[i]
+        }
+    }
+}
+
+priv fn reorder_fq1p75(mut streams: [u32], slabs: u64) {
+    let x0: [u32; 32] = [0; 32]
+    let x1: [u32; 32] = [0; 32]
+    let x2: [u32; 32] = [0; 32]
+    let h16: [u32; 32] = [0; 32]
+    for s in 0..slabs {
+        let p = s * 112
+        for tau in 0..8 {
+            let r = p + tau * 14
+            let b = tau * 4
+            x0[b] = streams[r]
+            x1[b] = streams[r + 1]
+            x2[b] = streams[r + 2]
+            h16[b] = streams[r + 3] >> 16
+            x0[b + 1] = (streams[r + 3] << 16) | (streams[r + 4] >> 16)
+            x1[b + 1] = (streams[r + 4] << 16) | (streams[r + 5] >> 16)
+            x2[b + 1] = (streams[r + 5] << 16) | (streams[r + 6] >> 16)
+            h16[b + 1] = streams[r + 6] & 0xffff
+            x0[b + 2] = streams[r + 7]
+            x1[b + 2] = streams[r + 8]
+            x2[b + 2] = streams[r + 9]
+            h16[b + 2] = streams[r + 10] >> 16
+            x0[b + 3] = (streams[r + 10] << 16) | (streams[r + 11] >> 16)
+            x1[b + 3] = (streams[r + 11] << 16) | (streams[r + 12] >> 16)
+            x2[b + 3] = (streams[r + 12] << 16) | (streams[r + 13] >> 16)
+            h16[b + 3] = streams[r + 13] & 0xffff
+        }
+        for l in 0..28 {
+            streams[p + l * 4] = x0[l]
+            streams[p + l * 4 + 1] = x1[l]
+            streams[p + l * 4 + 2] = x2[l]
+        }
+        for pair in 0..16 {
+            streams[p + pair * 4 + 3] = (h16[pair * 2] << 16) | h16[pair * 2 + 1]
+        }
+        for k in 0..4 {
+            streams[p + (16 + k) * 4 + 3] = x2[28 + k]
+            streams[p + (20 + k) * 4 + 3] = x1[28 + k]
+            streams[p + (24 + k) * 4 + 3] = x0[28 + k]
+        }
+    }
+}
+
+priv fn reorder_fq1p75_inverse(mut streams: [u32], slabs: u64) {
+    let x0: [u32; 32] = [0; 32]
+    let x1: [u32; 32] = [0; 32]
+    let x2: [u32; 32] = [0; 32]
+    let h16: [u32; 32] = [0; 32]
+    for s in 0..slabs {
+        let p = s * 112
+        for l in 0..28 {
+            x0[l] = streams[p + l * 4]
+            x1[l] = streams[p + l * 4 + 1]
+            x2[l] = streams[p + l * 4 + 2]
+        }
+        for pair in 0..16 {
+            h16[pair * 2] = streams[p + pair * 4 + 3] >> 16
+            h16[pair * 2 + 1] = streams[p + pair * 4 + 3] & 0xffff
+        }
+        for k in 0..4 {
+            x2[28 + k] = streams[p + (16 + k) * 4 + 3]
+            x1[28 + k] = streams[p + (20 + k) * 4 + 3]
+            x0[28 + k] = streams[p + (24 + k) * 4 + 3]
+        }
+        for tau in 0..8 {
+            let r = p + tau * 14
+            let b = tau * 4
+            streams[r] = x0[b]
+            streams[r + 1] = x1[b]
+            streams[r + 2] = x2[b]
+            streams[r + 3] = (h16[b] << 16) | (x0[b + 1] >> 16)
+            streams[r + 4] = (x0[b + 1] << 16) | (x1[b + 1] >> 16)
+            streams[r + 5] = (x1[b + 1] << 16) | (x2[b + 1] >> 16)
+            streams[r + 6] = (x2[b + 1] << 16) | h16[b + 1]
+            streams[r + 7] = x0[b + 2]
+            streams[r + 8] = x1[b + 2]
+            streams[r + 9] = x2[b + 2]
+            streams[r + 10] = (h16[b + 2] << 16) | (x0[b + 3] >> 16)
+            streams[r + 11] = (x0[b + 3] << 16) | (x1[b + 3] >> 16)
+            streams[r + 12] = (x1[b + 3] << 16) | (x2[b + 3] >> 16)
+            streams[r + 13] = (x2[b + 3] << 16) | h16[b + 3]
+        }
+    }
+}
+
+priv fn reorder_fq2p5(mut streams: [u32], tiles: u64) {
+    let tmp: [u32; 20] = [0; 20]
+    for t in 0..tiles {
+        let p = t * 20
+        for g in 0..4 {
+            for j in 0..4 {
+                tmp[g * 4 + j] = streams[p + g * 5 + j]
+            }
+            tmp[16 + g] = streams[p + g * 5 + 4]
+        }
+        for i in 0..20 {
+            streams[p + i] = tmp[i]
+        }
+    }
+}
+
+priv fn reorder_fq2p5_inverse(mut streams: [u32], tiles: u64) {
+    let tmp: [u32; 20] = [0; 20]
+    for t in 0..tiles {
+        let p = t * 20
+        for g in 0..4 {
+            for j in 0..4 {
+                tmp[g * 5 + j] = streams[p + g * 4 + j]
+            }
+            tmp[g * 5 + 4] = streams[p + 16 + g]
+        }
+        for i in 0..20 {
+            streams[p + i] = tmp[i]
+        }
+    }
+}
+
+priv fn reorder_fq4p5(mut streams: [u32], tiles: u64) {
+    let tmp: [u32; 36] = [0; 36]
+    for t in 0..tiles {
+        let p = t * 36
+        for g in 0..4 {
+            for j in 0..4 {
+                tmp[g * 4 + j] = streams[p + g * 5 + j]
+            }
+            for j in 0..4 {
+                tmp[16 + g * 4 + j] = streams[p + 20 + g * 4 + j]
+            }
+            tmp[32 + g] = streams[p + g * 5 + 4]
+        }
+        for i in 0..36 {
+            streams[p + i] = tmp[i]
+        }
+    }
+}
+
+priv fn reorder_fq4p5_inverse(mut streams: [u32], tiles: u64) {
+    let tmp: [u32; 36] = [0; 36]
+    for t in 0..tiles {
+        let p = t * 36
+        for g in 0..4 {
+            for j in 0..4 {
+                tmp[g * 5 + j] = streams[p + g * 4 + j]
+            }
+            tmp[g * 5 + 4] = streams[p + 32 + g]
+            for j in 0..4 {
+                tmp[20 + g * 4 + j] = streams[p + 16 + g * 4 + j]
+            }
+        }
+        for i in 0..36 {
+            streams[p + i] = tmp[i]
+        }
+    }
+}
+
+priv fn reorder_fq5(mut streams: [u32], tiles: u64) {
+    let tmp: [u32; 24] = [0; 24]
+    for t in 0..tiles {
+        let f = t * 40 + 16
+        for g in 0..4 {
+            for j in 0..4 {
+                tmp[g * 4 + j] = streams[f + g * 6 + j]
+            }
+            tmp[16 + g * 2] = streams[f + g * 6 + 4]
+            tmp[16 + g * 2 + 1] = streams[f + g * 6 + 5]
+        }
+        for i in 0..24 {
+            streams[f + i] = tmp[i]
+        }
+    }
+}
+
+priv fn reorder_fq5_inverse(mut streams: [u32], tiles: u64) {
+    let tmp: [u32; 24] = [0; 24]
+    for t in 0..tiles {
+        let f = t * 40 + 16
+        for g in 0..4 {
+            for j in 0..4 {
+                tmp[g * 6 + j] = streams[f + g * 4 + j]
+            }
+            tmp[g * 6 + 4] = streams[f + 16 + g * 2]
+            tmp[g * 6 + 5] = streams[f + 16 + g * 2 + 1]
+        }
+        for i in 0..24 {
+            streams[f + i] = tmp[i]
+        }
+    }
+}
+
+priv fn reorder_fq5p5(mut streams: [u32], slabs: u64) {
+    let tmp: [u32; 352] = [0; 352]
+    for s in 0..slabs {
+        let p = s * 352
+        for l in 0..24 {
+            let c = p + (l / 4) * 44 + (l % 4) * 3
+            tmp[l * 4] = streams[c]
+            tmp[l * 4 + 1] = streams[c + 1]
+            tmp[l * 4 + 2] = streams[c + 2]
+        }
+        for k in 0..8 {
+            let l = 24 + k
+            let c = p + (l / 4) * 44 + (l % 4) * 3
+            tmp[k * 4 + 3] = streams[c]
+            tmp[(k + 8) * 4 + 3] = streams[c + 1]
+            tmp[(k + 16) * 4 + 3] = streams[c + 2]
+        }
+        for l in 0..32 {
+            let f = p + (l / 4) * 44 + 12 + (l % 4) * 8
+            for j in 0..8 {
+                tmp[96 + l * 8 + j] = streams[f + j]
+            }
+        }
+        for i in 0..352 {
+            streams[p + i] = tmp[i]
+        }
+    }
+}
+
+priv fn reorder_fq5p5_inverse(mut streams: [u32], slabs: u64) {
+    let tmp: [u32; 352] = [0; 352]
+    for s in 0..slabs {
+        let p = s * 352
+        for l in 0..24 {
+            let c = (l / 4) * 44 + (l % 4) * 3
+            tmp[c] = streams[p + l * 4]
+            tmp[c + 1] = streams[p + l * 4 + 1]
+            tmp[c + 2] = streams[p + l * 4 + 2]
+        }
+        for k in 0..8 {
+            let l = 24 + k
+            let c = (l / 4) * 44 + (l % 4) * 3
+            tmp[c] = streams[p + k * 4 + 3]
+            tmp[c + 1] = streams[p + (k + 8) * 4 + 3]
+            tmp[c + 2] = streams[p + (k + 16) * 4 + 3]
+        }
+        for l in 0..32 {
+            let f = (l / 4) * 44 + 12 + (l % 4) * 8
+            for j in 0..8 {
+                tmp[f + j] = streams[p + 96 + l * 8 + j]
+            }
+        }
+        for i in 0..352 {
+            streams[p + i] = tmp[i]
+        }
+    }
+}
+
+/// Reorders v1-v3 input-major FITQ2 weight streams in place into v4 kernel word order.
+/// Validation runs even for no-op codes (`2`, `4`, `8`); on failure `streams` is untouched.
+pub fn reorder_streams(mut streams: [u32], n_out: u64, n_in: u64, code: u64) fails { Fault } {
+    let tiles = validate_reorder_args(streams.len(), n_out, n_in, code)?
+    let slabs = tiles / 8
+    match code {
+        0 => reorder_fq1p5(mut streams, slabs)
+        1 => reorder_fq1p75(mut streams, slabs)
+        3 => reorder_fq2p5(mut streams, tiles)
+        5 => reorder_fq4p5(mut streams, tiles)
+        6 => reorder_fq5(mut streams, tiles)
+        7 => reorder_fq5p5(mut streams, slabs)
+        _ => {}
+    }
+}
+
+/// Reverses `reorder_streams` in place, converting v4 word order back to stored v1-v3 order.
+/// Validation runs even for no-op codes (`2`, `4`, `8`); on failure `streams` is untouched.
+pub fn reorder_streams_inverse(mut streams: [u32], n_out: u64, n_in: u64, code: u64) fails { Fault } {
+    let tiles = validate_reorder_args(streams.len(), n_out, n_in, code)?
+    let slabs = tiles / 8
+    match code {
+        0 => reorder_fq1p5_inverse(mut streams, slabs)
+        1 => reorder_fq1p75_inverse(mut streams, slabs)
+        3 => reorder_fq2p5_inverse(mut streams, tiles)
+        5 => reorder_fq4p5_inverse(mut streams, tiles)
+        6 => reorder_fq5_inverse(mut streams, tiles)
+        7 => reorder_fq5p5_inverse(mut streams, slabs)
+        _ => {}
+    }
+}

@@ -1,0 +1,469 @@
+namespace queue
+
+const NAMES: [str; 4] = ["dequant", "offset", "unsigned_weight", "unsigned_offset"]
+
+priv fn wanted(kernel: str, lanes: u64) -> submission.Request {
+    let r = submission.fixture(kernel, lanes)
+    assert r is .Some(_)
+    let .Some(x) = move r else { return wanted("dequant", 1) }
+    x
+}
+
+priv fn mock(card: submission.Card) -> std.sync.Mutex<Mock> { std.sync.Mutex.new(Mock.new(card)) }
+
+priv fn done(move m: std.sync.Mutex<Mock>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+priv fn mappings_left(m: Mock) -> u64 {
+    let n: u64 = 0
+    for f in m.files { n += f.mappings.len() }
+    n
+}
+
+/// Buffers that somebody still has.
+priv fn taken(m: Mock) -> u64 {
+    let n: u64 = 0
+    for o in m.objects { if !o.free { n += 1 } }
+    n
+}
+
+test "launches through adapter and mock" {
+    let m = mock(submission.Card {})
+    defer done(move m)
+    let host = submission.Host.new()
+    let s = Session.new(1000)
+    provide { Kernel.Pretended(m) } {
+        s.open(mut host, 0, 1)?
+        // All in one session, so later ones run in the memory of earlier ones.
+        for lanes in [1u64, 33, 257, 1024] {
+            for kernel in NAMES {
+                let request = wanted(kernel, lanes)
+                let want = submission.expected(kernel, request)
+                assert s.run(mut host, move request)?.bytes == want
+            }
+        }
+        s.close(mut host)?
+    }
+    m.with { mut k =>
+        assert k.hazards.len() == 0 && k.races.len() == 0 && k.log.len() == 0
+        // Everything was given back, and used again: 16 launches of nine blocks.
+        assert k.objects.len() < 20 && taken(k) == 0
+    }
+    assert s.lost.len() == 0
+    // The memory comes back, the addresses do not. No two of the 144 blocks share a page, or leave less than 128 KiB between them.
+    let used: Vec<submission.Block> = []
+    for j in host.jobs { for (_, b) in j.plan.blocks.all() { used.push(b) } }
+    assert used.len() == 144
+    for i in 1..used.len() { assert used[i].at / PAGE * PAGE >= used[i - 1].at + used[i - 1].bytes + 0x20000 }
+}
+
+test "chip number after the patch" {
+    for (vendor, chipset, device, units, good) in [
+        (0x10deu64, 0xf2u64, 0x102du64, 13u64, true), (0x10de, 0xf1, 0x102d, 13, false), (0x10de, 0xf0, 0x102d, 13, false)
+        (0x10de, 0xf2, 0x1023, 13, false), (0x10de, 0xf2, 0x102d, 0, false), (0x1002, 0xf2, 0x102d, 13, false), (0, 0xf2, 0x102d, 13, false)
+        (0x10de, 0xf2, 0x102d, 12, false), (0x10de, 0xf2, 0x102d, 14, false)
+    ] {
+        let m = mock(submission.Card {})
+        defer done(move m)
+        m.with { mut k => k.facts = Facts { vendor, chipset, device, units } }
+        let host = submission.Host.new()
+        let s = Session.new(1000)
+        provide { Kernel.Pretended(m) } {
+            let got = try s.open(mut host, 0, 1)
+            if good { assert got.is_ok() } else { assert got is .Err(Stopped.WrongCard(_)) }
+            assert good || (try s.run(mut host, wanted("dequant", 1))) is .Err(Stopped.Over)
+        }
+        // Of a card that we do not know, only four questions were asked. No address space, no channel, and the file is closed.
+        m.with { mut k => assert good || k.calls.len() == 6 && k.engines.len() == 0 && !k.files[0].open && k.files[0].space.is_none() }
+        assert good == (host.attached.len() == 1)
+    }
+}
+
+test "pointwise uses caller data through the native queue" {
+    let m = mock(submission.Card {})
+    defer done(move m)
+    let q: Vec<u8> = [0x80, 0xff, 0x7f]
+    let x: Vec<f32> = [2.0, 0.5, -1.0]
+    provide { Kernel.Pretended(m) } {
+        let .Some(r) = submission.pointwise("offset", 0.25, q, x) else { assert false; return }
+        let got = once(move r)?
+        assert got.bytes.len() == 12
+        let want: [f32; 3] = [-30.0, 0.25, 30.75]
+        for i in 0..3 { assert std.bytes.load_u32_le(got.bytes, 4*i) == want[i].to_bits() }
+    }
+    assert submission.pointwise("dequant", 1.0, [], []).is_none()
+    assert submission.pointwise("offset", 1.0, q, x.view_of()[0..2]).is_none()
+    assert submission.pointwise("offset", f32.from_bits(0x7fc00000), q, x).is_none()
+    assert submission.pointwise("unknown", 1.0, q, x).is_none()
+    x[2] = f32.from_bits(0x7f800000)
+    assert submission.pointwise("dequant", 1.0, q, x).is_none()
+    m.with { mut k => assert k.hazards.len() == 0 && taken(k) == 0 }
+}
+
+// The stack follows the units that the driver reports, not the ones in the request.
+test "units from the driver" {
+    for units in [1u64, 11, 15, 16, 17] {
+        let m = mock(submission.Card {})
+        defer done(move m)
+        let host = submission.Host.new()
+        let s = Session.new(1000)
+        provide { Kernel.Pretended(m) } {
+            s.open(mut host, 0, 1)?
+            let r = wanted("dequant", 33)
+            r.units = units
+            let _ = s.run(mut host, move r)?
+            assert host.jobs[0].plan.blocks.stack.bytes == 13 * 0x20000
+            s.close(mut host)?
+        }
+        m.with { mut k => assert taken(k) == 0 }
+    }
+}
+
+// Stock nouveau: nobody reports the trap. The fence comes, the kernel says that all is well, and only its log knows.
+test "trap that no ioctl reports" {
+    let m = mock(submission.Card { trap: true })
+    defer done(move m)
+    let host = submission.Host.new()
+    let s = Session.new(1000)
+    provide { Kernel.Pretended(m) } {
+        s.open(mut host, 0, 1)?
+        for lanes in [1u64, 257] { assert (try s.run(mut host, wanted("dequant", lanes))) is .Err(Stopped.Host(.Faulted) | .Over) }
+        assert s.driver is .Some(d) && d.health()? == .Clean
+    }
+    // The card may still have it, for all we know.
+    m.with { mut k => assert k.log.len() == 1 && k.log[0].starts_with("gr: MP trap") && mappings_left(k) == 9 }
+    assert host.jobs[0].phase == .Quarantined(.Faulted) && s.lost.len() == 9
+}
+
+// With the patch the channel ends before our fence can come. If the kernel is late with it, the fence does come, and then
+// either the channel or the unwritten words tell.
+test "trap with the patch" {
+    for lag in 0u64..40 {
+        let m = mock(submission.Card { trap: true })
+        defer done(move m)
+        m.with { mut k =>
+            k.patched_fault_kill = true
+            k.kill_lag = lag
+        }
+        let host = submission.Host.new()
+        let s = Session.new(1000)
+        provide { Kernel.Pretended(m) } {
+            s.open(mut host, 0, 1)?
+            let got = try s.run(mut host, wanted("dequant", 257))
+            if lag == 0 { assert got is .Err(Stopped.GivenUp) } else { assert got is .Err(Stopped.GivenUp | .Host(.Faulted)) }
+            for _ in 0..lag { Kernel.sleep() }
+            assert s.driver is .Some(d) && d.health()? == .Faulted
+        }
+        m.with { mut k => assert k.log.len() == 2 && k.log[1] == "channel killed: error of the graphics engine" && mappings_left(k) == 9 }
+        assert host.jobs[0].phase is .Quarantined(_)
+    }
+}
+
+/// Calls that open a session. The first launch comes behind them, the second does not.
+const OPENING: u64 = 8
+
+/// The number of the first call with this name.
+priv fn call_of(name: str) -> u64 fails { Stopped } {
+    let m = mock(submission.Card {})
+    defer done(move m)
+    let _ = provide { Kernel.Pretended(m) } { once(wanted("dequant", 257))? }
+    let found: u64 = 0
+    m.with { mut k => while k.calls[found] != name { found += 1 } }
+    found
+}
+
+// Without an object of the class the graphics engine refuses each of our commands. Stock nouveau logs them all, and the fence
+// comes all the same. The patch ends the channel at the first.
+test "class that the channel does not know" {
+    let at = call_of("drm_nouveau_grobj_alloc")?
+    for patched in [false, true] {
+        let m = mock(submission.Card {})
+        defer done(move m)
+        m.with { mut k =>
+            k.patched_fault_kill = patched
+            k.faults = [Fault { at, how: .Hollow }]
+        }
+        let got = provide { Kernel.Pretended(m) } { try once(wanted("dequant", 257)) }
+        if patched { assert got is .Err(Stopped.GivenUp) } else { assert got is .Err(Stopped.Host(.Faulted)) }
+        m.with { mut k => assert k.log.len() == (if patched { 2u64 } else { 14 }) && k.log[0].starts_with("gr: Hang.Command") }
+    }
+}
+
+// There and back by the card itself. What the copy engine refuses is only logged, with the patch too, and the number comes all the same.
+// Without an object of its class the commands are errors like those above, and the number is one of them.
+test "copies that the card does" {
+    let data: Vec<u8> = [(3 * i + 1).to_u8() for i in 0u64..50]
+    let old: Vec<u8> = [9 for _ in 0..70]
+    for (copies, patched, known, logged) in [(true, false, true, 0u64), (true, true, true, 0), (false, false, true, 2), (false, true, true, 2), (true, false, false, 9), (true, true, false, 2)] {
+        let m = mock(submission.Card { refuses: if copies { 0 } else { 3 } })
+        defer done(move m)
+        m.with { mut k => k.patched_fault_kill = patched }
+        provide { Kernel.Pretended(m) } {
+            let n = Nouveau.open()?
+            n.start()?
+            if known { n.start_copies()? }
+            let host = n.buffer(0x3000, .System, 1)?
+            let there = n.buffer(1, .Visible, 2)?
+            n.map(host, 0x100000000)?
+            n.map(there, 0x200000000)?
+            n.write(there, 0, old)?
+            n.write(host, 0x1000, old)?
+            n.write(host, 0x2000, data)?
+            n.write(host, 0xff0, [0, 0, 0, 0])?
+            let list = [submission.Blit { from: 0x100002000, to: 0x20000000a, bytes: 50 }, submission.Blit { from: 0x20000000a, to: 0x100001000, bytes: 50 }]
+            let commands = submission.copy_commands(list, 0x100000ff0, 3)?
+            n.write(host, 0, commands)?
+            n.push(0x100000000, commands.len())?
+            assert !n.idle(host)? && !n.idle(there)?
+            while !n.idle(host)? { Kernel.sleep() }
+            // The kernel's own fence is there, and the number is not: the copy engine works beside the channel.
+            assert n.idle(there)? && n.read(host, 0xff0, 4)? == [0, 0, 0, 0]
+            for _ in 0..10 { Kernel.sleep() }
+            assert std.bytes.load_u32_le(n.read(host, 0xff0, 4)?, 0) == (if known { 3 } else { 0 })
+            let done = copies && known
+            assert n.read(there, 10, 50)? == (if done { data } else { old.view_of()[..50].to_vec() }) && n.read(there, 0, 10)? == old.view_of()[..10] && n.read(there, 60, 10)? == old.view_of()[..10]
+            assert n.read(host, 0x1000, 50)? == (if done { data } else { old.view_of()[..50].to_vec() }) && n.read(host, 0x1032, 20)? == old.view_of()[..20]
+            assert n.health()? == (if patched && !known { submission.Health.Faulted } else { .Clean })
+        }
+        m.with { mut k => assert k.log.len() == logged && (logged == 0 || k.log[0].starts_with(if known { "ce: Front.Hung" } else { "gr: Hang.Command" })) }
+    }
+    // A driver without such an engine on this channel, and a class that nobody has.
+    let m = mock(submission.Card {})
+    defer done(move m)
+    provide { Kernel.Pretended(m) } {
+        let n = Nouveau.open()?
+        n.start()?
+        m.with { mut k => k.faults = [Fault { at: k.calls.len(), how: .Refuse(EINVAL) }] }
+        assert (try n.start_copies()) is .Err(Trouble.Refused(22))
+        // The one before Kepler's.
+        let other = Packet.new(.GrobjAlloc)
+        other.record.set("channel", n.channel)
+        other.record.set("class", 0x90b5)
+        assert Kernel.ioctl(n.file, other) is .Refused(22)
+    }
+}
+
+// Every word is there and the fence too, and the kernel has ended the channel. Only EXEC says so: GEM_CPU_PREP goes on saying 0.
+test "channel that ended behind the fence" {
+    let m = mock(submission.Card {})
+    defer done(move m)
+    // The question after the channel is the second EXEC.
+    let first = call_of("drm_nouveau_exec")?
+    let host = submission.Host.new()
+    let s = Session.new(1000)
+    provide { Kernel.Pretended(m) } {
+        s.open(mut host, 0, 1)?
+        let _ = s.run(mut host, wanted("dequant", 257))?
+        let second: u64 = 0
+        m.with { mut k =>
+            for i in first + 1..k.calls.len() { if k.calls[i] == "drm_nouveau_exec" { second = i } }
+            k.faults = [Fault { at: k.calls.len() + second - OPENING, how: .Refuse(ENODEV) }]
+        }
+        assert (try s.run(mut host, wanted("dequant", 257))) is .Err(Stopped.Host(.Faulted))
+    }
+    assert host.jobs[1].phase == .Quarantined(.Faulted) && s.lost.len() == 9
+}
+
+// The first of submission's assumptions fails: the fence is there before the output. There it publishes wrong bytes.
+test "fence before the output" {
+    let m = mock(submission.Card { ordered: false })
+    defer done(move m)
+    let got = provide { Kernel.Pretended(m) } { try once(wanted("dequant", 257)) }
+    assert got is .Err(Stopped.Host(.Faulted))
+}
+
+// More units than the driver says, so the stack is too small: a page fault. The kernel ends the channel, and that shows.
+test "page fault" {
+    let m = mock(submission.Card { units: 15 })
+    defer done(move m)
+    let host = submission.Host.new()
+    let s = Session.new(1000)
+    provide { Kernel.Pretended(m) } {
+        s.open(mut host, 0, 1)?
+        assert (try s.run(mut host, wanted("dequant", 257))) is .Err(Stopped.GivenUp)
+        assert s.driver is .Some(d) && d.health()? == .Faulted
+    }
+    m.with { mut k => assert k.log.len() == 1 && k.log[0].starts_with("channel killed: fault") }
+}
+
+test "too late" {
+    let m = mock(submission.Card {})
+    defer done(move m)
+    m.with { mut k => k.pace = 100 }
+    let host = submission.Host.new()
+    let s = Session.new(300)
+    provide { Kernel.Pretended(m) } {
+        s.open(mut host, 0, 1)?
+        assert (try s.run(mut host, wanted("dequant", 257))) is .Err(Stopped.Late)
+        assert host.jobs[0].phase == .Quarantined(.Abandoned)
+        // It does come, long after we stopped looking. And ten seconds are over before that for the kernel.
+        for _ in 0..5000 { Kernel.sleep() }
+    }
+    m.with { mut k => assert !k.busy(0) }
+    assert host.jobs[0].phase == .Quarantined(.Abandoned)
+}
+
+// The output is out, and then the kernel never says that its own last fence came. The output stands, the memory stays taken.
+test "kernel busy to the end" {
+    let first = call_of("drm_nouveau_exec")?
+    let m = mock(submission.Card {})
+    defer done(move m)
+    let host = submission.Host.new()
+    let s = Session.new(50)
+    let request = wanted("dequant", 257)
+    let want = submission.expected("dequant", request)
+    provide { Kernel.Pretended(m) } {
+        s.open(mut host, 0, 1)?
+        let _ = s.run(mut host, wanted("dequant", 257))?
+        m.with { mut k =>
+            let second: u64 = 0
+            for i in first + 1..k.calls.len() { if k.calls[i] == "drm_nouveau_exec" { second = i } }
+            k.faults = [Fault { at: k.calls.len() + second - OPENING + 1 + i, how: .Refuse(EBUSY) } for i in 0u64..50]
+        }
+        assert s.run(mut host, move request)?.bytes == want
+        assert (try s.run(mut host, wanted("dequant", 1))) is .Err(Stopped.Over)
+    }
+    m.with { mut k => assert mappings_left(k) == 9 && taken(k) == 9 }
+    assert host.jobs[1].phase == .Published && s.lost.len() == 9 && host.attached.len() == 0
+}
+
+// A signalling NaN goes in and does not come out, so the mark for unwritten output cannot be a result.
+test "mark is no result" {
+    for kernel in NAMES {
+        let request = wanted(kernel, 2)
+        request.x = [f32.from_bits(UNWRITTEN), f32.from_bits(UNWRITTEN)]
+        assert written(submission.expected(kernel, request))
+    }
+}
+
+// One word that no lane wrote, at every place, not only at the end.
+test "every word has to be written" {
+    assert !written([0xa5, 0xa5, 0xa5, 0xff, 1, 2, 3, 4])
+    for lanes in [1u64, 2, 33] {
+        for missing in 0..lanes {
+            let bytes: Vec<u8> = [(i % 251).to_u8() for i in 0..4 * lanes]
+            assert written(bytes)
+            for i in 0u64..4 { bytes[4 * missing + i] = (UNWRITTEN >> (8 * i).to_u32()).to_u8() }
+            assert !written(bytes)
+        }
+    }
+    // The mark across two words is a result like any other, and three bytes are no word.
+    assert written([0, 0xa5, 0xa5, 0xa5, 0xff, 0, 0, 0]) && !written([1, 2, 3])
+}
+
+/// The one submission and its nine buffers will not come back.
+priv fn kept(host: submission.Host, s: Session) -> bool {
+    host.jobs.len() == 1 && s.lost.len() == 9 && (host.jobs[0].phase is .Quarantined(_))
+}
+
+/// One launch with these faults, then a healthy one beside whatever is left of it, by the same process.
+priv fn twice(faults: [Fault], patched: bool) -> (Option<Stopped>, Vec<str>) fails { Stopped } {
+    let m = mock(submission.Card {})
+    defer done(move m)
+    twice_on(m, faults, patched)?
+}
+
+priv fn twice_on(m: std.sync.Mutex<Mock>, faults: [Fault], patched: bool) -> (Option<Stopped>, Vec<str>) fails { Stopped } {
+    m.with { mut k =>
+        k.faults = faults.to_vec()
+        k.patched_fault_kill = patched
+    }
+    let host = submission.Host.new()
+    // Enough for a healthy run, and less than the kernel's own limit.
+    let s = Session.new(120)
+    let request = wanted("dequant", 257)
+    let want = submission.expected("dequant", request)
+    let why: Option<Stopped> = .None
+    let used: Vec<str> = []
+    provide { Kernel.Pretended(m) } {
+        let got = try {
+            s.open(mut host, 0, 1)?
+            s.run(mut host, move request)?
+        }
+        match got {
+            .Ok(o) => {
+                assert o.bytes == want
+                if !s.over { let _ = (try s.close(mut host)).is_ok() }
+            }
+            .Err(e) => {
+                why = .Some(e)
+                let heard = false
+                let pushed = false
+                let last: u64 = 0
+                let left: u64 = 0
+                m.with { mut k =>
+                    heard = k.jobs.len() > 0
+                    for l in k.later { if l.packet.record.shape == .Exec { heard = true } }
+                    pushed = k.calls.contains("drm_nouveau_exec")
+                    last = k.calls.len() - 1
+                    left = mappings_left(k)
+                }
+                // Whatever the card has heard of, or may still hear of, is not given back.
+                assert !heard || kept(host, s)
+                if e is .At(_, .Silent) {
+                    // After a call that did not come back there is no other.
+                    assert faults.any { f => f.at == last && f.how is .Vanish | .Mute | .Delay(_) }
+                } else if !pushed && faults.len() == 1 {
+                    // Before the push everything that is mapped is taken away again, also after a call that lied.
+                    assert left == 0
+                }
+            }
+        }
+        // Whoever fails lets go of its context, and whoever succeeds does so at the end.
+        assert host.attached.len() == 0
+        m.with { mut k =>
+            used = k.calls.clone()
+            k.faults = []
+        }
+
+        let next = Session.new(1000)
+        let other = wanted("unsigned_offset", 257)
+        let second = submission.expected("unsigned_offset", other)
+        next.open(mut host, 0, 1)?
+        assert next.run(mut host, move other)?.bytes == second
+        next.close(mut host)?
+        for _ in 0..600 { Kernel.sleep() }
+    }
+    // Only a kernel that says "idle" and is not can bring an unmap beside the question after the channel.
+    m.with { mut k => assert k.hazards.len() == 0 && (k.races.len() == 0 || faults.any { f => f.how is .Hollow }) }
+    (why, used)
+}
+
+const HOWS: [How; 9] = [.Refuse(22), .Refuse(4), .Lie(5), .Vanish, .Mute, .Delay(3), .Delay(200), .Slow(60), .Hollow]
+
+// Every call broken in nine ways, under a stock kernel and a patched one. `twice` checks what is published, what is given back
+// and that the process can go on.
+test "every call goes wrong once" {
+    let (healthy, calls) = twice([], false)?
+    assert healthy.is_none() && calls.len() == 104
+    for patched in [false, true] {
+        let published: Vec<u64> = [0 for _ in HOWS]
+        for i in 0..calls.len() {
+            for k in 0..HOWS.len() {
+                // A window that shows other memory is no failed call. In the output nobody could notice it.
+                if HOWS[k] is .Hollow && calls[i] == "load" { continue }
+                let (why, _) = twice([Fault { at: i, how: HOWS[k] }], patched)?
+                if why.is_none() { published[k] += 1 }
+            }
+        }
+        // The last 22 calls come when the output is out: two looks whether the kernel is idle, 18 that give memory back, two that
+        // end the session. A slow kernel does no harm, and three empty yeses in front of them go unnoticed: two of CPU_PREP,
+        // when the work is over anyway, and the one to the question after the channel.
+        assert published == [22, 22, 22, 22, 22, 22, 22, 104, 25]
+    }
+}
+
+test "two calls go wrong" (seed: u64) {
+    let x = 0x9e3779b97f4a7c15 ^ seed
+    for _ in 0..250 {
+        let pair: Vec<Fault> = []
+        for _ in 0..2 {
+            x ^= x << 13
+            x ^= x >> 7
+            x ^= x << 17
+            // Not the reads: see above.
+            let how = HOWS[(x >> 32 & 0xffff) % 9]
+            pair.push(Fault { at: (x & 0xffff) % 104, how: if how is .Hollow { .Slow(7) } else { how } })
+        }
+        let _ = twice(pair, x & 1 << 20 != 0)?
+    }
+}

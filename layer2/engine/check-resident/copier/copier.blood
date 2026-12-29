@@ -1,0 +1,64 @@
+namespace resident_copier
+
+// The copy engine for the kernels in ../stream and ../index. They keep no memory of the card, so this keeps only the buffer that copies go
+// through, and says what the commands in it would do. It reads them by cla0b5.h and knows nothing of submission.copy_commands.
+
+@derive(Copy, Eq, Show)
+pub enum Act {
+    /// So many bytes from this place in the buffer to this address.
+    There { from: u64, to: u64, bytes: u64 }
+    /// So many bytes from this address to this place in the buffer.
+    Back { from: u64, to: u64, bytes: u64 }
+    /// This number into the four bytes at this place in the buffer, after all that was copied before.
+    Say { to: u64, number: u32 }
+}
+
+pub struct Copier {
+    /// The first address of the buffer. 0 until it has one.
+    pub at: u64
+    pub bytes: Vec<u8>
+    /// Whether the channel has an object of the copy class.
+    pub known: bool
+}
+
+pub fn Copier.new() -> Copier { Copier { at: 0, bytes: [], known: false } }
+
+priv fn Copier.holds(c: Copier, at: u64, count: u64) -> bool { at >= c.at && at - c.at <= c.bytes.len() && count <= c.bytes.len() - (at - c.at) }
+
+const WORDS: u64 = 0x107
+
+/// What these commands in the buffer tell the engine. Nothing if one of them is not for it, or says what it does not know, or if neither end
+/// of a copy is in the buffer.
+pub fn Copier.acts(c: Copier, at: u64, bytes: u64) -> Vec<Act> {
+    if !c.known || !c.holds(at, bytes) || bytes % 4 != 0 { return [] }
+    let out: Vec<Act> = []
+    let r: [u32; 0x107] = [0; 0x107]
+    let i = at - c.at
+    let end = i + bytes
+    while i < end {
+        let head = std.bytes.load_u32_le(c.bytes, i)
+        let (first, count) = ((head & 0xfff).to_u64(), (head >> 16 & 0x1fff).to_u64())
+        i += 4
+        // One word after the other, on subchannel 4.
+        if head >> 29 != 1 || (head >> 13 & 7) != 4 || first + count > WORDS || 4 * count > end - i { return [] }
+        for k in first..first + count {
+            r[k] = std.bytes.load_u32_le(c.bytes, i)
+            i += 4
+            // LAUNCH_DMA acts on what came before it.
+            if k != 0xc0 { continue }
+            if r[0] != 0xa0b5 { return [] }
+            if r[k] == 0xc {
+                let place = wide(r[0x90], r[0x91])
+                if !c.holds(place, 4) { return [] }
+                out.push(.Say { to: place - c.at, number: r[0x92] })
+                continue
+            }
+            let (from, to, n) = (wide(r[0x100], r[0x101]), wide(r[0x102], r[0x103]), r[0x106].to_u64())
+            if r[k] != 0x182 || n == 0 || c.holds(from, n) == c.holds(to, n) { return [] }
+            out.push(if c.holds(from, n) { Act.There { from: from - c.at, to, bytes: n } } else { Act.Back { from, to: to - c.at, bytes: n } })
+        }
+    }
+    out
+}
+
+priv fn wide(high: u32, low: u32) -> u64 { high.to_u64() << 32 | low.to_u64() }

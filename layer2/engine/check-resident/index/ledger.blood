@@ -1,0 +1,235 @@
+namespace resident_index
+
+// A kernel that keeps account of buffers for a whole model, in 16 bytes for each page instead of the page. That is enough because
+// every weight here is made of pages that hold one word over and over, then zeros. No file, no device. If the card copies, the first
+// buffer is the one that all of it goes through. That one is kept whole, and the CPU gets at nothing on the card.
+
+@derive(Copy)
+priv struct Page {
+    word: u64
+    /// Bytes of the word, and bytes that were stored at all.
+    words: u32
+    stored: u32
+}
+
+/// Memory of the card.
+const CARD: u64 = 12 << 30
+
+priv struct Gem {
+    bytes: u64
+    at: Option<u64>
+    open: bool
+    video: bool
+    /// Whether the CPU gets at it.
+    mappable: bool
+    /// Empty until something is stored.
+    pages: Vec<Page>
+}
+
+pub struct Ledger {
+    /// How much of the card the CPU reaches at one time.
+    pub aperture: u64
+    /// Buffers made, and how many of them are neither unmapped nor closed now.
+    pub made: u64
+    pub mapped: u64
+    pub open: u64
+    /// Whole size of all that are open.
+    pub bytes: u64
+    /// Buffers made in memory of the card, and the whole size of those that are open.
+    pub card_made: u64
+    pub card_bytes: u64
+    pub stored: u64
+    /// Anything that should not happen: a page stored twice, a range outside, an address given twice, a second unmap or close, more
+    /// memory than the card has.
+    pub wrong: u64
+    priv gems: Vec<Gem>
+    /// The end of the last mapping. The bank only goes up.
+    priv top: u64
+    /// Behind the last buffer that was unmapped.
+    priv gone: u64
+    /// Whether the card copies.
+    priv copies: bool
+    priv copier: resident_copier.Copier
+}
+
+pub fn Ledger.new(aperture: u64, copies: bool) -> Ledger {
+    Ledger {
+        aperture, made: 0, mapped: 0, open: 0, bytes: 0, card_made: 0, card_bytes: 0, stored: 0, wrong: 0, gems: [], top: 0, gone: 0
+        copies, copier: resident_copier.Copier.new()
+    }
+}
+
+priv fn Ledger.ioctl(mut l: Ledger, p: queue.Packet) -> queue.Answer {
+    let r = queue.Record { shape: p.record.shape, bytes: p.record.bytes.clone() }
+    match p.record.shape {
+        .GetParam => {
+            let param = r.get("param")
+            // Whoever lets the card copy has no reason to ask.
+            if l.copies && param == queue.PARAM_APERTURE { return .Refused(22) }
+            r.set("value", if param == queue.PARAM_VRAM { CARD } else if param == queue.PARAM_VRAM_USED { l.card_bytes } else { l.aperture })
+        }
+        .ChannelAlloc => r.set("channel", 1)
+        .GrobjAlloc => if r.get("class") == 0xa0b5 { l.copier.known = true }
+        .GemNew => {
+            let domain = r.get("info.domain").to_u32()
+            let video = domain & queue.DOMAIN_VRAM != 0
+            let step: u64 = if video && r.get("info.size") >= 0x20000 { 0x20000 } else { queue.PAGE }
+            let bytes = (r.get("info.size") + step - 1) / step * step
+            let mappable = domain & queue.DOMAIN_MAPPABLE != 0 && (!video || !l.copies && bytes <= l.aperture)
+            if l.copies && l.made == 0 { l.copier.bytes = [0xa5 for _ in 0..bytes] }
+            l.gems.push(Gem { bytes, at: .None, open: true, video, mappable, pages: [] })
+            l.made += 1
+            l.open += 1
+            l.bytes += bytes
+            if video {
+                l.card_made += 1
+                l.card_bytes += bytes
+                if l.card_bytes > CARD { l.wrong += 1 }
+            }
+            r.set("info.handle", l.made)
+            r.set("info.size", bytes)
+            r.set("info.domain", (if video { queue.DOMAIN_VRAM } else { queue.DOMAIN_GART }).to_u64())
+            r.set("info.map_handle", l.made << 40)
+        }
+        .GemClose => {
+            let i = r.get("handle") - 1
+            if !l.gems[i].open || l.gems[i].at.is_some() { l.wrong += 1 }
+            l.gems[i].open = false
+            l.open -= 1
+            l.bytes -= l.gems[i].bytes
+            if l.gems[i].video { l.card_bytes -= l.gems[i].bytes }
+        }
+        .VmBind => {
+            let .Some(one) = queue.Record.from_bytes(.BindOp, p.bytes) else { return .Refused(22) }
+            let (at, bytes) = (one.get("addr"), one.get("range"))
+            if one.get("op") == queue.BIND_MAP.to_u64() {
+                let i = one.get("handle") - 1
+                if at < l.top || bytes != l.gems[i].bytes || one.get("bo_offset") != 0 || l.gems[i].at.is_some() { l.wrong += 1 }
+                l.top = at + bytes
+                l.gems[i].at = .Some(at)
+                if l.copies && i == 0 { l.copier.at = at }
+                l.mapped += 1
+            } else {
+                // `close` takes them away in the order in which they were made, so the search starts behind the last one.
+                let i = l.gone
+                while i < l.gems.len() && l.gems[i].at != .Some(at) { i += 1 }
+                if i == l.gems.len() || l.gems[i].bytes != bytes { l.wrong += 1 } else {
+                    l.gems[i].at = .None
+                    l.mapped -= 1
+                    l.gone = i + 1
+                }
+            }
+        }
+        .Exec => {
+            let .Some(one) = queue.Record.from_bytes(.ExecPush, p.bytes) else { return .Refused(22) }
+            let acts = l.copier.acts(one.get("va"), one.get("va_len"))
+            if acts.is_empty() { l.wrong += 1 }
+            for a in acts { if (try l.act(a)) is .Err(_) { l.wrong += 1 } }
+        }
+        _ => {}
+    }
+    .Done(r.bytes)
+}
+
+/// One thing that the copy engine does.
+priv fn Ledger.act(mut l: Ledger, a: resident_copier.Act) fails { queue.Trouble } {
+    match a {
+        .There { from, to, bytes } => {
+            let (i, at) = l.find(to)?
+            let part = l.copier.bytes.view_of()[from..from + bytes].to_vec()
+            l.put(i, at, part)?
+        }
+        .Back { from, to, bytes } => {
+            let (i, at) = l.find(from)?
+            l.copier.bytes.copy_from_slice(to, l.take(i, at, bytes)?, 0, bytes)
+        }
+        .Say { to, number } => for k in 0..4 { l.copier.bytes[to + k] = (number.to_u64() >> (8 * k)).to_u8() }
+    }
+}
+
+/// The buffer on the card that this address is in, and how far behind its start. Addresses only go up, so it is the last that starts before.
+priv fn Ledger.find(l: Ledger, at: u64) -> (u64, u64) fails { queue.Trouble } {
+    let i = l.gems.len()
+    while i > 0 {
+        i -= 1
+        if l.gems[i].at is .Some(start) && start <= at {
+            if !l.gems[i].video { fail .Refused(14) }
+            return (i, at - start)
+        }
+    }
+    fail .Refused(14)
+}
+
+priv fn Ledger.store(mut l: Ledger, window: u64, from: u64, bytes: [u8]) fails { queue.Trouble } {
+    let i = (window >> 40) - 1
+    if !l.gems[i].mappable { fail .Refused(14) }
+    if l.copies && i == 0 {
+        if from > l.copier.bytes.len() || bytes.len() > l.copier.bytes.len() - from { fail .Refused(14) }
+        l.copier.bytes.copy_from_slice(from, bytes, 0, bytes.len())
+        return
+    }
+    l.put(i, from, bytes)?
+}
+
+/// Into a buffer, whoever does it.
+priv fn Ledger.put(mut l: Ledger, i: u64, from: u64, bytes: [u8]) fails { queue.Trouble } {
+    if from > l.gems[i].bytes || bytes.len() > l.gems[i].bytes - from { fail .Refused(14) }
+    if l.gems[i].pages.is_empty() { l.gems[i].pages = [Page { word: 0, words: 0, stored: 0 } for _ in 0..l.gems[i].bytes / queue.PAGE] }
+    l.stored += bytes.len()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let page = (from + at) / queue.PAGE
+        let inside = (from + at) % queue.PAGE
+        let count = std.num.min(queue.PAGE - inside, bytes.len() - at)
+        let p = l.gems[i].pages[page]
+        let part = bytes[at..at + count]
+        let first = if count >= 8 { std.bytes.load_u64_le(part, 0) } else { 0 }
+        let same = count % 8 == 0
+        if same { for k in 0..count / 8 { if std.bytes.load_u64_le(part, 8 * k) != first { same = false } } }
+        // The word from the start of the page, or zeros right behind it.
+        if !same || inside != p.stored.to_u64() || (first == 0) != (inside > 0) { l.wrong += 1 }
+        if inside == 0 { p = Page { word: first, words: count.to_u32(), stored: 0 } }
+        p.stored = (inside + count).to_u32()
+        l.gems[i].pages[page] = p
+        at += count
+    }
+}
+
+priv fn Ledger.load(mut l: Ledger, window: u64, from: u64, bytes: u64) -> Vec<u8> fails { queue.Trouble } {
+    let i = (window >> 40) - 1
+    if !l.gems[i].mappable { fail .Refused(14) }
+    if l.copies && i == 0 {
+        if from > l.copier.bytes.len() || bytes > l.copier.bytes.len() - from { fail .Refused(14) }
+        return l.copier.bytes.view_of()[from..from + bytes].to_vec()
+    }
+    l.take(i, from, bytes)?
+}
+
+/// Out of a buffer, whoever does it. Only whole pages are asked for. What was never stored is no zero.
+priv fn Ledger.take(l: Ledger, i: u64, from: u64, bytes: u64) -> Vec<u8> fails { queue.Trouble } {
+    if from % queue.PAGE != 0 || bytes % queue.PAGE != 0 || from > l.gems[i].bytes || bytes > l.gems[i].bytes - from { fail .Refused(14) }
+    if l.gems[i].pages.is_empty() { return [0xee for _ in 0..bytes] }
+    let out = std.bytes.Bytes.with_capacity(bytes)
+    for page in from / queue.PAGE..(from + bytes) / queue.PAGE {
+        let p = l.gems[i].pages[page]
+        for k in 0..queue.PAGE / 8 {
+            out.push_u64_le(if 8 * k < p.words.to_u64() { p.word } else if 8 * k < p.stored.to_u64() { 0 } else { 0xeeeeeeeeeeeeeeee })
+        }
+    }
+    out.into_vec()
+}
+
+pub layer queue.Kernel.Accounted(at: view std.sync.Mutex<Ledger>): queue.Kernel {
+    fn open_file(_die: u64) -> u64 { 1 }
+    fn ioctl(_file: u64, p: queue.Packet) -> queue.Answer { at.with { mut l => l.ioctl(p) } }
+    fn store(_file: u64, window: u64, from: u64, bytes: [u8]) fails { queue.Trouble } {
+        unwrap(at.with { mut l => try l.store(window, from, bytes) })?
+    }
+    fn load(_file: u64, window: u64, from: u64, bytes: u64) -> Vec<u8> fails { queue.Trouble } {
+        unwrap(at.with { mut l => try l.load(window, from, bytes) })?
+    }
+    fn close_file(_file: u64) {}
+    fn sleep() {}
+}
+
+priv fn unwrap<T>(move r: Result<T, queue.Trouble>) -> T fails { queue.Trouble } { match move r { .Ok(x) => x, .Err(e) => fail e } }

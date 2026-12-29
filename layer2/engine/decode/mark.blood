@@ -1,0 +1,71 @@
+namespace decode
+
+// A place in the text that a session can go back to, to try one continuation after the other. The rows of the attention
+// layers up to there stay in the cache, as nothing changes them. A recurrent layer only has the state behind the last
+// token, so a mark has a copy of that. For the published model it takes 32 MB, and only once somebody asks for a mark.
+// An edit copies no rows, except the new ones.
+
+/// The session behind its first `past` tokens, without the rows.
+priv struct Mark {
+    past: u64
+    /// Only `state` and `filter`.
+    layers: Vec<History>
+    random: Twister
+}
+
+/// Marks the end of the text and forgets the mark before. `at` is where the caller takes that end to be. Each ID has to be
+/// higher than all before it, whatever became of their marks.
+pub fn Session.mark(mut s: Session, id: u32, at: u64) fails { Error } {
+    if id <= s.mark_id || at == 0 || at != s.cache.past { fail .Mark }
+    // Before the copy, so that there are never two of them.
+    s.mark = .None
+    let layers = [History { state: h.state.clone(), filter: h.filter.clone(), ..History.new() } for h in s.cache.layers]
+    s.mark = .Some(Mark { past: at, layers, random: s.random.clone() })
+    s.mark_id = id
+}
+
+/// Puts tokens in the place of all that is behind the mark. The session is then one that never had the others, and the mark
+/// is there for the next edit. If this fails, the text behind the mark is still the old one.
+pub fn Session.edit(mut s: Session, m: Model, w: Weights, id: u32, at: u64, tokens: [u32], want: bool) needs { Projector } fails { Error } {
+    let .Some(mark) = s.mark.take() else { fail .Mark }
+    defer { s.mark = .Some(move mark) }
+    if id != s.mark_id || at != mark.past { fail .Mark }
+    // The old rows behind the mark stay until the new ones are there, as `forward` doesn't read them.
+    exchange(mut s.cache, mut mark)
+    let got = try forward(m, w, s.cache, tokens, want)
+    exchange(mut s.cache, mut mark)
+    let (draft, scores) = got?
+    s.cache.replace(at, move draft)
+    s.scores = scores
+    s.random = mark.random.clone()
+}
+
+/// Exchanges all that a step reads besides the rows. Doing it twice changes nothing.
+priv fn exchange(mut c: Cache, mut mark: Mark) {
+    std.mem.swap(mut c.past, mut mark.past)
+    for l in 0..c.layers.len() {
+        std.mem.swap(mut c.layers[l].state, mut mark.layers[l].state)
+        std.mem.swap(mut c.layers[l].filter, mut mark.layers[l].filter)
+    }
+}
+
+/// MARK ID POSITION, or EDIT and EDITPUSH with tokens behind that. There is no command that only goes back.
+priv fn on_mark(mut s: Session, m: Model, w: Weights, words: [str], want: bool) needs { Projector } fails { Error } {
+    if words.len() < 3 { fail .Mark }
+    let place = decimals(words[1..3], .Mark)?
+    let (id, at) = (place[0], place[1].to_u64())
+    if words[0] != "MARK" { return s.edit(m, w, id, at, decimals(words[3..], .Token)?, want)? }
+    if words.len() > 3 { fail .Mark }
+    s.mark(id, at)?
+}
+
+/// Digits and nothing else. `tokens` also takes a plus sign.
+priv fn decimals(words: [str], wrong: Error) -> Vec<u32> fails { Error } {
+    let out: Vec<u32> = []
+    for t in words {
+        let letters: [u8] = t
+        if !std.slice.all(letters, { c => c >= '0' && c <= '9' }) { fail wrong }
+        out.push(std.num.parse_u32(t) catch { _ => fail wrong })
+    }
+    out
+}

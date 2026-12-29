@@ -1,0 +1,215 @@
+namespace fitq37
+
+// The order of the instructions of each block, and a register for every value.
+
+/// How far an instruction may move ahead of the first one that is still waiting. More of it hides more waiting and
+/// takes more registers.
+priv const REACH: u64 = 48
+/// For the fused kernels, whose loop has twice as many products to wait for. With one warp a block the registers don't
+/// decide how many blocks a multiprocessor takes, so these can have more of them.
+priv const REACH_FUSED: u64 = 192
+
+/// One instruction that has to come later than another, and by how many cycles.
+@derive(Copy)
+priv struct Edge { to: u64, cycles: u64 }
+
+/// What has to stay in order: a read after its write, a write after what was there was read or written, and stores.
+priv fn edges(block: Vec<Inst>) -> Vec<Vec<Edge>> {
+    let out: Vec<Vec<Edge>> = []
+    let writer: Map<u64, u64> = Map.new()
+    let readers: Map<u64, Vec<u64>> = Map.new()
+    let store: Option<u64> = .None
+    for n in 0..block.len() {
+        out.push([])
+        let i = block[n]
+        let t = touches(i)
+        for r in t.reads {
+            if writer.lookup(r) is .Some(w) {
+                out[w].push(Edge { to: n, cycles: if r >= FLAGS && r < VIRTUAL { FLAG_LATENCY } else { latency(block[w].op) } })
+            }
+        }
+        for place in t.writes {
+            if writer.lookup(place) is .Some(w) {
+                out[w].push(Edge { to: n, cycles: if place == CONVERTER { CONVERSIONS_APART } else { latency(block[w].op) } })
+            }
+            for r in readers.lookup(place) ?? [] { if r != n { out[r].push(Edge { to: n, cycles: hold(block[r].op) }) } }
+        }
+        for r in t.reads {
+            let all = readers.lookup(r) ?? []
+            all.push(n)
+            readers.insert(r, all)
+        }
+        for place in t.writes {
+            writer.insert(place, n)
+            readers.insert(place, [])
+        }
+        if is_load(i.op) || is_store(i.op) {
+            if store is .Some(s) { out[s].push(Edge { to: n, cycles: 1 }) }
+        }
+        if is_store(i.op) {
+            for m in 0..n { if is_load(block[m].op) { out[m].push(Edge { to: n, cycles: 1 }) } }
+            store = .Some(n)
+        }
+        // The last instruction stays the last, and MOV R1 the first.
+        if n > 0 && block[0].d == 1 { out[0].push(Edge { to: n, cycles: 1 }) }
+        if n + 1 == block.len() && i.op is .Branch | .Exit { for m in 0..n { out[m].push(Edge { to: n, cycles: 1 }) } }
+    }
+    out
+}
+
+/// The same instructions, with those first that most others wait for.
+priv fn arrange(block: Vec<Inst>, reach: u64 = REACH) -> Vec<Inst> {
+    let after = edges(block)
+    let n = block.len()
+    // Cycles from each to the end of the block at best.
+    let rest: Vec<u64> = Vec.filled(n, 0)
+    let open: Vec<u64> = Vec.filled(n, 0)
+    for k in 0..n {
+        let at = n - 1 - k
+        for e in after[at] {
+            rest[at] = std.num.max(rest[at], rest[e.to] + e.cycles)
+            open[e.to] += 1
+        }
+    }
+    let ready: Vec<u64> = Vec.filled(n, 0)
+    let done: Vec<bool> = Vec.filled(n, false)
+    let out: Vec<Inst> = []
+    let now: u64 = 0
+    let first: u64 = 0
+    for _ in 0..n {
+        while done[first] { first += 1 }
+        let best: u64 = n
+        for k in first..std.num.min(n, first + reach) {
+            if done[k] || open[k] > 0 { continue }
+            if best == n { best = k }
+            let sooner = std.num.max(ready[k], now) < std.num.max(ready[best], now)
+            let same = std.num.max(ready[k], now) == std.num.max(ready[best], now)
+            if sooner || (same && rest[k] > rest[best]) { best = k }
+        }
+        now = std.num.max(now, ready[best])
+        done[best] = true
+        if out.len() > 0 && is_load(out[out.len() - 1].op) {
+            let brought = touches(out[out.len() - 1]).writes
+            if touches(block[best]).reads.any({ r => brought.contains(r) }) { out.push(Inst { op: .Idle }) }
+        }
+        out.push(block[best])
+        for e in after[best] {
+            open[e.to] -= 1
+            ready[e.to] = std.num.max(ready[e.to], now + e.cycles)
+        }
+        now += 1
+    }
+    out
+}
+
+/// From the first write of a value to its last use, as numbers of instructions in layout order.
+@derive(Copy)
+priv struct Life { value: u64, from: u64, to: u64, width: u64, used: bool }
+
+/// The four banks of the register file. An instruction that reads two registers of one bank takes them one after the other.
+priv fn bank(reg: u64) -> u64 { reg % 2 + reg / 4 % 2 * 2 }
+
+/// An instruction that reads part `own` of one value and part `part` of another, and how much it counts.
+@derive(Copy)
+priv struct Meeting { own: u64, value: u64, part: u64, often: u64 }
+
+/// For each value, where it meets others. In a loop that counts sixteen times.
+priv fn meetings(blocks: Vec<Vec<Inst>>, values: u64) -> Vec<Vec<Meeting>> {
+    let out: Vec<Vec<Meeting>> = []
+    for _ in 0..values { out.push([]) }
+    for b in 0..blocks.len() {
+        let last = blocks[b][blocks[b].len() - 1]
+        let often: u64 = if last.op == .Branch && last.imm == b { 16 } else { 1 }
+        for i in blocks[b] {
+            let f = form(i.op)
+            let read: Vec<u64> = []
+            for (reg, count) in [(i.a, f.a), (i.b, f.b), (i.c, f.c)] { if count == 1 && reg >= VIRTUAL { read.push(reg - VIRTUAL) } }
+            for x in read { for y in read { if x / 4 != y / 4 {
+                out[x / 4].push(Meeting { own: x % 4, value: y / 4, part: y % 4, often })
+            } } }
+        }
+    }
+    out
+}
+
+/// Registers for all values. Those that a loop is given live to its end. Returns the highest register plus one.
+/// `apart` keeps what one instruction reads in different banks where it can, and takes more registers for that.
+priv fn place_values(mut blocks: Vec<Vec<Inst>>, values: u64, apart: bool = false) -> u64 fails { Refused } {
+    let lives = [Life { value: v, from: 0, to: 0, width: 1, used: false } for v in 0..values]
+    let loops: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    for b in 0..blocks.len() {
+        let top = at
+        for i in blocks[b] {
+            let f = form(i.op)
+            for (reg, count) in [(i.d, f.d), (i.a, f.a), (i.b, f.b), (i.c, f.c)] {
+                if count == 0 || reg < VIRTUAL { continue }
+                let v = (reg - VIRTUAL) / 4
+                let part = (reg - VIRTUAL) % 4
+                let life = lives[v]
+                if !life.used { life = Life { value: v, from: at, to: at, width: 1, used: true } }
+                life.width = std.num.max(life.width, if part + count > 2 { 4 } else { part + count })
+                // Memory and exchanges read late, so nothing else may move in with them.
+                let late = is_load(i.op) || is_store(i.op) || is_exchange(i.op)
+                life.to = std.num.max(life.to, if late { at + 1 } else { at })
+                lives[v] = life
+            }
+            at += 1
+        }
+        let last = blocks[b][blocks[b].len() - 1]
+        if last.op == .Branch && last.imm == b { loops.push((top, at)) }
+    }
+    for l in mut lives { for (top, end) in loops {
+        if l.used && l.from < top && l.to >= top { l.to = std.num.max(l.to, end) }
+    } }
+
+    // The earliest first, wide ones before others that start with them.
+    let order = [l for l in lives if l.used]
+    order.sort_by({ a, b => if a.from != b.from { a.from.cmp(b.from) } else { b.width.cmp(a.width) } })
+    let until: Vec<u64> = Vec.filled(ZERO, 0) // free from this instruction on
+    until[1] = std.u64.MAX
+    let home: Vec<u64> = Vec.filled(values, ZERO)
+    let most: u64 = 2
+    let met = if apart { meetings(blocks, values) } else { Vec.filled(values, []) }
+    // The banks of all that each part of a value meets and that has its place, a bit for each.
+    let taken: Vec<u64> = Vec.filled(4 * values, 0)
+    for l in order {
+        // The first of the free places that cost least. It costs most to meet a value in its bank. To take one more bank
+        // from a value that is still without a place costs an eighth of that.
+        let r: u64 = ZERO
+        let least: u64 = std.u64.MAX
+        let k: u64 = 0
+        while k + l.width <= ZERO && least > 0 {
+            if (until.view_of()[k..(k + l.width)]).all({ t => t <= l.from }) {
+                let cost: u64 = 0
+                for m in met[l.value] {
+                    let own = bank(k + m.own)
+                    if home[m.value] == ZERO {
+                        if taken[4 * m.value + m.part] >> own & 1 == 0 { cost += m.often }
+                    } else if bank(home[m.value] + m.part) == own { cost += 8 * m.often }
+                }
+                if cost < least {
+                    least = cost
+                    r = k
+                }
+            }
+            k += l.width
+        }
+        if r == ZERO { fail .Registers }
+        for m in met[l.value] { taken[4 * m.value + m.part] |= 1 << bank(r + m.own) }
+        for k in r..(r + l.width) { until[k] = std.num.max(l.to, l.from + 1) }
+        home[l.value] = r
+        most = std.num.max(most, r + l.width)
+    }
+    for block in mut blocks { for i in mut block {
+        i.d = settled(home, i.d)
+        i.a = settled(home, i.a)
+        i.b = settled(home, i.b)
+        i.c = settled(home, i.c)
+    } }
+    most
+}
+
+priv fn settled(home: Vec<u64>, reg: u64) -> u64 {
+    if reg < VIRTUAL { reg } else { home[(reg - VIRTUAL) / 4] + (reg - VIRTUAL) % 4 }
+}

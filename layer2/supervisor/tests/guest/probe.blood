@@ -1,0 +1,195 @@
+/// Not part of the supervisor. check.sh --guest puts it beside the package, to run a live watch's own code on a real kernel without a K80:
+/// everything but the dies' sensors, with real PCIe errors, a device that is removed and a machine that sleeps. drive.py is its host.
+namespace supervisor
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("PROBE $text\n")) catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn probe(what: str, die0: str, die1: str, policy_file: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, Shim } {
+    try {
+        // A watch gives up the right to read this.
+        let chipset = std.sys.Fs.read(CHIPSET) catch { std.sys.IoError { .. } => [] }
+        let w = open_without_sensors(die0, die1, policy_file)?
+        say("a look: ${finding(mut w)}")
+        match what {
+            "look" => {}
+            "errors" => errors(mut w, die0, die1)?
+            length => sleep(mut w, length, chipset)
+        }
+    } catch {
+        Stop.Lacking { what } => {
+            say("lacking ${std.text.join(what, ", ")}")
+            return 4
+        }
+        Stop.Breach { why } => {
+            say("breach, $why")
+            return 3
+        }
+        Refused { why } => {
+            say("refused, $why")
+            return 5
+        }
+        _ => return 6
+    }
+    0
+}
+
+/// What Watch.open does, for two devices that are no K80.
+priv fn open_without_sensors(die0: str, die1: str, policy_file: str) -> Watch needs { std.sys.Fs, std.sys.Stdio, Shim } fails { Stop, Refused } {
+    let policy = read_policy(policy_file, .None)?
+    demand(Shim.begin([], 0) == 0, "no reader")?
+    let s = Search { files: Files.new(Shim.now() + SEARCH_NS), lacking: [], counters: [], totals: [], registers: [], devices: [] }
+    let _found = find_devices(mut s, die0, die1)?
+    let taint = s.files.open("the taint mask", PROC, PROCFS, "sys/kernel/tainted")?
+    if !s.lacking.is_empty() { fail Stop.Lacking { what: s.lacking } }
+    s.files.settle()?
+    say("found ${std.text.join(s.devices, " ")}")
+    let reader = std.sys.Fs.read_text("/proc/thread-self/children") ?? ""
+    say("rights: ${rights("self")} and ${rights(reader.trim())}")
+    let nothing = Die { name: "", folder: "", chip: "", config: NOWHERE, temperature: NOWHERE, power: NOWHERE, cap: NOWHERE, health: NOWHERE }
+    let w = Watch {
+        files: Files.new(Shim.now() + LOG_NS)
+        log: KernelLog.new(s.devices, [])
+        board: Board { counters: s.counters, totals: s.totals, registers: s.registers, devices: s.devices, taint, die0: nothing.clone(), die1: nothing }
+        guard: hwmon.Guard.new(policy.guard.clone(), true)
+        stale_ns: policy.guard.stale_ms * 1_000_000
+        synthetic: false, opening: false, began_ns: 0, pace: 0, taint: 0
+        slept_ns: Shim.slept()
+    }
+    read_past(mut w)?
+    say("the log had ${w.log.next} records")
+    w
+}
+
+/// The capabilities that a process has now.
+priv fn rights(process: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/$process/status") ?? ""
+    for line in text.lines() { if line.starts_with("CapEff:") { return line[7..].trim() } }
+    "unknown"
+}
+
+/// What a look at the machine finds.
+priv fn finding(mut w: Watch) -> str needs { Shim } {
+    w.files.until_ns = Shim.now() + LOG_NS
+    look_at_machine(mut w) catch {
+        Refused { why } => return "refused, $why"
+        Stop.Breach { why } => return "breach, $why"
+        _ => return "the end"
+    }
+    "nothing is wrong"
+}
+
+/// Every counter that isn't zero.
+priv fn counted(mut w: Watch) -> Vec<str> needs { Shim } fails { Stop, Refused } {
+    let out: Vec<str> = []
+    w.files.until_ns = Shim.now() + LOG_NS
+    for c in w.board.counters {
+        let text = w.files.text(c.name, c.slot)?
+        if (first_error(text, c.errors) catch { Odd { what } => .Some(what) }) is .Some(row) { out.push("${c.name}: $row") }
+    }
+    for (name, slot) in w.board.totals {
+        let count = number(mut w.files, name, slot)?
+        if count != 0 { out.push("$name: $count") }
+    }
+    out
+}
+
+priv fn pause() needs { Shim } { let _why = Shim.wait(Shim.now() + 50_000_000) }
+
+/// At once and in place. sysfs takes nothing else.
+priv fn write(path: str, at: u64, content: [u8]) needs { std.sys.Fs, std.sys.Stdio } {
+    let fd = std.sys.Fs.open(path, .WriteOnly) catch {
+        std.sys.IoError { .. } => {
+            say("can't open $path")
+            return
+        }
+    }
+    let n = std.sys.write_at_non_append_fd(fd, at, content) catch { std.sys.IoError { .. } => 0 }
+    if n != content.len() { say("can't write $path") }
+    std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => {} }
+}
+
+/// Where a device is told which errors to report: device control, in the capability PCI Express.
+priv fn device_control(config: [u8]) -> u32 {
+    let at = config[0x34]
+    while config[at.to_u64()] != 0x10 { at = config[at.to_u64() + 1] }
+    at.to_u32() + 8
+}
+
+/// An error of the last device while it has `quiet` at `at` in its configuration space and so keeps the error to itself.
+priv fn unreported(mut w: Watch, how: str, file: str, at: u32, quiet: [u8]) needs { std.sys.Fs, std.sys.Stdio, Shim } fails { Stop, Refused } {
+    let r = w.board.registers[w.board.registers.len() - 1].clone()
+    let was = w.files.bytes(r.name, r.config, at, quiet.len().to_u32())?
+    write(file, at.to_u64(), quiet)
+    say("HOST inject die1")
+    let found = "nothing is wrong"
+    for _i in 0..200 {
+        found = finding(mut w)
+        if found != "nothing is wrong" { break }
+        pause()
+    }
+    say("$how: $found")
+    say("counters above zero: ${counted(mut w)?.len()}")
+    write(file, at.to_u64(), was)
+    write(file, r.at.to_u64() + 4, b"\xff\xff\xff\xff")
+    say("cleared: ${finding(mut w)}")
+}
+
+priv fn errors(mut w: Watch, die0: str, die1: str) needs { std.sys.Fs, std.sys.Stdio, Shim } fails { Stop, Refused } {
+    // A program's own words in the log.
+    write("/dev/kmsg", 0, b"<0>BUG: a program says so\n")
+    let before = w.log.next
+    say("a program wrote BUG: ${finding(mut w)}, ${w.log.next - before} record")
+
+    let file = "/sys/bus/pci/devices/$die1/config"
+    let last = w.board.registers[w.board.registers.len() - 1].clone()
+    let control = device_control(w.files.bytes(last.name, last.config, 0, 256)?)
+    unreported(mut w, "told not to report", file, control, b"\x00\x00")?
+    unreported(mut w, "masked", file, last.at + 8, b"\x00\x00\x10\x00")?
+
+    // The same error of a device that reports it. The kernel logs it, counts it and clears the register.
+    say("HOST inject die0")
+    for _i in 0..200 {
+        if !counted(mut w)?.is_empty() { break }
+        pause()
+    }
+    for _i in 0..5 { pause() }
+    say("a device that reports: ${finding(mut w)}")
+    for row in counted(mut w)? { say("counter $row") }
+
+    // The files stay open. Another device in the same place isn't the one that was opened.
+    let open = w.board.counters[w.board.counters.len() - 1].clone()
+    write("/sys/bus/pci/devices/$die1/remove", 0, b"1")
+    say("removed: ${answer_of(mut w.files, open)}")
+    write("/sys/bus/pci/rescan", 0, b"1")
+    say("another in its place: ${std.sys.Fs.exists(file) ?? false}, and the open file: ${answer_of(mut w.files, open)}")
+}
+
+priv fn answer_of(mut f: Files, c: Counter) -> str needs { Shim } {
+    let _text = f.text(c.name, c.slot) catch {
+        Refused { why } => return why
+        _ => return "the end"
+    }
+    "it answers"
+}
+
+/// Here QEMU's chipset keeps the place of the extended configuration space, and loses it in a sleep. The firmware of a real machine has to
+/// bring it back.
+const CHIPSET: str = "/sys/bus/pci/devices/0000:00:00.0/config"
+const EXTENDED_AT: u64 = 0x60
+
+/// What one look after the other finds.
+priv fn sleep(mut w: Watch, length: str, chipset: [u8]) needs { std.sys.Fs, std.sys.Stdio, Shim } {
+    write("/sys/power/mem_sleep", 0, b"deep")
+    say("HOST $length")
+    write("/sys/power/state", 0, b"mem")
+    let found = finding(mut w)
+    while found.starts_with("breach, the kernel's log: ") {
+        say("$length: $found")
+        found = finding(mut w)
+    }
+    say("$length: $found")
+    write(CHIPSET, EXTENDED_AT, chipset[EXTENDED_AT..EXTENDED_AT + 8])
+    say("$length, with the registers: ${finding(mut w)}")
+}

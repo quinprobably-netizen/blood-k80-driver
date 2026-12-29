@@ -1,0 +1,26 @@
+# clang's reading of nvml.h from CUDA 11.4.3, sha256 daaeca12d4a21702d4ee0d71fa1478dcb75c60fead9ad429dde298f3dcaa7133
+# symbol, result, parameters. ptr covers opaque handles as well as out-parameters.
+nvmlDeviceGetApplicationsClock i32 ptr i32 ptr
+nvmlDeviceGetClockInfo i32 ptr i32 ptr
+nvmlDeviceGetComputeRunningProcesses_v2 i32 ptr ptr ptr
+nvmlDeviceGetCurrPcieLinkGeneration i32 ptr ptr
+nvmlDeviceGetCurrPcieLinkWidth i32 ptr ptr
+nvmlDeviceGetCurrentClocksThrottleReasons i32 ptr ptr
+nvmlDeviceGetEccMode i32 ptr ptr ptr
+nvmlDeviceGetEnforcedPowerLimit i32 ptr ptr
+nvmlDeviceGetHandleByIndex_v2 i32 i32 ptr
+nvmlDeviceGetHandleByPciBusId_v2 i32 ptr ptr
+nvmlDeviceGetMemoryErrorCounter i32 ptr i32 i32 i32 ptr
+nvmlDeviceGetMemoryInfo i32 ptr ptr
+nvmlDeviceGetName i32 ptr ptr i32
+nvmlDeviceGetPerformanceState i32 ptr ptr
+nvmlDeviceGetPowerUsage i32 ptr ptr
+nvmlDeviceGetRetiredPages i32 ptr i32 ptr ptr
+nvmlDeviceGetRetiredPagesPendingStatus i32 ptr ptr
+nvmlDeviceGetTemperature i32 ptr i32 ptr
+nvmlDeviceGetTotalEccErrors i32 ptr i32 i32 ptr
+nvmlDeviceGetUUID i32 ptr ptr i32
+nvmlDeviceGetUtilizationRates i32 ptr ptr
+nvmlInit_v2 i32
+nvmlShutdown i32
+nvmlSystemGetDriverVersion i32 ptr i32

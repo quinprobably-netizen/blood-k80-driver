@@ -1,0 +1,75 @@
+2026-12-28, Blood 0.0.19, offline, on the files with the SHA-256 at the end. Durations of launches are made up. See README.md.
+The programs for two vectors are those of 8efb051, the planner and the executor those of 10580b2. No card took part.
+
+$ check.sh
+ok: check
+ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0
+slowest tests 3:
+  42723 ms  drm_ffi.the first trouble with pairs is the last call for both dies, no device
+  41983 ms  drm_ffi.the first trouble with pairs is the last call for both dies, no answer
+  41013 ms  drm_ffi.the first trouble with pairs is the last call for both dies, refused
+PASSED
+
+$ check.sh --clock
+serial: 133888 bytes as the scalar decoder, 282 launches. Beside one of the other die: 0 of 248 on die 0, 0 of 34 on die 1. 1.00 launches at once while there was any, 5917 ms. 0 of 2780 host writes went to a die with a launch under way, 0 bytes
+clocked: 133888 bytes as the scalar decoder, 282 launches. Beside one of the other die: 35 of 248 on die 0, 34 of 34 on die 1. 1.13 launches at once while there was any, 5370 ms. 983 of 2798 host writes went to a die with a launch under way, 889744 bytes
+failures: each of the 142 steps from the first EXEC, number 295, to the end of the work refused with EIO: exit 1, no output and not one more call. 8 of them left both dies with work under way, 101 one, 33 none
+failures: the first step of the clearing up, number 437 of 630, refused: exit 1, no output. 77 more calls, by Bank.close for the rest of that die
+failures: 10 looks at unfinished work refused with EIO, 7 with both dies at work: the same
+failures: 3 calls that never came back (step 295, step 366, wait 41): exit 3, no output and not one more call
+failures: 2:after:y:12:3, on die 0: fitq: stopped Stop.Invalid { 0: Invalid.Mismatch { 0: 3 } }
+failures: 3:after:y:12:3, on die 1: fitq: stopped Stop.Invalid { 0: Invalid.Mismatch { 0: 131 } }
+failures: 1:fault, on die 1: fitq: stopped Stop.Die { 0: 1, 1: Error.GivenUp { 0: Stage.Input } }
+PASSED
+
+$ check.sh --mutants
+unchanged: ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0
+caught  one die at a time: a board with one die, both dies compute at once, and the next launch is written meanwhile, two tokens take the launches of one
+caught  nothing written ahead: a write that did not arrive, an input is sent to a workspace once, both dies compute at once, and the next launch is written meanwhile, the dies share no channel, no stack and no workspace, two inputs are sent to a workspace once, and one of them only from the front, two tokens take the launches of one
+caught  rows at the start of the answer: a launch reads only sealed weights of its own die, a launch that never ends keeps the other die's answers back, a launch that went wrong on one die ends both, a prompt goes through the layers two tokens at a time, a stage without repeats makes the same calls and leaves the same bytes either way, a write that did not arrive, an input is sent to a workspace once, answers belong to their calls, whichever die is first, both dies compute at once, and the next launch is written meanwhile, every format for two tokens at once, whichever die is first, new and known matrices, pairs and single calls, in one order and in the other, nobody gets pairs without asking, the dies share no channel, no stack and no workspace, trouble with the second vector alone ends both dies, two inputs are sent to a workspace once, and one of them only from the front, two tokens take the launches of one, two vectors that need the larger workspaces
+caught  the next launch into the workspace of the running one: a board with one die, a launch reads only sealed weights of its own die, a launch that never ends keeps the other die's answers back, a launch that went wrong on one die ends both, a prompt goes through the layers two tokens at a time, a stage without repeats makes the same calls and leaves the same bytes either way, a write that did not arrive, an input is sent to a workspace once, answers belong to their calls, whichever die is first, both dies compute at once, and the next launch is written meanwhile, every format for two tokens at once, whichever die is first, new and known matrices, pairs and single calls, in one order and in the other, nobody gets pairs without asking, the dies share no channel, no stack and no workspace, trouble with the second vector alone ends both dies, two inputs are sent to a workspace once, and one of them only from the front, two tokens take the launches of one, two vectors that need the larger workspaces
+caught  any x is the right one: a board with one die, a prompt goes through the layers two tokens at a time, a stage without repeats makes the same calls and leaves the same bytes either way, answers belong to their calls, whichever die is first, both dies compute at once, and the next launch is written meanwhile, every format for two tokens at once, whichever die is first, nobody gets pairs without asking, the dies share no channel, no stack and no workspace, two inputs are sent to a workspace once, and one of them only from the front, two tokens take the launches of one, two vectors that need the larger workspaces
+caught  x is sent every time: an input is sent to a workspace once, two inputs are sent to a workspace once, and one of them only from the front
+caught  no comparison: a launch that went wrong on one die ends both, trouble with the second vector alone ends both dies
+caught  only the first 128 rows of a slab: a launch that went wrong on one die ends both, trouble with the second vector alone ends both dies
+caught  the last slab is not compared: a launch that went wrong on one die ends both
+caught  no poison after trouble: a launch that never ends keeps the other die's answers back, a launch that went wrong on one die ends both, a stage is refused as a whole, before any call, a write that did not arrive, trouble with the second vector alone ends both dies, two vectors that need the larger workspaces
+caught  poison for one die: a board that could not grow does nothing any more, a launch that never ends keeps the other die's answers back, a launch that went wrong on one die ends both, a write that did not arrive, trouble with the second vector alone ends both dies
+caught  a number used twice: a board with one die, a launch reads only sealed weights of its own die, a launch that never ends keeps the other die's answers back, a launch that went wrong on one die ends both, a prompt goes through the layers two tokens at a time, a stage without repeats makes the same calls and leaves the same bytes either way, a write that did not arrive, an input is sent to a workspace once, answers belong to their calls, whichever die is first, both dies compute at once, and the next launch is written meanwhile, every format for two tokens at once, whichever die is first, new and known matrices, pairs and single calls, in one order and in the other, nobody gets pairs without asking, the dies share no channel, no stack and no workspace, trouble with the second vector alone ends both dies, two inputs are sent to a workspace once, and one of them only from the front, two tokens take the launches of one, two vectors that need the larger workspaces
+caught  weights not asked about: a launch reads only sealed weights of its own die
+caught  x not read back: a write that did not arrive
+caught  a bad number noticed late: a stage is refused as a whole, before any call
+caught  pairs without asking: an input is sent to a workspace once, both dies compute at once, and the next launch is written meanwhile, nobody gets pairs without asking, two calls for one matrix share a launch, wherever they are in the stage, two tokens take the launches of one
+caught  a launch for two matrices: a board with one die, a prompt goes through the layers two tokens at a time, a stage without repeats makes the same calls and leaves the same bytes either way, every format for two tokens at once, whichever die is first, new and known matrices, pairs and single calls, in one order and in the other, nobody gets pairs without asking, the dies share no channel, no stack and no workspace, trouble with the second vector alone ends both dies, two calls for one matrix share a launch, wherever they are in the stage, two inputs are sent to a workspace once, and one of them only from the front, two tokens take the launches of one, two vectors that need the larger workspaces
+caught  both vectors to the first call: a board with one die, a prompt goes through the layers two tokens at a time, every format for two tokens at once, whichever die is first, new and known matrices, pairs and single calls, in one order and in the other, nobody gets pairs without asking, the dies share no channel, no stack and no workspace, trouble with the second vector alone ends both dies, two inputs are sent to a workspace once, and one of them only from the front, two tokens take the launches of one, two vectors that need the larger workspaces
+caught  the first vector twice: a board with one die, a prompt goes through the layers two tokens at a time, every format for two tokens at once, whichever die is first, new and known matrices, pairs and single calls, in one order and in the other, nobody gets pairs without asking, the dies share no channel, no stack and no workspace, trouble with the second vector alone ends both dies, two inputs are sent to a workspace once, and one of them only from the front, two tokens take the launches of one, two vectors that need the larger workspaces
+caught  the second vector is not compared: trouble with the second vector alone ends both dies
+caught  two inputs count as there if the first is: a prompt goes through the layers two tokens at a time, two inputs are sent to a workspace once, and one of them only from the front
+caught  one input is taken from behind another: a board with one die, a prompt goes through the layers two tokens at a time, nobody gets pairs without asking, the dies share no channel, no stack and no workspace, two inputs are sent to a workspace once, and one of them only from the front, two tokens take the launches of one
+caught  a launch for one with two inputs: a board with one die, a prompt goes through the layers two tokens at a time, every format for two tokens at once, whichever die is first, new and known matrices, pairs and single calls, in one order and in the other, nobody gets pairs without asking, the dies share no channel, no stack and no workspace, trouble with the second vector alone ends both dies, two inputs are sent to a workspace once, and one of them only from the front, two tokens take the launches of one, two vectors that need the larger workspaces
+caught  two inputs past the end of x: two vectors that need the larger workspaces
+caught  the first workspace does not grow: a board that could not grow does nothing any more, two vectors that need the larger workspaces, workspaces grow where two vectors do not fit, and nowhere else
+caught  the second workspace does not grow: a board that could not grow does nothing any more, workspaces grow where two vectors do not fit, and nowhere else
+caught  both workspaces get the same buffer: a board that could not grow does nothing any more, two vectors that need the larger workspaces, workspaces grow where two vectors do not fit, and nowhere else
+caught  room for the rows of both dies on each: room for two vectors in the published shapes, workspaces grow where two vectors do not fit, and nowhere else
+caught  no poison after a board could not grow: a board that could not grow does nothing any more
+29 planted mistakes, all caught
+PASSED
+
+cf841a2bfcff74a080259c373d1b72efc392c25ab12742e4ffdcc31e86bc398a  worker/device.blood
+6225ba9bae8af39956d6b722a8a46bab35f31ca4f81ab71a033f3381b0bc6e91  worker/native.blood
+f3fea52fb7ffdab7b8bada4fb2f1d3c1b09c7137c00d9b584216828f8b67763f  worker/pairs.blood
+34dc27d5160fd7aee1d2809808349704ff2cecda10a66f1ca715c7034738f399  worker/pairs_tests.blood
+96ac3b1f60599e2488159589e40e0eb830f27843e362c7459d1f59098fd6c68e  worker/scheduler.blood
+51f9180225fc0a93b992dd5503a6bcd9d593f3baa0f42828717961b3374eedd2  worker/scheduler_card_tests.blood
+bd9e65a982eb06d4a9566ab616c0708daa7830367a5cf4caae6aa81108f6b072  worker/scheduler_tests.blood
+33ef5e612735e092d063f454b211d210ea8faa7ec84ee93644f35748fb09a1ea  worker/math.blood
+c5d636f06c21d4d1415b33383735e39951d240d0299c06b897489f5b1d4bf446  execute/run.blood
+147e5045e3a407de8953357e78d616000036e13b9e5fc3aad5b3d6253fe425d5  resident/bank.blood
+11c5bc52543647df4ee0539d1194b5f6c96330e0bf53f9b8b62f9d354279d390  check-schedule/check.py
+5928a0484d9ea8dafbb51cfdeef7bbdee9ce16a5ae4366e4720230361b75903b  check-schedule/clock_card.c
+0d24f1b0833e673986c2cffb88bfeab2267292fe9099670e5aaa0fa7a7a15f81  ../drm_ffi/drm_worker.c
+837f0b821014ee2a08d65aec130766caadee0eebddf00fd90b47754bcb266510  ../drm_ffi/fake_drm.c
+23cea0e2e3fe88c9ca9ee771d204c49ae97dc4155d9ed51d59cbfd480a4cf104  ../fitq37/projection/compiler/kernel.blood
+2a75037d6798fc69a133b8fd14d91971d094b63a993ddb35208787970d496bf0  ../fitq37/projection/compiler/order.blood
+9c1000fcb6dad1a546fb025ca0dfdbea4a1302ddc6d46b9de94c2c9f404caf54  ../fitq37/launch/planner/codes.blood

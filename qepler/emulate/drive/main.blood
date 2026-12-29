@@ -1,0 +1,109 @@
+/// Runs FITQ jobs in pairs, one on each die, through the owner in k80/ on the offline library. Only check.py starts it.
+/// It gets the image and the inputs, never an expected answer.
+namespace drive
+
+// Links the test library only, so this program can never start on a real driver.
+priv extern service Lock {
+    fn fake() -> i32 = "k80_fake_driver"
+}
+
+priv const BANK: u64 = 268435456
+
+priv fn take(b: [u8], mut at: u64, count: u64) -> Vec<u32> fails { k80.Fault } {
+    if at > b.len() || count > (b.len() - at) / 4 { fail .Bounds("short job") }
+    let words = [std.bytes.load_u32_le(b, at + 4 * i) for i in 0..count]
+    at += 4 * count
+    words
+}
+
+/// One job on its die: code, rows, inputs and 1 with a mask, then x, row scales, both signs, the streams in the order of
+/// version 4 and the mask.
+priv fn place(mut dev: k80.K80, die: k80.Die, b: [u8], mut at: u64) -> k80.PartPlan needs { cuda.Api } fails { k80.Fault } {
+    let h = take(b, mut at, 4)?
+    let rows = h[1].to_u64()
+    let inputs = h[2].to_u64()
+    if h[3] > 1 { fail .Bounds("mask") }
+    let p = dev.reserve_part(die, h[0].to_u64(), rows, inputs, 0, h[3] == 1)?
+    let x = take(b, mut at, inputs)?
+    let scales = take(b, mut at, rows)?
+    let input_signs = take(b, mut at, inputs / 32)?
+    let output_signs = take(b, mut at, rows / 32)?
+    dev.upload_u32_chunked(die, p.streams, take(b, mut at, p.streams_bytes / 4)?.view_of())?
+    if b.len() - at < p.mask_bytes { fail .Bounds("short mask") }
+    dev.upload_part_metadata(die, p, scales.view_of(), input_signs.view_of(), output_signs.view_of(), b[at..(at + p.mask_bytes)])?
+    at += p.mask_bytes
+    dev.upload_u32_chunked(die, p.x, x.view_of())?
+    dev.fill_bank_u32_async(die, p.y, k80.UNWRITTEN, rows)?
+    dev.fill_bank_u32_async(die, p.scratch, k80.UNWRITTEN, inputs + 128)?
+    p
+}
+
+/// Both launches of a job. With `warps` over 1 the projection gets the block of NVIDIA's kernels, which this image doesn't take.
+priv fn start(mut dev: k80.K80, die: k80.Die, p: k80.PartPlan, input: u64, project: u64, warps: u32) needs { cuda.Api } fails { k80.Fault } {
+    let b = dev.bank_base(die)
+    let mask: u64 = if p.mask == 0 { 0 } else { b + p.mask }
+    let args: [u64; 10] = [
+        b + p.streams, b + p.scales, b + p.input_signs, b + p.output_signs, mask, b + p.x, b + p.y, b + p.scratch, p.rows, p.cols
+    ]
+    let turn = args
+    turn[6] = 0
+    dev.launch_u64(die, false, input, [(p.cols / 128).to_u32(), 1, 1], [32, 1, 1], 0, turn)?
+    let shared: u32 = if warps > 1 { 512 * warps } else { 0 }
+    dev.launch_u64(die, false, project, [(p.rows / 128).to_u32(), 1, 1], [32, warps, 1], shared, args)?
+}
+
+priv fn run(move image: Vec<u8>, b: [u8], warps: u32) -> std.bytes.Bytes needs { cuda.Api } fails { k80.Fault } {
+    let dev = k80.K80.open(k80.Config {
+        generation: 1, bank_bytes: [BANK, BANK], headroom_bytes: k80.DEFAULT_HEADROOM, stage_bytes: 65536,
+        batch_enabled: false, two_streams: false, check_pci_bus: true,
+        wait_timeout_ms: k80.DEFAULT_WAIT_TIMEOUT_MS, ctx_flags: cuda.CTX_SCHED_SPIN,
+        lease: .Snapshot { pace: 100, age_ms: 0 },
+        fitq_module: .Bytes(image), resident_cubin: .None, codes: [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    })?
+    defer k80.K80.release(move dev)
+    // Every kernel is looked up once. The library has 32 places for them on a die.
+    let inputs: [u64; 2] = [0, 0]
+    let projects: [[u64; 9]; 2] = [[0; 9], [0; 9]]
+    for die in [k80.Die.Zero, .One] {
+        inputs[die.index()] = dev.find_function(die, "fitq_input", false)?
+        for code in 0..9 { projects[die.index()][code] = dev.find_function(die, k80.project_kernel_name(code)?, false)? }
+    }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < b.len() {
+        let left = place(mut dev, .Zero, b, mut at)?
+        let right = place(mut dev, .One, b, mut at)?
+        let plans = [left, right]
+        for die in [k80.Die.Zero, .One] {
+            let p = plans[die.index()].clone()
+            start(mut dev, die, p, inputs[die.index()], projects[die.index()][p.code], warps)?
+        }
+        dev.sync_both()?
+        for die in [k80.Die.Zero, .One] {
+            let p = plans[die.index()].clone()
+            out.push_bytes(dev.download_chunked(die, p.scratch, p.scratch_bytes)?.view_of())
+            out.push_bytes(dev.download_chunked(die, p.y, p.y_bytes)?.view_of())
+        }
+    }
+    dev.close()?
+    if cuda.quarantined() { fail .Quarantined }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, cuda.Api, Lock } {
+        if Lock.fake() != 1 { return 4 }
+        let args = std.os.args()
+        if args.len() != 3 || (args[0] != "run" && args[0] != "warps") { return 2 }
+        let image = std.sys.Fs.read(args[1]) catch { std.sys.IoError { .. } => return 2 }
+        let data = std.sys.Fs.read(args[2]) catch { std.sys.IoError { .. } => return 2 }
+        match (try run(move image, data.view_of(), if args[0] == "warps" { 4 } else { 1 })) {
+            .Ok(bytes) => std.sys.Stdio.write_out(bytes.view_of()) catch { std.sys.IoError { .. } => return 1 }
+            .Err(f) => {
+                std.sys.Stdio.eprintln("drive fault $f quarantine=${cuda.quarantined()}")
+                return 3
+            }
+        }
+        0
+    }
+}

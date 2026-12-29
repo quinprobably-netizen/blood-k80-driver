@@ -1,0 +1,212 @@
+namespace decode
+
+// Which tensor does what. Names and shapes are those of the published model, and a tensor that nothing uses is an error,
+// so a plan that exists says that the config and the index describe the same network.
+
+/// Logits of the gains between a sublayer and the residual streams.
+@derive(Copy, Eq)
+pub struct Connection { pub read: u64, pub retention: u64, pub write: u64 }
+
+@derive(Eq)
+pub struct Recurrent {
+    pub query: u64
+    pub key: u64
+    pub value: u64
+    pub gate: u64
+    pub out: u64
+    pub beta: u64
+    pub decay: u64
+    pub filter: u64
+    pub decay_scale: u64
+    pub decay_shift: u64
+    pub norm: u64
+}
+
+@derive(Eq)
+pub struct Attention {
+    pub query: u64
+    pub key: u64
+    pub value: u64
+    pub out: u64
+    pub index_key: u64
+    pub key_scale: u64
+    pub key_shift: u64
+    pub index_query: u64
+    pub query_scale: u64
+    pub query_shift: u64
+    pub index_weights: u64
+}
+
+@derive(Eq)
+pub enum Mixing { Recurrent(Recurrent), Attention(Attention) }
+
+/// The two matrices around the activation: the feed-forward of a dense layer, or the shared expert.
+@derive(Copy, Eq)
+pub struct Pair { pub first: u64, pub second: u64 }
+
+pub struct Experts {
+    pub read: u64
+    pub norm: u64
+    pub gate: u64
+    pub bias: u64
+    pub down: u64
+    pub up: u64
+    pub out_norm: u64
+    pub all: Vec<Pair>
+}
+
+pub struct Layer {
+    pub mixing: Mixing
+    pub around_mixer: Connection
+    pub mixer_norm: u64
+    /// Both unused if nothing follows the mixer.
+    pub around_after: Connection
+    pub after_norm: u64
+    /// The dense feed-forward, or the shared expert.
+    pub after: Pair
+    pub experts: Option<Experts>
+}
+
+pub struct Plan {
+    pub config: Config
+    pub layers: Vec<Layer>
+    pub embedding: u64
+    pub read: u64
+    pub norm: u64
+    pub head: u64
+}
+
+/// Looks names up and remembers which ones it has seen.
+priv struct Search { used: Vec<bool>, left: u64 }
+
+priv fn take(x: Index, mut s: Search, name: str, rows: u64, inputs: u64, right: bool) -> u64 fails { Unusable } {
+    let i = x.find(name)?
+    let t = x.tensors[i]
+    if t.rows != rows || t.inputs != inputs { fail Unusable { what: "$name: ${t.rows} by ${t.inputs}, not $rows by $inputs" } }
+    if !right { fail Unusable { what: "$name: a type that nothing here can read" } }
+    if !s.used[i] {
+        s.used[i] = true
+        s.left -= 1
+    }
+    i
+}
+
+/// A projection.
+priv fn packed(x: Index, mut s: Search, name: str, rows: u64, inputs: u64) -> u64 fails { Unusable } {
+    let i = x.find(name)?
+    take(x, mut s, name, rows, inputs, x.tensors[i].kind is .Packed(_))?
+}
+
+/// A matrix that the host multiplies.
+priv fn half(x: Index, mut s: Search, name: str, rows: u64, inputs: u64) -> u64 fails { Unusable } {
+    let i = x.find(name)?
+    take(x, mut s, name, rows, inputs, x.tensors[i].kind is .Half && inputs % 8 == 0)?
+}
+
+/// Numbers that a model keeps as FP32.
+priv fn plain(x: Index, mut s: Search, name: str, rows: u64, inputs: u64) -> u64 fails { Unusable } {
+    let i = x.find(name)?
+    take(x, mut s, name, rows, inputs, !(x.tensors[i].kind is .Packed(_)))?
+}
+
+priv fn connection(x: Index, mut s: Search, c: Config, p: str) -> Connection fails { Unusable } {
+    Connection {
+        read: plain(x, mut s, "$p.reader.read_logit", c.streams, 1)?
+        retention: plain(x, mut s, "$p.writer.retention_logit", c.streams, 1)?
+        write: plain(x, mut s, "$p.writer.write_logit", c.streams, 1)?
+    }
+}
+
+priv fn mixing(x: Index, mut s: Search, c: Config, kind: Mixer, p: str) -> Mixing fails { Unusable } {
+    if kind is .Recurrent {
+        let out = c.state_heads * c.state_value
+        return .Recurrent(Recurrent {
+            query: packed(x, mut s, "$p.q_proj", c.state_heads * c.state_key, c.hidden)?
+            key: packed(x, mut s, "$p.k_proj", c.state_heads * c.updates * c.state_key, c.hidden)?
+            value: packed(x, mut s, "$p.v_proj", c.state_heads * c.updates * c.state_value, c.hidden)?
+            gate: packed(x, mut s, "$p.o_gate_proj", out, c.hidden)?
+            out: packed(x, mut s, "$p.o_proj", c.hidden, out)?
+            beta: half(x, mut s, "$p.beta_proj.weight", c.state_heads * c.updates, c.hidden)?
+            decay: half(x, mut s, "$p.decay_proj.weight", c.state_heads, c.hidden)?
+            filter: plain(x, mut s, "$p.conv1d.weight", c.channels(), c.taps)?
+            decay_scale: plain(x, mut s, "$p.A_log", c.state_heads, 1)?
+            decay_shift: plain(x, mut s, "$p.dt_bias", c.state_heads, 1)?
+            norm: plain(x, mut s, "$p.o_norm.weight", out, 1)?
+        })
+    }
+    .Attention(Attention {
+        query: packed(x, mut s, "$p.q_proj", c.heads * c.head, c.hidden)?
+        key: packed(x, mut s, "$p.k_proj", c.head, c.hidden)?
+        value: packed(x, mut s, "$p.v_proj", c.head, c.hidden)?
+        out: packed(x, mut s, "$p.o_proj", c.hidden, c.heads * c.head)?
+        index_key: half(x, mut s, "$p.indexer_wk.weight", c.index_head, c.hidden)?
+        key_scale: plain(x, mut s, "$p.indexer_k_norm.weight", c.index_head, 1)?
+        key_shift: plain(x, mut s, "$p.indexer_k_norm.bias", c.index_head, 1)?
+        index_query: half(x, mut s, "$p.indexer_wq_b.weight", c.index_heads * c.index_head, c.hidden)?
+        query_scale: plain(x, mut s, "$p.indexer_q_input_norm.weight", c.hidden, 1)?
+        query_shift: plain(x, mut s, "$p.indexer_q_input_norm.bias", c.hidden, 1)?
+        index_weights: half(x, mut s, "$p.indexer_weights_proj.weight", c.index_heads, c.hidden)?
+    })
+}
+
+priv fn experts(x: Index, mut s: Search, c: Config, p: str) -> Experts fails { Unusable } {
+    let all: Vec<Pair> = []
+    for e in 0..c.experts {
+        all.push(Pair {
+            first: packed(x, mut s, "$p.experts.$e.w1", c.expert_hidden, c.latent)?
+            second: packed(x, mut s, "$p.experts.$e.w2", c.latent, c.expert_hidden)?
+        })
+    }
+    Experts {
+        read: plain(x, mut s, "$p.shortcut_moe_reader.read_logit", c.streams, 1)?
+        norm: plain(x, mut s, "$p.shortcut_moe_pre_norm.weight", c.hidden, 1)?
+        gate: half(x, mut s, "$p.gate.weight", c.experts, c.hidden)?
+        bias: plain(x, mut s, "$p.router_biases", c.experts, 1)?
+        down: packed(x, mut s, "$p.routed_expert_down_proj", c.latent, c.hidden)?
+        up: packed(x, mut s, "$p.routed_expert_up_proj", c.hidden, c.latent)?
+        out_norm: plain(x, mut s, "$p.routed_expert_norm.weight", c.latent, 1)?
+        all
+    }
+}
+
+pub fn Plan.of(config: Config, x: Index) -> Plan fails { Unusable } {
+    let c = config.clone()
+    let s = Search { used: Vec.filled(x.tensors.len(), false), left: x.tensors.len() }
+    let layers: Vec<Layer> = []
+    for l in 0..c.blocks.len() {
+        let p = "layers.$l"
+        let layer = Layer {
+            mixing: mixing(x, mut s, c, c.blocks[l].mixer, "$p.mixer")?
+            around_mixer: connection(x, mut s, c, "$p.attention_connection")?
+            mixer_norm: plain(x, mut s, "$p.attention_norm.weight", c.hidden, 1)?
+            around_after: Connection { read: 0, retention: 0, write: 0 }
+            after_norm: 0
+            after: Pair { first: 0, second: 0 }
+            experts: .None
+        }
+        if !(c.blocks[l].after is .Nothing) {
+            layer.around_after = connection(x, mut s, c, "$p.ffn_connection")?
+            layer.after_norm = plain(x, mut s, "$p.ffn_norm.weight", c.hidden, 1)?
+            let routed = c.blocks[l].after is .Experts
+            let wide = if routed { c.expert_hidden } else { c.dense_hidden }
+            layer.after = Pair {
+                first: packed(x, mut s, if routed { "$p.ffn.shared_w1" } else { "$p.ffn.w1" }, wide, c.hidden)?
+                second: packed(x, mut s, if routed { "$p.ffn.shared_w2" } else { "$p.ffn.w2" }, c.hidden, wide)?
+            }
+            if routed { layer.experts = .Some(experts(x, mut s, c, "$p.ffn")?) }
+        }
+        layers.push(move layer)
+    }
+    let out = Plan {
+        embedding: plain(x, mut s, "embed_tokens.weight", c.vocabulary, c.hidden)?
+        read: plain(x, mut s, "wide_residual_readout.read_logit", c.streams, 1)?
+        norm: plain(x, mut s, "norm.weight", c.hidden, 1)?
+        head: packed(x, mut s, "lm_head", c.vocabulary, c.hidden)?
+        layers: move layers
+        config: move c
+    }
+    if s.left > 0 { for i in 0..s.used.len() { if !s.used[i] {
+        fail Unusable { what: "${s.left} tensors have no place in this network, the first is ${x.names[i]}" }
+    } } }
+    out
+}

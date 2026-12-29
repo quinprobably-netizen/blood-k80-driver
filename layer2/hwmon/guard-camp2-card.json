@@ -1,0 +1,32 @@
+{
+  "schema": "k80-guard-config/1",
+  "heat_millicelsius": {"hold": 64000, "trim": 66000, "halve": 68000, "stop": 70000},
+  "die0_microwatts": {"hold": 90000000, "trim": 92000000, "halve": 94500000, "stop": 97000000},
+  "die1_microwatts": {"hold": 103000000, "trim": 105000000, "halve": 108500000, "stop": 111000000},
+  "board_microwatts": {"hold": 193000000, "trim": 197000000, "halve": 202000000, "stop": 207000000},
+  "stale_ms": 450,
+  "step_ms": 500,
+  "settle_ms": 2500,
+  "warm_samples": 8,
+  "start_pace_percent": 30,
+  "max_pace_percent": 44,
+  "require_enforced_cap": false,
+  "require_ecc": true,
+  "corrected_rise_max": 0,
+  "ecc_baseline": {
+    "die0": {
+      "volatile_corrected": 0,
+      "lifetime_dram_corrected": 0,
+      "lifetime_dram_uncorrected": 0,
+      "retired_single_bit": 0,
+      "retired_double_bit": 0
+    },
+    "die1": {
+      "volatile_corrected": 0,
+      "lifetime_dram_corrected": 1281,
+      "lifetime_dram_uncorrected": 161,
+      "retired_single_bit": 1,
+      "retired_double_bit": 7
+    }
+  }
+}

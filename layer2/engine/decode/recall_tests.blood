@@ -1,0 +1,104 @@
+namespace decode
+
+// Rows that a device may keep: under which names attention asks for them, and what a wrong answer must not do.
+
+/// One look at a table as it was asked for, with its answer.
+priv struct Recalled { from: Table, op: fitq37.MathOp, rows: u64, width: u64, a: Vec<u32>, y: Vec<u32> }
+
+/// All looks so far, and what is wrong with the answer of number `at`.
+priv struct Recalls { all: Vec<Recalled>, at: u64, slip: Slip }
+
+layer Projector.Named(w: view Weights, log: view std.sync.Mutex<Recalls>): Projector {
+    fn run(stage: Stage) -> Vec<Vec<f32>> fails { Fault } { quick(w, stage) }
+    fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { Fault } { math_ref(op, rows, width, a, b, k)? }
+    fn recall(from: Table, op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32]) -> Vec<u32> fails { Fault } {
+        let y = math_ref(op, rows, width, a, b, NO_FACTOR) catch { _ => fail .Lost }
+        let slip = log.with { mut n =>
+            let now = if n.all.len() == n.at { n.slip } else { Slip.Nothing }
+            n.all.push(Recalled { from, op, rows, width, a: a.to_vec(), y: y.clone() })
+            now
+        }
+        match slip {
+            .Refused => fail .Refused,
+            .Lost => fail .Lost,
+            .Shorter => { let _ = y.pop() ?? 0 },
+            .Longer => y.push(0),
+            .NotANumber => { y[0] = 0x7fffffff },
+            .Infinite => { y[0] = 0xff800000 },
+            .Nothing => {},
+        }
+        y
+    }
+}
+
+priv fn recalls(at: u64, slip: Slip) -> std.sync.Mutex<Recalls> { std.sync.Mutex.new(Recalls { all: [], at, slip }) }
+
+priv fn recorded(move log: std.sync.Mutex<Recalls>) -> Vec<Recalled> { std.sync.Mutex.into_inner(move log).all }
+
+/// What the attention layer of the small model asks for one token, with so many positions up to it.
+priv fn looks(rows: u64) -> Vec<(Part, fitq37.MathOp, u64)> {
+    let near = rows <= 6
+    let out: Vec<(Part, fitq37.MathOp, u64)> = []
+    if !near {
+        for _ in 0..4 { out.push((.Index, .Dot, rows)) }
+        out.push((.Keys, .Gather, rows))
+        out.push((.Values, .Gather, rows))
+    }
+    for _ in 0..2 { out.push((if near { .Keys } else { .PickedKeys }, .Dot, if near { rows } else { 6 })) }
+    for _ in 0..2 { out.push((if near { .Values } else { .PickedValues }, .Mix, if near { rows } else { 6 })) }
+    out
+}
+
+test "attention names the rows that it looks through" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let log = recalls(NEVER, .Nothing)
+    let s = Session.new(m, 0)
+    // A group that crosses the border to the index, then one token alone.
+    let fed = provide { Projector.Named(w, log) } { try {
+        s.feed(m, w, START, true)?
+        s.feed(m, w, [1], true)?
+    } }
+    assert fed is .Ok(_)
+    let all = recorded(move log)
+    let expected: Vec<(Part, fitq37.MathOp, u64)> = []
+    for rows in 1u64..=9 { expected.append_copy(looks(rows)) }
+    assert [(n.from.part, n.op, n.rows) for n in all] == expected
+    // What each of the tables was the last time, by part.
+    let last: Vec<Vec<u32>> = [[] for _ in 0..5]
+    for n in all {
+        let place = match n.from.part { .Keys => 0u64, .Values => 1, .Index => 2, .PickedKeys => 3, .PickedValues => 4 }
+        assert n.from.layer == 2 && n.a.len() == n.rows * n.width
+        // A text that goes on adds rows and changes none. The picked ones are the answer of the Gather before.
+        if place < 3 { assert std.slice.eq(n.a.view_of()[..last[place].len()], last[place]) } else { assert n.a == last[place] }
+        last[place] = n.a.clone()
+        if n.op is .Gather { last[place + 3] = n.y.clone() }
+    }
+    assert last[0] == bits(s.cache.layers[2].keys) && last[1] == bits(s.cache.layers[2].values) && last[2] == bits(s.cache.layers[2].index)
+}
+
+test "an answer from kept rows is believed no more than any other" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let how = Choice { temperature: 1.0 }
+    let before = Session.new(m, 11)
+    provide { Projector.Quick(w) } { before.feed(m, w, START, true)? }
+    let after = before.clone()
+    let token = provide { Projector.Quick(w) } { after.next(m, w, how)? }
+    let count = looks(9).len()
+    for at in 0..count {
+        for slip in [Slip.Refused, .Lost, .Shorter, .Longer, .NotANumber, .Infinite] {
+            let log = recalls(at, slip)
+            let one = before.clone()
+            let got = provide { Projector.Named(w, log) } { try one.next(m, w, how) }
+            let asked = recorded(move log).len()
+            if slip == .Refused {
+                assert got is .Ok(answer) && answer == token
+                assert asked == count && same(one, after)
+                continue
+            }
+            assert failed(got, if slip == .Lost { Error.Projection { layer: 2, stage: 3, fault: .Lost } } else { Error.Answer { layer: 2, stage: 3 } })
+            assert asked == at + 1 && same(one, before)
+        }
+    }
+}

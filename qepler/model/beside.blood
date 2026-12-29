@@ -1,0 +1,287 @@
+namespace qmodel
+
+// The owner of the card borrows the guard's page, so it cannot leave the thread that opened it, and a CUDA context is
+// current on one thread as well. The decoder wants a projector that it can call from inside. So the decoder gets a thread
+// of its own and hands its stages over. One stage is under way at a time.
+//
+// Mapped files cannot be read from two threads either, so each side maps them for itself. The pages behind both are the same.
+
+/// What the decoder is asked to do.
+enum Job { Trace(Vec<str>), Generate(Generate) }
+
+struct Generate { ids: Vec<u32>, count: u64, seed: u32, how: decode.Choice }
+
+/// Messages from the decoder thread back to the card owner.
+enum FromDecoder { Stage(decode.Stage), Reply(Result<str, decode.Error>) }
+
+/// The decoder's side. The math between the projections stays on the host: these kernels only project.
+layer Handed(out: view std.sync.Channel<FromDecoder>, answers: view std.sync.Channel<Option<Vec<Vec<f32>>>>): decode.Projector {
+    fn run(stage: decode.Stage) -> Vec<Vec<f32>> fails { decode.Fault } {
+        if out.send(.Stage(decode.Stage { inputs: stage.inputs.clone(), calls: stage.calls.clone() })).is_err() { fail .Lost }
+        let answer = answers.recv() catch { std.sync.ChannelClosed { .. } => fail .Lost }
+        match move answer { .Some(y) => y, .None => fail .Lost }
+    }
+    fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { decode.Fault } {
+        decode.math_ref(op, rows, width, a, b, k)?
+    }
+}
+
+priv fn work(m: decode.Model, w: decode.Weights, job: Job) -> std.bytes.Bytes needs { decode.Projector } fails { decode.Error } {
+    match job {
+        .Trace(runs) => decode.trace(m, w, runs.view_of())?
+        .Generate(g) => {
+            let s = decode.Session.new(m, g.seed)
+            s.feed(m, w, g.ids.view_of(), true)?
+            let out = std.bytes.Bytes.new()
+            for _ in 0..g.count {
+                let .Some(id) = s.next(m, w, g.how)? else { break }
+                out.push_u32_le(id)
+            }
+            out
+        }
+    }
+}
+
+priv fn decoder(
+    m: decode.Model, weights: std.sync.Channel<decode.Weights>, job: Job
+    out: std.sync.Channel<FromDecoder>, answers: std.sync.Channel<Option<Vec<Vec<f32>>>>
+) -> Result<std.bytes.Bytes, decode.Error> {
+    // The other side waits for stages until there cannot be any more.
+    defer std.sync.Channel.close(out)
+    let w = weights.recv() catch { std.sync.ChannelClosed { .. } => return .Err(.Scores) }
+    defer decode.Weights.close(move w)
+    provide { Handed(out, answers) } { try work(m, w, job) }
+}
+
+/// Runs a job with the projections on the card. A result means that every projection held. `w` and `same` are two mappings
+/// of one set of files, for the card and for the decoder.
+fn Card.decode(mut c: Card, m: decode.Model, w: decode.Weights, move same: decode.Weights, job: Job, mut meter: Meter)
+    -> Result<std.bytes.Bytes, decode.Error> needs { cuda.Api, Recorder, std.tasks.Tasks } {
+    let weights = std.sync.Channel.new<decode.Weights>(1)
+    let out = std.sync.Channel.new<FromDecoder>(1)
+    let answers = std.sync.Channel.new<Option<Vec<Vec<f32>>>>(1)
+    match weights.send(move same) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => decode.Weights.close(move item)
+    }
+    let result = scope {
+        let thinking = fork { decoder(m, weights, job, out, answers) }
+        loop {
+            meter.host()
+            let msg = out.recv() catch { std.sync.ChannelClosed { .. } => break }
+            match move msg {
+                .Stage(stage) => {
+                    let answer = try c.stage(w, stage, mut meter)
+                    if answers.send(match move answer { .Ok(y) => .Some(y), .Err(_) => .None }).is_err() { break }
+                }
+                .Reply(_) => break
+            }
+        }
+        std.tasks.Task.join_ok(move thinking)
+    }
+    std.sync.Channel.close_drain(move weights) { move left => decode.Weights.close(move left) }
+    std.sync.Channel.release(move out)
+    std.sync.Channel.release(move answers)
+    result
+}
+
+priv enum Line { Text(str), Eof, Bad, Expired(k80.Fault) }
+
+priv fn read_line(mut input: std.bytes.Bytes, limit: u64, page: cuda.ControlPage) -> Line
+    needs { cuda.Api, Recorder, std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let end = std.slice.find_index(input.view_of(), { byte => byte == '\n' })
+        let .Some(n) = end else {
+            if input.len() > limit { return .Bad }
+            loop {
+                if (try fresh(page)) is .Err(why) { return .Expired(why) }
+                let ready = Recorder.stdin_ready(50)
+                if ready > 0 { break }
+                if ready < 0 { return .Bad }
+            }
+            if (try fresh(page)) is .Err(why) { return .Expired(why) }
+            if std.sys.Stdio.read_in(mut input)? == 0 {
+                return if input.len() == 0 { .Eof } else { .Bad }
+            }
+            continue
+        }
+        if n > limit { return .Bad }
+        let line = std.text.from_utf8_slice(input.view_of()[..n]) catch { std.Malformed { .. } => return .Bad }
+        input.consume(n + 1)
+        return .Text(move line)
+    }
+}
+
+priv fn serve_decoder(
+    m: decode.Model, weights: std.sync.Channel<decode.Weights>,
+    requests: std.sync.Channel<Vec<str>>, out: std.sync.Channel<FromDecoder>,
+    answers: std.sync.Channel<Option<Vec<Vec<f32>>>>
+) needs { std.sys.Clock } {
+    defer std.sync.Channel.close(out)
+    let w = weights.recv() catch { std.sync.ChannelClosed { .. } => return }
+    defer decode.Weights.close(move w)
+    let s = decode.Session.new(m, 0)
+    provide { Handed(out, answers) } {
+        loop {
+            let words = requests.recv() catch { std.sync.ChannelClosed { .. } => return }
+            let reply = try decode.operation(mut s, m, w, words, false)
+            let failed = reply.is_err()
+            if out.send(.Reply(move reply)).is_err() || failed { return }
+        }
+    }
+}
+
+priv fn serve_turn(
+    mut c: Card, w: decode.Weights, page: cuda.ControlPage,
+    out: view std.sync.Channel<FromDecoder>, answers: view std.sync.Channel<Option<Vec<Vec<f32>>>>,
+    mut meter: Meter
+) -> Option<str> needs { cuda.Api, Recorder, std.sys.Stdio, std.tasks.Tasks } {
+    let failed = false
+    loop {
+        if !failed { meter.host() }
+        let msg = out.recv() catch { std.sync.ChannelClosed { .. } => {
+            if !failed {
+                meter.stop()
+                std.sys.Stdio.eprintln("qmodel: decoder stopped")
+            }
+            return .None
+        } }
+        match move msg {
+            .Stage(stage) => {
+                if failed {
+                    let _ = answers.send(.None)
+                    continue
+                }
+                if (try fresh(page)) is .Err(why) {
+                    meter.stop()
+                    c.lost = true
+                    c.why = .Some(.Driver(why.clone()))
+                    std.sys.Stdio.eprintln("qmodel: $why")
+                    failed = true
+                    let _ = answers.send(.None)
+                    continue
+                }
+                let answer = try c.stage(w, stage, mut meter)
+                match move answer {
+                    .Ok(y) => {
+                        if answers.send(.Some(move y)).is_err() {
+                            meter.stop()
+                            failed = true
+                        }
+                    }
+                    .Err(_) => {
+                        failed = true
+                        let _ = answers.send(.None)
+                    }
+                }
+            }
+            .Reply(res) => {
+                if failed { return .None }
+                match move res {
+                    .Ok(text) => return .Some(move text)
+                    .Err(e) => {
+                        meter.stop()
+                        std.sys.Stdio.eprintln("qmodel: ${decode.reason(e)}")
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Serves the line protocol of `layer2/serve/wire.py` with the weight bank kept warm across turns.
+/// `ControlPage`, `Card`, `Meter` and stdio stay on this thread; `decode.Session` and `same` stay on the decoder thread.
+/// Returns true only on QUIT or clean EOF with no error and a valid lease.
+fn Card.serve(mut c: Card, m: decode.Model, w: decode.Weights, move same: decode.Weights, page: cuda.ControlPage, mut meter: Meter)
+    -> bool needs { cuda.Api, Recorder, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let weights = std.sync.Channel.new<decode.Weights>(1)
+    let requests = std.sync.Channel.new<Vec<str>>(1)
+    let out = std.sync.Channel.new<FromDecoder>(1)
+    let answers = std.sync.Channel.new<Option<Vec<Vec<f32>>>>(1)
+    match weights.send(move same) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => decode.Weights.close(move item)
+    }
+    let clean = scope {
+        let thinking = fork { serve_decoder(m, weights, requests, out, answers) }
+        let ready = if (try fresh(page)) is .Err(why) {
+            meter.stop()
+            std.sys.Stdio.eprintln("qmodel: $why")
+            false
+        } else {
+            meter.enter(.Write)
+            if (try std.sys.Stdio.write_out("READY qepler ${w.index.tensors.len()}\n")) is .Err(_) {
+                meter.stop()
+                std.sys.Stdio.eprintln("qmodel: writing READY failed")
+                false
+            } else { true }
+        }
+        let ok = if ready {
+            let input = std.bytes.Bytes.new()
+            // Space for a full prompt of decimal u32s. Never buffer an unbounded line.
+            let limit = 32 + 11 * decode.MOST_CONTEXT
+            loop {
+                meter.enter(.Host)
+                let line = try read_line(mut input, limit, page)
+                let text = match move line {
+                    .Ok(.Text(s)) => s
+                    .Ok(.Eof) => break true
+                    .Ok(.Expired(why)) => {
+                        meter.stop()
+                        std.sys.Stdio.eprintln("qmodel: $why")
+                        break false
+                    }
+                    .Ok(.Bad) => {
+                        meter.stop()
+                        std.sys.Stdio.eprintln("qmodel: invalid or incomplete input line")
+                        break false
+                    }
+                    .Err(_) => {
+                        meter.stop()
+                        std.sys.Stdio.eprintln("qmodel: reading input failed")
+                        break false
+                    }
+                }
+                if (try fresh(page)) is .Err(why) {
+                    meter.stop()
+                    std.sys.Stdio.eprintln("qmodel: $why")
+                    break false
+                }
+                if text == "QUIT" { break true }
+                let words = [word.clone() for word in text.split(" ") if !word.is_empty()]
+                if requests.send(move words).is_err() {
+                    meter.stop()
+                    std.sys.Stdio.eprintln("qmodel: decoder stopped")
+                    break false
+                }
+                let .Some(answer) = serve_turn(mut c, w, page, out, answers, mut meter) else { break false }
+                if (try fresh(page)) is .Err(why) {
+                    meter.stop()
+                    std.sys.Stdio.eprintln("qmodel: $why")
+                    break false
+                }
+                if cuda.quarantined() {
+                    meter.stop()
+                    std.sys.Stdio.eprintln("qmodel: quarantined before reply")
+                    break false
+                }
+                meter.enter(.Write)
+                if (try std.sys.Stdio.write_out("$answer\n")) is .Err(_) {
+                    meter.stop()
+                    std.sys.Stdio.eprintln("qmodel: writing reply failed")
+                    break false
+                }
+            }
+        } else { false }
+        std.sync.Channel.close(requests)
+        std.sync.Channel.close(answers)
+        std.tasks.Task.join_ok(move thinking)
+        ok
+    }
+    std.sync.Channel.close_drain(move weights) { move left => decode.Weights.close(move left) }
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move out)
+    std.sync.Channel.release(move answers)
+    clean
+}

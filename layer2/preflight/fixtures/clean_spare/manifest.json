@@ -1,0 +1,8 @@
+{
+  "boot_id": "7f8b1c2a-94d3-4b5e-8a61-0c2d3e4f5a6b",
+  "captured_at_utc": "2026-12-27T12:00:00Z",
+  "hostname": "spare-k80-host",
+  "kernel_release": "7.4.0-rc7-gk210",
+  "schema_version": 1,
+  "stage": "pre-nouveau"
+}

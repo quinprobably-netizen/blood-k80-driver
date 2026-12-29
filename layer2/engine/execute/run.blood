@@ -1,0 +1,590 @@
+namespace execute
+
+// One FITQ projection for one token or for two at once, on a channel that is already open: the input transform, then the
+// projection, each with its own code, constant bank, descriptor, commands and fence. Every mapping belongs to the caller.
+// Nothing here maps, unmaps, allocates or closes, so whatever the card may still be doing after a failure, it does in memory
+// that nobody has given away.
+//
+// The rules are those of queue/session.blood:
+//   1. Everything the card will read is written and read back before it hears of any of it.
+//   2. A launch is over when our own number is in its fence and the kernel has no work left. One without the other is a failure.
+//   3. Output counts only if every word was written and is finite, none behind it was, and the channel still took work after that.
+//   4. Never two EXECs at once. Each one, also the empty one that asks for health, is over before the next.
+//   5. The first trouble is the last call.
+//
+// `run` and `run_cached` do all of it. `stage`, `Flight.begin`, `Flight.poll` and `Flight.finish` are the same run in pieces, for
+// whoever has work on another die in the meantime. `stage_pair` is `stage` for two tokens, and `stage_turned` leaves out the input
+// transform, for a caller who has done that. There is only one order of calls, and it is in `Flight`.
+
+/// Shader units of one GK210 die. Who opened the device has checked that it has as many (`queue.Session.open` does).
+const UNITS: u64 = 13
+/// Call stack of 64 warps, and what a stack starts on.
+const STACK_EACH: u64 = 0x20000
+/// 90 of setup, 6 of launch, 6 of fence.
+const COMMAND_BYTES: u64 = 4 * 102
+const LAUNCH_AT: u64 = 4 * 90
+/// What fitq37/launch/planner writes for one launch: descriptor, bank, launch words.
+const RECORD: u64 = 256 + 512 + 24
+/// The planner wants as much behind the code. The card may read ahead.
+const CODE_TAIL: u64 = 256
+
+// The slots. 0 to 13 are the planner's spans in its order.
+const MASK: u64 = 4
+const Y: u64 = 6
+const SCRATCH: u64 = 7
+const STACK: u64 = 14
+pub const SLOTS: u64 = 19
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Input, Project }
+
+/// The slots of one stage.
+@derive(Copy)
+priv struct Place { code: u64, bank: u64, descriptor: u64, commands: u64, fence: u64, out: u64 }
+
+priv fn place(s: Stage) -> Place {
+    match s {
+        .Input => Place { code: 8, bank: 9, descriptor: 10, commands: 15, fence: 17, out: SCRATCH }
+        .Project => Place { code: 11, bank: 12, descriptor: 13, commands: 16, fence: 18, out: Y }
+    }
+}
+
+priv fn Place.has(p: Place, slot: u64) -> bool {
+    slot == p.code || slot == p.bank || slot == p.descriptor || slot == p.commands || slot == p.fence || slot == p.out
+}
+
+/// What is wrong with a mapping.
+@derive(Copy, Eq, Show)
+pub enum Bad {
+    /// No buffer, or not whole pages of one. Only the mask may be missing, and then all of it is zero.
+    Missing
+    /// Not the first byte of a page.
+    Misaligned
+    /// Below 4 GiB, or not below the kernel's own addresses.
+    OutOfRange
+    /// Only the stack uses private video memory. The decoder may read a CPU-visible video table.
+    WrongPlace
+    /// The same buffer or page as this earlier slot.
+    Shared(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step { Write(u64), Read(u64), Push(Stage), Idle(Stage), Health(Stage) }
+
+/// Why there is no y. The caller gives none of the mappings away again after any of them. Up to `Mismatch` no call was made.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The format, a size, the sequence number, the patience or the number of slots.
+    Request
+    Slot(u64, Bad)
+    /// A span is too short or misaligned for its role, or the shape is none that the kernels take.
+    Planner(dispatch.Refused)
+    Compiler(fitq37.Refused)
+    Commands(Stage, submission.BadPlan)
+    /// The program that is kept for this stage is not what the compiler gave. No later run with this cache works either.
+    Damaged(Stage)
+    /// The planned launch is not one of the code, stack and commands that would go with it. A mistake in this tree.
+    Mismatch(Stage)
+    /// This slot does not read back as written.
+    NotWritten(u64)
+    /// After `Silent` the kernel must not be called again.
+    At(Step, queue.Trouble)
+    /// Neither our number nor 0 in the fence.
+    Foreign(Stage, u32)
+    /// The kernel has no work left, and our number never came. It gave the job up.
+    GivenUp(Stage)
+    /// Our number or the kernel's own fence did not come in time.
+    Late(Stage)
+    /// The channel takes no more work.
+    Faulted(Stage)
+    /// This word of the stage's output was never written. That is how a trap in a shader shows on a stock nouveau. With two
+    /// tokens the words count on through both vectors, here and in the next two.
+    Unwritten(Stage, u64)
+    NotFinite(Stage, u64)
+    /// This word behind the stage's output was written.
+    Overrun(Stage, u64)
+}
+
+/// What slot 14 needs, for the call stacks of all units.
+pub fn stack_bytes() -> u64 { UNITS * STACK_EACH }
+
+/// The bytes of y, 4 for each row. `slots`, all with addresses of the channel's own space:
+///   0 to 5     streams, row scales, input signs, output signs, mask (all zero for none) and x, already filled
+///   6 to 13    y, scratch, then code, bank and descriptor of either stage
+///   14         `stack_bytes()` in `Video`
+///   15 to 18   commands of either stage, then fences of either stage
+/// 6 to 13 and 15 to 18 are `System`, and what is in them does not matter. `first` and the number after it go into the fences.
+/// The caller never uses either twice. `patience` is how often to look for one thing, with a `sleep` of the kernel between.
+/// Afterwards the kernel has no work left for any of the mappings.
+///
+/// Nothing here would notice a y made of an earlier run's inputs. A second run at the same addresses gets the new ones only if
+/// the card drops its data cache as the descriptor says, which no GK210 has shown yet (`drm_reuse_lab rewrite` asks it).
+/// Until then compare y, or give every run addresses that the channel has not used.
+pub fn run(
+    d: queue.Nouveau, format: str, rows: u64, inputs: u64, slots: [buffers.Mapping], first: u32, patience: u64
+    order: fitq37.Order = .Card
+) -> Vec<u8> needs { queue.Kernel } fails { Error } {
+    let cache = Cache.new()
+    run_cached(mut cache, d, format, rows, inputs, slots, first, patience, order)?
+}
+
+/// The compiled kernels, kept from one run to the next. Nothing about a card or an address is in it, so one is enough for both
+/// dies. What goes to the card is still written and read back in every run.
+pub struct Cache { priv codes: planner.Codes }
+
+pub fn Cache.new() -> Cache { Cache { codes: planner.Codes.new() } }
+
+/// `run`, call for call, without compiling a kernel that `cache` has already.
+pub fn run_cached(
+    mut cache: Cache, d: queue.Nouveau, format: str, rows: u64, inputs: u64, slots: [buffers.Mapping], first: u32, patience: u64
+    order: fitq37.Order = .Card
+) -> Vec<u8> needs { queue.Kernel } fails { Error } {
+    let f = stage(mut cache, d, format, rows, inputs, slots, first, patience, order)?
+    f.begin()?
+    loop {
+        match f.poll()? {
+            .Waiting => queue.Kernel.sleep()
+            .Moved => {}
+            .Done => break
+        }
+    }
+    f.finish()?
+}
+
+// ---- One run in pieces ----
+
+/// A run between two calls. It has copies of the mappings and of the channel, so it can only go on where it began. Letting go
+/// of it stops nothing: the mappings are then as uncertain as after any trouble.
+///
+/// The caller promises that until `Done`
+///   - nobody else writes to the slots of this run or gives them away, and
+///   - no other run begins on this channel. Staging one is fine if only the stack and the inputs 0 to 4 are the same.
+pub struct Flight {
+    priv d: queue.Nouveau
+    priv slots: Vec<buffers.Mapping>
+    /// The first stage that the card gets. `Project` if the caller has done the input transform.
+    priv from: Stage
+    /// Of one vector, and how many there are.
+    priv rows: u64
+    priv inputs: u64
+    priv vectors: u64
+    priv first: u32
+    priv patience: u64
+    priv at: Leg
+    priv turn: Turn
+    priv y: Vec<u8>
+    /// The first trouble. No call follows it.
+    priv lost: Option<Error>
+}
+
+/// Where a run is: staged, one of its five EXECs, or down.
+@derive(Copy, Eq)
+priv enum Leg { Staged, Input, InputHealth, Project, ProjectHealth, LastHealth, Down }
+
+@derive(Copy, Eq, Show)
+pub enum Look {
+    /// The card still works. `patience` counts these, afresh for each thing that the run waits for.
+    Waiting
+    /// An EXEC is over, what it wrote is checked, and the next one is on its way.
+    Moved
+    /// `finish` has y. The kernel has no work left for the mappings.
+    Done
+}
+
+/// Everything before the first EXEC: the checks, every write, and then all of it read back. The arguments are those of `run`.
+/// No call but stores and loads, so another run may be under way on the channel, in slots of its own.
+pub fn stage(
+    mut cache: Cache, d: queue.Nouveau, format: str, rows: u64, inputs: u64, slots: [buffers.Mapping], first: u32, patience: u64
+    order: fitq37.Order = .Card
+) -> Flight needs { queue.Kernel } fails { Error } {
+    staged(mut cache, d, .Input, format, rows, inputs, 1, slots, first, patience, order)?
+}
+
+/// The same for two tokens in one input transform and one projection. `rows` and `inputs` are those of one token. x, y and the
+/// scratch have a vector for each, the second right behind the first, so these three slots need twice the room:
+///   5     x, the second from word `inputs` on
+///   6     y, the second from word `rows` on. With 512 bytes more, everything behind it is checked too
+///   7     scratch, the second from word `inputs + 128` on
+/// `finish` gives the y of the first token and then that of the second. If either is not whole there is none at all.
+///
+/// What `run` says of a second run at the same addresses goes for each vector by itself. Compare both.
+pub fn stage_pair(
+    mut cache: Cache, d: queue.Nouveau, format: str, rows: u64, inputs: u64, slots: [buffers.Mapping], first: u32, patience: u64
+    order: fitq37.Order = .Card
+) -> Flight needs { queue.Kernel } fails { Error } {
+    staged(mut cache, d, .Input, format, rows, inputs, 2, slots, first, patience, order)?
+}
+
+/// The projection alone, for one token or for two, as `vectors` says. The caller has done the input transform. Slot 7 holds what the
+/// input kernel would have left there for each vector: `inputs` words and a sum for each 128 of them, all finite. The second begins
+/// at word `inputs + 128`. The caller writes that and reads it back, as `run` wants it for 0 to 5, and it stays as it is.
+/// The rest is as for `stage` and `stage_pair`, with three EXECs instead of five. Slots 2, 5, 8 to 10, 15 and 17 have to be there, but
+/// nobody reads or writes them. Of the two numbers only the second comes into a fence.
+pub fn stage_turned(
+    mut cache: Cache, d: queue.Nouveau, format: str, rows: u64, inputs: u64, vectors: u64, slots: [buffers.Mapping], first: u32,
+    patience: u64, order: fitq37.Order = .Card
+) -> Flight needs { queue.Kernel } fails { Error } {
+    if vectors != 1 && vectors != 2 { fail .Request }
+    staged(mut cache, d, .Project, format, rows, inputs, vectors, slots, first, patience, order)?
+}
+
+priv fn staged(
+    mut cache: Cache, d: queue.Nouveau, from: Stage, format: str, rows: u64, inputs: u64, vectors: u64, slots: [buffers.Mapping],
+    first: u32, patience: u64, order: fitq37.Order = .Card
+) -> Flight needs { queue.Kernel } fails { Error } {
+    if patience == 0 { fail .Request }
+    let writes = prepare(mut cache, format, rows, inputs, vectors, slots, first, order)?
+    // Without the input transform its output is the caller's, and of the rest the card hears nothing.
+    if from is .Project { writes.retain { w => !place(.Input).has(w.slot) } }
+    for w in writes { d.write(slots[w.slot].buffer, 0, w.bytes) catch { why => fail .At(.Write(w.slot), why) } }
+    // Not one by one: a write to one slot must not have changed another.
+    for w in writes { if load(d, slots, w.slot, w.bytes.len())? != w.bytes { fail .NotWritten(w.slot) } }
+    Flight {
+        d, slots: slots.to_vec(), from, rows, inputs, vectors, first, patience, at: .Staged, turn: Turn.new(from, 0, patience), y: []
+        lost: .None
+    }
+}
+
+/// The first EXEC. Returns without waiting for it.
+pub fn Flight.begin(mut f: Flight) needs { queue.Kernel } fails { Error } {
+    if f.lost is .Some(why) { fail why }
+    if f.at != .Staged { fail .Request }
+    let (number, leg) = if f.from is .Input { (f.first, Leg.Input) } else { (f.first + 1, Leg.Project) }
+    f.submit(f.from, number) catch { why => fail f.trouble(why) }
+    f.at = leg
+}
+
+/// Looks once at the EXEC under way and never sleeps. The caller does, between two looks at a card that still works. After a
+/// trouble every later call gives the same one again, and the kernel hears nothing of it.
+pub fn Flight.poll(mut f: Flight) -> Look needs { queue.Kernel } fails { Error } {
+    if f.lost is .Some(why) { fail why }
+    if f.at == .Staged { fail .Request }
+    if f.at == .Down { return .Done }
+    f.step() catch { why => fail f.trouble(why) }
+}
+
+/// y, once `poll` has said `Done`.
+pub fn Flight.finish(move f: Flight) -> Vec<u8> fails { Error } {
+    if f.lost is .Some(why) { fail why }
+    if f.at != .Down { fail .Request }
+    f.y
+}
+
+priv fn Flight.trouble(mut f: Flight, why: Error) -> Error {
+    f.lost = .Some(why)
+    why
+}
+
+/// What comes after each EXEC. The only place that knows the order.
+priv fn Flight.step(mut f: Flight) -> Look needs { queue.Kernel } fails { Error } {
+    if !f.turn.look(f.d, f.slots, f.patience)? { return .Waiting }
+    match f.at {
+        .Input => {
+            // The projection would turn a hole in the scratch into numbers that look like any other. Behind the inputs of each
+            // vector lies one sum for each 128 of them, and then nothing until the next vector.
+            let each = f.inputs + 128
+            let bytes = load(f.d, f.slots, SCRATCH, 4 * f.vectors * each)?
+            for v in 0..f.vectors { judge(bytes, .Input, v * each, f.inputs + f.inputs / 128, each)? }
+            f.ask(.Input)?
+            f.at = .InputHealth
+        }
+        .InputHealth => {
+            f.submit(.Project, f.first + 1)?
+            f.at = .Project
+        }
+        .Project => {
+            let rows = f.vectors * f.rows
+            f.y = output(f.d, f.slots, .Project, rows, y_words(rows, f.slots[Y]))?
+            f.ask(.Project)?
+            f.at = .ProjectHealth
+        }
+        // The question is work of its own, and a fault may be reported only while that runs. So ask again behind it.
+        .ProjectHealth => {
+            f.ask(.Project)?
+            f.at = .LastHealth
+        }
+        // Clean twice. The others never come here.
+        .LastHealth | .Staged | .Down => {
+            f.at = .Down
+            return .Done
+        }
+    }
+    .Moved
+}
+
+priv fn Flight.submit(mut f: Flight, s: Stage, number: u32) needs { queue.Kernel } fails { Error } {
+    submit(f.d, f.slots, s)?
+    f.turn = Turn.new(s, number, f.patience)
+}
+
+priv fn Flight.ask(mut f: Flight, s: Stage) needs { queue.Kernel } fails { Error } {
+    ask(f.d, s)?
+    f.turn = Turn.new(s, 0, f.patience)
+}
+
+// ---- Before the card ----
+
+/// What goes to the start of a slot.
+priv struct Write {
+    slot: u64
+    bytes: Vec<u8>
+}
+
+/// Everything that the card will read or that has to be known before it writes. No calls.
+priv fn prepare(
+    mut cache: Cache, format: str, rows: u64, inputs: u64, vectors: u64, slots: [buffers.Mapping], first: u32
+    order: fitq37.Order = .Card
+) -> Vec<Write> fails { Error } {
+    // The planner reads 32 bits of either size, and knows the rest of the rules for them.
+    if rows > fitq37.MOST_ROWS || inputs > fitq37.MOST_INPUTS || first == 0 || first == std.u32.MAX { fail .Request }
+    let project = fitq37.kernel("fitq_project_$format") catch { _ => fail .Request }
+    check_slots(slots)?
+
+    let request = std.bytes.Bytes.new()
+    request.push_u32_le(rows.to_u32())
+    request.push_u32_le(inputs.to_u32())
+    for m in slots[..STACK] {
+        request.push_u64_le(m.at)
+        request.push_u64_le(m.buffer.bytes)
+    }
+    let planned = planner.pair_cached(mut cache.codes, format, vectors, request.view_of(), order) catch {
+        planner.NoProgram.Compiler(why) => fail .Compiler(why)
+        planner.NoProgram.Damaged(kernel) => fail .Damaged(if kernel is .Input { .Input } else { .Project })
+        why => fail .Planner(why)
+    }
+    if planned.len() != 2 * RECORD { fail .Mismatch(.Input) }
+
+    let bank = arguments(rows, inputs, vectors, slots)
+    let writes: Vec<Write> = [
+        Write { slot: Y, bytes: unwritten(y_words(vectors * rows, slots[Y])) }
+        Write { slot: SCRATCH, bytes: unwritten(vectors * (inputs + 128)) }
+    ]
+    for (s, kernel, blocks) in [(Stage.Input, fitq37.Kernel.Input, inputs / 128), (.Project, project, rows / 128)] {
+        let at = place(s)
+        let from = if s is .Input { 0 } else { RECORD }
+        let record = planned.view_of()[from..from + RECORD]
+        let program = cache.codes.program(kernel, vectors, order) catch {
+            planner.NoProgram.Compiler(why) => fail .Compiler(why)
+            planner.NoProgram.Damaged(_) => fail .Damaged(s)
+        }
+        let registers = program.registers
+        let code = program.code.clone()
+        for _ in 0..CODE_TAIL { code.push(0) }
+        let commands = commands(s, slots, code, if s is .Input { first } else { first + 1 })?
+        if !exact(record, commands, registers, blocks, slots[at.bank].at, bank) { fail .Mismatch(s) }
+        writes.push(Write { slot: at.code, bytes: move code })
+        writes.push(Write { slot: at.bank, bytes: record[256..768].to_vec() })
+        writes.push(Write { slot: at.descriptor, bytes: record[..256].to_vec() })
+        writes.push(Write { slot: at.commands, bytes: move commands })
+        writes.push(Write { slot: at.fence, bytes: [0 for _ in 0..16] })
+    }
+    writes
+}
+
+/// y, of all vectors, and what one block too many would write behind it, as far as the buffer goes.
+priv fn y_words(rows: u64, y: buffers.Mapping) -> u64 { std.num.min(rows + 128, y.buffer.bytes / 4) }
+
+priv fn unwritten(words: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4 * words)
+    for _ in 0..words { b.push_u32_le(queue.UNWRITTEN) }
+    b.into_vec()
+}
+
+priv fn absent(m: buffers.Mapping) -> bool {
+    m.at == 0 && m.buffer.handle == 0 && m.buffer.window == 0 && m.buffer.bytes == 0 && m.buffer.name == 0
+}
+
+/// Whole pages of buffers of their own, where the card and the CPU can reach them. How much each role needs is the planner's
+/// to say, and `submission.plan`'s for the last five.
+priv fn check_slots(slots: [buffers.Mapping]) fails { Error } { check_mappings(slots, false)? }
+
+/// Launches of the decoder read two arrays, 0 and 1, that the CPU has to reach as well, and may leave out 2 to 4.
+priv fn check_mappings(slots: [buffers.Mapping], decoder: bool) fails { Error } {
+    if slots.len() != SLOTS { fail .Request }
+    for i in 0..SLOTS {
+        let m = slots[i]
+        let b = m.buffer
+        if may_miss(i, decoder) && absent(m) { continue }
+        if b.handle == 0 || b.bytes == 0 || b.bytes % queue.PAGE != 0 { fail .Slot(i, .Missing) }
+        if m.at % queue.PAGE != 0 { fail .Slot(i, .Misaligned) }
+        if m.at < 1 << 32 || m.at >= queue.KERNEL_AT || b.bytes > queue.KERNEL_AT - m.at { fail .Slot(i, .OutOfRange) }
+        // Inputs may be anywhere: whoever filled them could reach them.
+        if i == STACK && !(b.place is .Video) || i != STACK && i >= Y && !(b.place is .System) { fail .Slot(i, .WrongPlace) }
+        if decoder && i < 2 && !(b.place is .System) && !(i == 0 && b.place is .Visible) { fail .Slot(i, .WrongPlace) }
+        for j in 0..i {
+            let e = slots[j]
+            let o = e.buffer
+            if may_miss(j, decoder) && absent(e) { continue }
+            let window = b.window == o.window && !(b.place is .Video) && !(o.place is .Video)
+            if b.handle == o.handle || b.name == o.name || window || m.at < e.at + o.bytes && e.at < m.at + b.bytes {
+                fail .Slot(i, .Shared(j))
+            }
+        }
+    }
+}
+
+priv fn may_miss(i: u64, decoder: bool) -> bool { i == MASK || decoder && (i == 2 || i == 3) }
+
+/// Whether the planned launch is, to the bit, what this program needs at these sizes and slots, and what the commands start.
+priv fn exact(record: [u8], commands: [u8], registers: u64, blocks: u64, bank_at: u64, bank: [u8]) -> bool {
+    record.len() == RECORD && commands.len() == COMMAND_BYTES && fits(record[..256], registers, blocks, bank_at)
+        && record[256..768] == bank && record[768..] == commands[LAUNCH_AT..LAUNCH_AT + 24]
+}
+
+/// Whether the planned descriptor is, to the bit, the launch of this code and of the stack that the commands set up: no shared or
+/// local memory, no barriers, blocks of 32 threads by 1 by 1 along x, and one constant bank of 512 bytes. Bits 253 and 255, in word
+/// 7, tell the card to drop its data and constant caches. The commands only name code and constants.
+priv fn fits(descriptor: [u8], registers: u64, blocks: u64, bank: u64) -> bool {
+    for word in 0u64..64 {
+        let want: u64 = match word {
+            7 => 0xbc000000, 11 => 0x4014000, 12 => blocks, 13 | 19 => 0x10001, 18 => 32 << 16, 20 => 0x20000001
+            29 => bank & 0xffffffff, 30 => bank >> 32 | 512 << 15, 46 => registers << 24, 47 => 0x30000800
+            _ => 0
+        }
+        if std.bytes.load_u32_le(descriptor, 4 * word).to_u64() != want { return false }
+    }
+    true
+}
+
+/// The bank that both launches have to have: the shape of a block, eight addresses, the sizes of one vector, and a 2 if there are
+/// two. The descriptor has no word for that. Programs for two write twice as much, and refuse to start without the 2.
+priv fn arguments(rows: u64, inputs: u64, vectors: u64, slots: [buffers.Mapping]) -> Vec<u8> {
+    let words: Vec<u32> = Vec.filled(128, 0)
+    words[10] = 32
+    words[11] = 1
+    for i in 0u64..8 {
+        words[80 + 2 * i] = (slots[i].at & 0xffffffff).to_u32()
+        words[81 + 2 * i] = (slots[i].at >> 32).to_u32()
+    }
+    words[96] = rows.to_u32()
+    words[97] = inputs.to_u32()
+    words[99] = if vectors == 2 { 2 } else { 0 }
+    let b = std.bytes.Bytes.with_capacity(512)
+    for w in words { b.push_u32_le(w) }
+    b.into_vec()
+}
+
+/// The 102 words of `submission.plan`, the only place that knows the setup of this card. It plans pointwise launches, but of
+/// one no more than the addresses of code, stack, descriptor and fence, and the number, go into the words. For its three data
+/// blocks it gets the stage's output and the other stage's bank and descriptor, which have to be apart from these as well.
+priv fn commands(s: Stage, slots: [buffers.Mapping], code: Vec<u8>, number: u32) -> Vec<u8> fails { Error } {
+    let at = place(s)
+    let other = place(if s is .Input { .Project } else { .Input })
+    let made = submission.plan(submission.Owner { die: 0, context: 0, generation: 0 }, number, submission.Request {
+        lanes: 1, scale: 1.0, entry: 0, code: code.clone(), q: [0], x: [0.0], units: UNITS
+        blocks: submission.Blocks {
+            code: submission.Block { bytes: code.len(), ..block(slots[at.code]) }
+            bank: block(slots[at.bank]), descriptor: block(slots[at.descriptor])
+            q: block(slots[other.descriptor]), x: block(slots[other.bank]), out: block(slots[at.out])
+            stack: block(slots[STACK]), commands: block(slots[at.commands]), fence: block(slots[at.fence])
+        }
+    }) catch { why => fail .Commands(s, why) }
+    for w in made.writes { if w.role is .Commands { return w.bytes.clone() } }
+    fail .Mismatch(s)
+}
+
+priv fn block(m: buffers.Mapping) -> submission.Block {
+    submission.Block { at: m.at, bytes: m.buffer.bytes, backing: m.buffer.name, place: m.buffer.place }
+}
+
+// ---- With the card ----
+
+/// The EXEC under way, until the kernel has no work left.
+@derive(Copy)
+priv struct Turn {
+    s: Stage
+    /// Our number that has to come into the fence first. 0 if none does: for an EXEC without commands, or once it is there.
+    number: u32
+    /// How many looks may still find it unfinished.
+    left: u64
+}
+
+priv fn Turn.new(s: Stage, number: u32, patience: u64) -> Turn { Turn { s, number, left: patience } }
+
+/// One look. True if the EXEC is over.
+priv fn Turn.look(mut t: Turn, d: queue.Nouveau, slots: [buffers.Mapping], patience: u64) -> bool needs { queue.Kernel } fails { Error } {
+    if t.left == 0 { fail .Late(t.s) }
+    if t.number != 0 {
+        // First the kernel, then the fence. The other way round it could come in between.
+        let over = idle(d, slots, t.s)?
+        let seen = fence(d, slots, place(t.s).fence)?
+        if seen != t.number {
+            if seen != 0 { fail .Foreign(t.s, seen) }
+            if over { fail .GivenUp(t.s) }
+            t.left -= 1
+            return false
+        }
+        t.number = 0
+        t.left = patience
+    }
+    // The kernel's own fence comes behind ours, and is on every buffer that was mapped when the work was queued.
+    if idle(d, slots, t.s)? { return true }
+    t.left -= 1
+    false
+}
+
+priv fn submit(d: queue.Nouveau, slots: [buffers.Mapping], s: Stage) needs { queue.Kernel } fails { Error } {
+    let at = place(s)
+    // The zero from before the first launch. Anything else would pass for the end of this one, or hide it.
+    if fence(d, slots, at.fence)? != 0 { fail .NotWritten(at.fence) }
+    d.push(slots[at.commands].at, COMMAND_BYTES) catch { why => fail .At(.Push(s), why) }
+}
+
+/// An EXEC without commands. The channel takes work.
+priv fn ask(d: queue.Nouveau, s: Stage) needs { queue.Kernel } fails { Error } {
+    let health = d.health() catch { why => fail .At(.Health(s), why) }
+    if !(health is .Clean) { fail .Faulted(s) }
+}
+
+// The next two are for ../arithmetic/math.blood, which the engine's check.sh puts into this package. Its launches have one stage
+// and nothing to do in the meantime.
+
+/// Returns once this launch is over, by its own fence and by the kernel.
+priv fn launch(d: queue.Nouveau, slots: [buffers.Mapping], s: Stage, number: u32, patience: u64) needs { queue.Kernel } fails { Error } {
+    submit(d, slots, s)?
+    wait(d, slots, Turn.new(s, number, patience), patience)?
+}
+
+/// The channel takes work, and is done with it again.
+priv fn healthy(d: queue.Nouveau, slots: [buffers.Mapping], s: Stage, patience: u64) needs { queue.Kernel } fails { Error } {
+    ask(d, s)?
+    wait(d, slots, Turn.new(s, 0, patience), patience)?
+}
+
+priv fn wait(d: queue.Nouveau, slots: [buffers.Mapping], move t: Turn, patience: u64) needs { queue.Kernel } fails { Error } {
+    while !t.look(d, slots, patience)? { queue.Kernel.sleep() }
+}
+
+priv fn idle(d: queue.Nouveau, slots: [buffers.Mapping], s: Stage) -> bool needs { queue.Kernel } fails { Error } {
+    d.idle(slots[place(s).out].buffer) catch { why => fail .At(.Idle(s), why) }
+}
+
+/// The card writes 16 bytes. Ours are the first four.
+priv fn fence(d: queue.Nouveau, slots: [buffers.Mapping], slot: u64) -> u32 needs { queue.Kernel } fails { Error } {
+    std.bytes.load_u32_le(load(d, slots, slot, 4)?, 0)
+}
+
+priv fn load(d: queue.Nouveau, slots: [buffers.Mapping], slot: u64, bytes: u64) -> Vec<u8> needs { queue.Kernel } fails { Error } {
+    d.read(slots[slot].buffer, 0, bytes) catch { why => fail .At(.Read(slot), why) }
+}
+
+/// The first `written` words of the stage's output, if `judge` has nothing against the first `all`.
+priv fn output(d: queue.Nouveau, slots: [buffers.Mapping], s: Stage, written: u64, all: u64) -> Vec<u8> needs { queue.Kernel } fails { Error } {
+    let bytes = load(d, slots, place(s).out, 4 * all)?
+    judge(bytes, s, 0, written, all)?
+    bytes.truncate(4 * written)
+    bytes
+}
+
+/// Of the `all` words of the stage's output from word `from` on, the first `written` have to be numbers now, and the others what
+/// they were. The kernels are exact for finite numbers only, so any other has come from the input or from a card gone wrong.
+priv fn judge(bytes: [u8], s: Stage, from: u64, written: u64, all: u64) fails { Error } {
+    for i in from..from + all {
+        let word = std.bytes.load_u32_le(bytes, 4 * i)
+        if i >= from + written {
+            if word != queue.UNWRITTEN { fail .Overrun(s, i) }
+        } else if word == queue.UNWRITTEN {
+            fail .Unwritten(s, i)
+        } else if word & 0x7f800000 == 0x7f800000 { fail .NotFinite(s, i) }
+    }
+}

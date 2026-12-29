@@ -1,0 +1,46 @@
+--- a/layer2/fitq37/projection/compiler/oracle.blood
++++ b/layer2/fitq37/projection/compiler/oracle.blood
+@@ -103,4 +103,20 @@
+ }
+
++/// Bit k of the ring, which closes.
++priv fn ring_bit(k: Shape, tile: [u32], at: u64) -> u32 {
++    let n = at % (32 * ring_length(k))
++    (tile[n / 32] >> (31 - n % 32).to_u32()) & 1
++}
++
++/// The integer level of one weight of a tile as it is stored. `row` and `input` count inside the tile.
++priv fn legacy_level(k: Shape, tile: [u32], row: u64, input: u64) -> u32 {
++    // The weights of a row follow each other, and then the rows.
++    let step = (16 * row + input) / k.weights
++    let state: u32 = 0
++    let around = 32 * ring_length(k)
++    for n in 0..k.state { state = (state << 1) | ring_bit(k, tile, around + (step + 1) * k.step - k.state + n) }
++    level_in(k, tile, step, state, input)
++}
++
+ /// The last bits of the ring until the end of a step. The ring closes, so the first steps begin before bit 0.
+ priv fn state_of(k: Shape, tile: [u32], step: u64) -> u32 {
+@@ -197,6 +213,4 @@
+     let all = sum_up(part)
+     let centre = real(k.centre.to_u32())
+-    // Of a row of a tile.
+-    let steps = 16 / k.weights
+
+     let out: Vec<u32> = []
+@@ -211,10 +225,9 @@
+                 let at = (c * 8 + i / 16) * words
+                 let tile = plain.view_of()[at..(at + words)]
+-                for n in 0..steps {
+-                    let step = steps * (row % 16) + n
+-                    let state = state_of(k, tile, step)
+-                    for input in (n * k.weights)..((n + 1) * k.weights) {
+-                        acc = std.f32.fma(real(j.scratch[16 * c + input]), small_level_in(k, tile, step, state, input), acc)
+-                    }
++                for input in 0..16 {
++                    // As a subnormal: the scratch has the factor that makes up for it. Byte 3 is read from place 0.
++                    let place = if input % 4 == 3 { 0 } else { 8 * (input % 4) }
++                    let weight = real(legacy_level(k, tile, row % 16, input) << place.to_u32())
++                    acc = std.f32.fma(real(j.scratch[16 * c + input]), weight, acc)
+                 }
+             }

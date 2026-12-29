@@ -1,0 +1,113 @@
+namespace decode
+
+// Near the original engine with the kernels that there are, for whoever asks for it with `Model.enter_parity`.
+//
+// A kernel adds up a row in one FP32 number, up to 16384 products. The original engine adds up 16 of them in FP32 and these
+// sums in FP64. Over 40 layers the bits that a kernel drops grow to 0.0002 of the numbers, twice what the comparison with
+// the original allows. So here the kernel gets numbers of which it drops nothing that counts. Each projection runs twice,
+// on two parts that add up to its turned input bit for bit:
+//   high   the input with so few bits that the kernel adds them up without rounding, whatever the weights are
+//   low    what that leaves, some hundredths of the input at most. The kernel rounds here, but the whole is that much larger
+// The host adds both answers in FP64. That works because W (high + low) = W high + W low, and it needs no other kernel. The
+// input kernel is left out, as the host has to turn the input itself before it can cut it.
+//
+// The host's own part is in the arithmetic of the original as well, as in compat.blood.
+//
+// The result is near the original and not the same bits. No order of FP32 sums but the original's own gives those. What
+// is left, and what it costs, is in check-decode/README.md.
+
+/// From now on this model works in parity: the host's part in the arithmetic of the original engine, and each projection
+/// in two parts. There is no way back, so that all numbers that a session keeps are of one kind.
+/// A projector that doesn't take parts refuses them, and then the step fails.
+pub fn Model.enter_parity(mut m: Model) {
+    m.arithmetic = .Original
+    m.parity = true
+}
+
+/// What the projector makes of a stage, in the way that this model asks for it.
+priv fn answers(m: Model, w: Weights, stage: Stage) -> Vec<Vec<f32>> needs { Projector } fails { Fault } {
+    if m.parity { in_parts(w, stage)? } else { Projector.run(stage)? }
+}
+
+/// So many steps FP32 can count without leaving one out.
+priv const STEPS: f64 = 16777216.0
+
+/// The factors of the words that fitq_input writes, by their place within four. The projection reads its levels as subnormal
+/// numbers, each from its own byte, and these make up for it.
+priv const PLACES: [u32; 4] = [0x5f800000, 0x5b800000, 0x57800000, 0x5f800000]
+
+/// What fitq_input would leave for these turned inputs, but with each sum of 128 rounded only once.
+priv fn as_scratch(v: [f32]) -> Vec<u32> requires v.len() % 128 == 0 && v.len() <= fitq37.MOST_INPUTS {
+    let out = [(v[i] * std.f32.from_bits(PLACES[i % 4])).to_bits() for i in 0..v.len()]
+    for b in 0..128 {
+        let sum: f64 = 0.0
+        if b < v.len() / 128 { for x in v[(128 * b)..(128 * (b + 1))] { sum += x.to_f64() } }
+        out.push(sum.to_f32().to_bits())
+    }
+    out
+}
+
+/// A power of two above `x`, and at most twice as large. 1 for 0.
+priv fn power_above(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    std.f64.from_bits(((x.to_bits() >> 52) + 1) << 52)
+}
+
+/// The step of the high part. All its numbers are multiples of it, and no sum that a kernel makes of them on the way gets
+/// past STEPS of them. Levels go from 0 to `most`, so the largest sum has `most` for all inputs of one sign and 0 for the
+/// others. Rounding to the next multiple adds half a step at most to each input.
+/// Many centres end in a half. So the kernel may round once when it takes the centre off, as FP32 does to any result.
+priv fn step(turned: [f32], most: f64) -> f64 {
+    let up: f64 = 0.0
+    let down: f64 = 0.0
+    for v in turned { if v < 0.0 { down -= v.to_f64() } else { up += v.to_f64() } }
+    power_above(most * std.f64.max(up, down) / (STEPS - most * turned.len().to_f64() / 2.0))
+}
+
+/// The turned input for these signs in two parts, high and low, for levels up to `most`.
+priv fn cut(x: [f32], signs: [u8], most: f64) -> (Vec<f32>, Vec<f32>) requires x.len() % 128 == 0 {
+    let turned = [signed(x[i], signs, i) for i in 0..x.len()]
+    for b in 0..(x.len() / 128) { transform(mut turned.slice_mut(128 * b, 128 * (b + 1))) }
+    let each = step(turned, most)
+    let high = [(std.f64.round_ties_even(v.to_f64() / each) * each).to_f32() for v in turned]
+    // Without rounding: only bits below the step are left, and there are never more than 24 of them.
+    let low = [turned[i] - high[i] for i in 0..x.len()]
+    (high, low)
+}
+
+/// Whose input signs, which input, and the largest level. Calls that have all three in common share the parts.
+@derive(Copy)
+priv struct Cut { matrix: u64, input: u64, most: f64 }
+
+/// The projections of a stage from two of the kernel's for each. No projection is done here.
+priv fn in_parts(w: Weights, stage: Stage) -> Vec<Vec<f32>> needs { Projector } fails { Fault } {
+    let cuts: Vec<Cut> = []
+    let parts = Turned { inputs: [], calls: [] }
+    for c in stage.calls {
+        if c.matrix >= w.index.tensors.len() || c.input >= stage.inputs.len() { fail .Refused }
+        let t = w.index.tensors[c.matrix]
+        if stage.inputs[c.input].len() != t.inputs || t.inputs > fitq37.MOST_INPUTS { fail .Refused }
+        let .Packed(f) = t.kind else { fail .Refused }
+        // The centre is the middle of the levels, which begin at 0.
+        let most = 2.0 * PACKINGS[f.code].centre
+        let signs = w.input_signs(c.matrix)
+        let place = cuts.find_index { r => r.input == c.input && r.most == most && std.slice.eq(w.input_signs(r.matrix), signs) } ?? cuts.len()
+        if place == cuts.len() {
+            let (high, low) = cut(stage.inputs[c.input], signs, most)
+            cuts.push(Cut { matrix: c.matrix, input: c.input, most })
+            parts.inputs.push(as_scratch(high))
+            parts.inputs.push(as_scratch(low))
+        }
+        for i in 0..2 { parts.calls.push(Call { matrix: c.matrix, input: 2 * place + i }) }
+    }
+    let got = Projector.turned(parts)?
+    // `project` looks at the number of answers and at their lengths, so a wrong one must not come out right here.
+    if got.len() != parts.calls.len() { return [] }
+    [added(got[2 * i], got[2 * i + 1]) for i in 0..stage.calls.len()]
+}
+
+/// The sum, rounded once. Nothing for two of different lengths.
+priv fn added(high: [f32], low: [f32]) -> Vec<f32> {
+    if high.len() != low.len() { return [] }
+    [(high[r].to_f64() + low[r].to_f64()).to_f32() for r in 0..high.len()]
+}

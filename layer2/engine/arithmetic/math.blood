@@ -1,0 +1,181 @@
+namespace execute
+
+// One decoder operation, after both projection queues have drained. It borrows
+// the second launch's control slots. A, B and Y have dedicated writable GEMs.
+// The cache owns code bytes, never a mapping, sequence number or argument.
+pub const TILE_WORDS: u64 = 1 << 18
+pub const VECTOR_WORDS: u64 = 1 << 15
+priv struct Program { op: fitq37.MathOp, registers: u64, bytes: Vec<u8>, seal: [u8; 32] }
+// Locate the program independently of the op field being checked, as in planner.Codes.
+pub struct Arithmetic { priv programs: Vec<Program>, priv slots: [Option<u64>; 5] }
+
+pub fn Arithmetic.new() -> Arithmetic { Arithmetic { programs: [], slots: [.None; 5] } }
+
+priv fn tag(op: fitq37.MathOp) -> u32 {
+    match op { .Dot => 1, .Mix => 2, .Scale => 3, .Rank => 4, .Gather => 5 }
+}
+
+priv fn math_seal(op: fitq37.MathOp, registers: u64, bytes: [u8]) -> [u8; 32] {
+    let hash = std.crypto.Sha256.new()
+    let header = std.bytes.Bytes.new()
+    header.push_u32_le(tag(op))
+    header.push_u64_le(registers)
+    hash.update(header.view_of())
+    hash.update(bytes)
+    let out: [u8; 32] = [0; 32]
+    hash.finish_into(mut out)
+    out
+}
+
+priv fn Arithmetic.index(mut c: Arithmetic, op: fitq37.MathOp) -> u64 fails { Error } {
+    let key = tag(op).to_u64() - 1
+    if c.slots[key] is .Some(i) {
+        if i >= c.programs.len() || c.programs[i].op != op { fail .Damaged(.Project) }
+        let p = c.programs[i]
+        if math_seal(op, p.registers, p.bytes) != p.seal { fail .Damaged(.Project) }
+        return i
+    }
+    for p in c.programs { if p.op == op { fail .Damaged(.Project) } }
+    let built = fitq37.math_code(op) catch { why => fail .Compiler(why) }
+    let text = std.bytes.Bytes.with_capacity(built.words.len() * 8 + CODE_TAIL)
+    for w in built.words { text.push_u64_le(w) }
+    for _ in 0..CODE_TAIL { text.push_byte(0) }
+    let seal = math_seal(op, built.registers, text.view_of())
+    c.programs.push(Program { op, registers: built.registers, bytes: text.into_vec(), seal })
+    c.slots[key] = .Some(c.programs.len() - 1)
+    c.programs.len() - 1
+}
+
+priv fn packed_words(x: [u32]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(x.len() * 4)
+    for word in x { bytes.push_u32_le(word) }
+    bytes.into_vec()
+}
+
+priv fn finite_word(word: u32) -> bool { word & 0x7f800000 != 0x7f800000 }
+
+/// Returns the number of output words. Every range is known before the first device call.
+priv fn math_size(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> u64 fails { Error } {
+    if rows == 0 || rows > TILE_WORDS || width == 0 || width > VECTOR_WORDS || rows * width != a.len()
+        || a.len() > TILE_WORDS { fail .Request }
+    for x in a { if !finite_word(x) { fail .Request } }
+    answer_size(op, rows, width, b, k, TILE_WORDS)?
+}
+
+/// The same for whoever knows A already. `most` is what Y has room for.
+priv fn answer_size(op: fitq37.MathOp, rows: u64, width: u64, b: [u32], k: u32, most: u64) -> u64 fails { Error } {
+    if b.is_empty() || b.len() > VECTOR_WORDS || width > most || (op is .Dot && rows > most) { fail .Request }
+    if op is .Gather {
+        if b.len() > most / width { fail .Request }
+        for i in b { if i.to_u64() >= rows { fail .Request } }
+        return b.len() * width
+    }
+    for x in b { if !finite_word(x) { fail .Request } }
+    if op is .Rank && (rows > 4096 || width != 1) { fail .Request }
+    if op is .Scale && (rows != 1 || !finite_word(k)) { fail .Request }
+    let columns = op is .Dot || op is .Scale
+    if b.len() != (if columns { width } else { rows }) { fail .Request }
+    if op is .Mix || op is .Scale { width } else { rows }
+}
+
+/// Everything but A, whose place goes into the bank.
+priv fn math_writes(p: Program, rows: u64, width: u64, b: [u32], k: u32, written: u64,
+                    slots: [buffers.Mapping], number: u32) -> Vec<Write> fails { Error } {
+    let count = if p.op is .Gather { b.len() } else { 0 }
+    let blocks = fitq37.math_blocks(p.op, rows, width, count) catch { why => fail .Compiler(why) }
+    let at = place(.Project)
+    let bank = std.bytes.Bytes.zeroed(512)
+    bank.put_u32_le(0x28, 32)
+    bank.put_u32_le(0x2c, 1)
+    for slot in [0u64, 1, Y] { bank.put_u64_le(0x140 + 8 * slot, slots[slot].at) }
+    bank.put_u32_le(0x180, rows.to_u32())
+    bank.put_u32_le(0x184, width.to_u32())
+    bank.put_u32_le(0x188, k)
+    bank.put_u32_le(0x18c, count.to_u32())
+    // The offline device derives the three allowed memory ranges from this
+    // layout tag. Only the instructions in code determine the actual stores.
+    bank.put_u32_le(0x190, tag(p.op))
+    let cb = slots[at.bank].at
+    let fields = dispatch.describe(dispatch.Launch {
+        program: 0, code: p.bytes.len() - CODE_TAIL, registers: p.registers
+        block: [32, 1, 1], grid: [blocks, 1, 1], shared: 0, local: 0, barriers: 0
+        banks: [dispatch.Bank { slot: 0, at: cb, bytes: 512 }]
+    }) catch { why => fail .Planner(why) }
+    let desc = dispatch.pack(fields.view_of()) catch { why => fail .Planner(why) }
+    let record = packed_words(desc.view_of())
+    let cmds = commands(.Project, slots, p.bytes, number)?
+    let launch_words = dispatch.launch_words(slots[at.descriptor].at) catch { why => fail .Planner(why) }
+    if record.len() != 256 || !fits(record.view_of(), p.registers, blocks, cb) || cmds.len() != COMMAND_BYTES
+        || cmds.view_of()[LAUNCH_AT..LAUNCH_AT + 24] != packed_words(launch_words) { fail .Mismatch(.Project) }
+    [
+        Write { slot: 1, bytes: packed_words(b) }, Write { slot: Y, bytes: unwritten(written + 128) }
+        Write { slot: at.code, bytes: p.bytes.clone() }
+        Write { slot: at.bank, bytes: bank.into_vec() }, Write { slot: at.descriptor, bytes: move record }
+        Write { slot: at.commands, bytes: move cmds }, Write { slot: at.fence, bytes: [0 for _ in 0..16] }
+    ]
+}
+
+pub fn Arithmetic.run(mut c: Arithmetic, d: queue.Nouveau, slots: [buffers.Mapping], number: u32, patience: u64,
+                      op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32)
+    -> Vec<u8> needs { queue.Kernel } fails { Error } {
+    if number == 0 || patience == 0 { fail .Request }
+    check_mappings(slots, true)?
+    let n = math_size(op, rows, width, a, b, k)?
+    let i = c.index(op)?
+    let writes: Vec<Write> = [Write { slot: 0, bytes: packed_words(a) }]
+    writes.append_move(math_writes(c.programs[i], rows, width, b, k, n, slots, number)?)
+    one_launch(d, slots, writes, n, number, patience)?
+}
+
+/// `run` for an A that has stayed on the card. It begins where slot 0 does, and nothing here writes, reads or checks it: that is up
+/// to whoever has put it there. Only Dot, Mix and Gather have such an A. A Gather leaves its rows where slot 6 is, so a later
+/// launch can have them as its A. As with `run`, an answer that is not finite is none.
+pub fn Arithmetic.run_kept(mut c: Arithmetic, d: queue.Nouveau, slots: [buffers.Mapping], number: u32, patience: u64,
+                           op: fitq37.MathOp, rows: u64, width: u64, b: [u32])
+    -> Vec<u8> needs { queue.Kernel } fails { Error } {
+    if number == 0 || patience == 0 || op is .Scale || op is .Rank { fail .Request }
+    check_mappings(slots, true)?
+    if rows == 0 || width == 0 || rows > slots[0].buffer.bytes / 4 / width { fail .Request }
+    // Both are whole pages, so there is room for the 128 words behind every Y.
+    let n = answer_size(op, rows, width, b, 0, slots[Y].buffer.bytes / 4 - 128)?
+    let i = c.index(op)?
+    let writes = math_writes(c.programs[i], rows, width, b, 0, n, slots, number)?
+    one_launch(d, slots, writes, n, number, patience)?
+}
+
+/// From the first write to the last question for the channel's health.
+priv fn one_launch(d: queue.Nouveau, slots: [buffers.Mapping], writes: [Write], n: u64, number: u32, patience: u64)
+    -> Vec<u8> needs { queue.Kernel } fails { Error } {
+    for w in writes {
+        let m = slots[w.slot]
+        if w.bytes.len() > m.buffer.bytes || !(m.buffer.place is .System) { fail .Request }
+    }
+    for w in writes { d.write(slots[w.slot].buffer, 0, w.bytes) catch { why => fail .At(.Write(w.slot), why) } }
+    for w in writes { if load(d, slots, w.slot, w.bytes.len())? != w.bytes { fail .NotWritten(w.slot) } }
+    launch(d, slots, .Project, number, patience)?
+    let y = output(d, slots, .Project, n, n + 128)?
+    healthy(d, slots, .Project, patience)?
+    healthy(d, slots, .Project, patience)?
+    y
+}
+
+test "decoder programs compile once and a changed byte, operation or slot ends reuse" {
+    let c = Arithmetic.new()
+    for op in [fitq37.MathOp.Mix, .Rank, .Dot, .Gather, .Scale] {
+        let i = c.index(op)?
+        assert c.index(op)? == i
+        let key = tag(op).to_u64() - 1
+        for change in 0u64..4 {
+            let damaged = c.clone()
+            match change {
+                0 => damaged.programs[i].bytes[8] ^= 1
+                1 => damaged.programs[i].op = if op is .Dot { .Rank } else { .Dot }
+                2 => damaged.slots[key] = .None
+                _ => damaged.slots[key] = .Some(c.programs.len())
+            }
+            for _ in 0..2 { assert (try damaged.index(op)) is .Err(Error.Damaged(.Project)) }
+            assert damaged.programs.len() == c.programs.len()
+        }
+    }
+    assert c.programs.len() == 5
+}

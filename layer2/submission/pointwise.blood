@@ -1,0 +1,74 @@
+namespace submission
+
+const NAMES: [str; 4] = ["dequant", "offset", "unsigned_weight", "unsigned_offset"]
+
+/// The code of our own four kernels, straight from the emitter in sm37/.
+pub fn kernels() -> Vec<Known> {
+    let found: Vec<Known> = []
+    for i in 0u64..4 {
+        let signed = i < 2
+        let add = i % 2 == 1
+        let image = try { sm37.compile(sm37.Program {
+            symbol: NAMES[i].clone(), input: if signed { .Signed } else { .Unsigned }, steps: [.ScaleF32, if add { .AddF32 } else { .MulF32 }]
+        })? } catch { sm37.Unsupported { .. } => {
+            assert false
+            std.bytes.Bytes.new()
+        } }
+        found.push(Known { code: code_of(image.view_of()), signed, add })
+    }
+    found
+}
+
+/// The one executable section of a cubin.
+priv fn code_of(file: [u8]) -> Vec<u8> {
+    let table = std.bytes.load_u64_le(file, 40)
+    let code: Vec<u8> = []
+    for i in 0..std.bytes.load_u16_le(file, 60).to_u64() {
+        let s = table + 64 * i
+        if std.bytes.load_u64_le(file, s + 8) & 4 == 0 { continue }
+        assert code.len() == 0
+        let from = std.bytes.load_u64_le(file, s + 24)
+        code = file[from..from + std.bytes.load_u64_le(file, s + 32)].to_vec()
+    }
+    assert code.len() == 192
+    code
+}
+
+/// Prepare a single-block request for the native queue from caller-owned inputs.
+/// The addresses are the reference dispatch layout for offline serialization.
+/// A queue session uses only the offsets in the pages, allocating new GPU VAs
+/// and backing objects from the returned GEM sizes before submission.
+pub fn pointwise(kernel: str, scale: f32, q: [u8], x: [f32]) -> Option<Request> {
+    let lanes = q.len()
+    if lanes == 0 || lanes > 1024 || x.len() != lanes || !scale.is_finite() { return .None }
+    for v in x { if !v.is_finite() { return .None } }
+    let place: u64 = 4
+    for i in 0..4 { if NAMES[i] == kernel { place = i } }
+    if place == 4 { return .None }
+    let code: Vec<u8> = [0 for _ in 0..0x1000]
+    let known = kernels()
+    for i in 0..4 { for j in 0..192 { code[0x80 + 0x100 * i + j] = known[i].code[j] } }
+    let words: u64 = 102
+    .Some(Request {
+        lanes, scale, entry: 0x80 + 0x100 * place, code, units: 13
+        q: q.to_vec(), x: x.to_vec()
+        blocks: Blocks {
+            code: Block { at: 0x1240000000, bytes: 0x1000, backing: 1, place: .System }
+            bank: Block { at: 0x3456789a00, bytes: 512, backing: 2, place: .System }
+            descriptor: Block { at: 0x56789abc00, bytes: 256, backing: 3, place: .System }
+            q: Block { at: 0x7800000101, bytes: lanes, backing: 4, place: .System }
+            x: Block { at: 0x9a00001004, bytes: 4 * lanes, backing: 5, place: .System }
+            out: Block { at: 0xbcfffffe00, bytes: 4 * lanes, backing: 6, place: .System }
+            stack: Block { at: 0xde00020000, bytes: 13 * 0x20000, backing: 7, place: .Video }
+            commands: Block { at: 0xe100000000, bytes: 4 * words, backing: 8, place: .System }
+            fence: Block { at: 0xe200000040, bytes: 16, backing: 9, place: .System }
+        }
+    })
+}
+
+/// Fixed comparison with the four live-qualified R470 pointwise programs.
+pub fn camp2(kernel: str) -> Option<Request> {
+    let q: Vec<u8> = [((253 + 37 * i) % 256).to_u8() for i in 0u64..256]
+    let x: Vec<f32> = [2.0 - 0.25 * (i % 32).to_f32() for i in 0u64..256]
+    pointwise(kernel, 0.5, q, x)
+}

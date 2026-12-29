@@ -1,0 +1,75 @@
+namespace k80
+
+fn part(rows: u64, cols: u64, split: u64) -> PartPlan fails { Fault } { plan_part(0, rows, cols, split, true, 16)? }
+
+test "Qepler launches one warp a block without shared memory, whatever the shape" {
+    for (rows, cols) in [(128u64, 128u64), (1536, 3072), (3072, 12288), (131072, 3072), (1048576, 16384)] {
+        for split in [0u64, 1] {
+            assert projection_block(.Qepler, part(rows, cols, split)?, 1024)? == ([32, 1, 1], 0)
+            assert projection_block(.QeplerCompat, part(rows, cols, split)?, 1024)? == ([32, 1, 1], 0)
+        }
+    }
+    assert projection_block(.Qepler, part(128, 128, 0)?, 32)? == ([32, 1, 1], 0)
+    assert projection_block(.QeplerCompat, part(128, 128, 0)?, 32)? == ([32, 1, 1], 0)
+    assert (try projection_block(.Qepler, part(128, 128, 0)?, 31)) is .Err(.BadDevice(_))
+    assert (try projection_block(.QeplerCompat, part(128, 128, 0)?, 31)) is .Err(.BadDevice(_))
+}
+
+test "NVIDIA's kernels keep their warps and 512 shared bytes for each" {
+    for (rows, split, warps) in [(131072u64, 0u64, 4u32), (3072, 0, 8), (1536, 0, 16), (768, 0, 32), (131072, 8, 8), (768, 1, 1)] {
+        assert projection_block(.Nvidia, part(rows, 3072, split)?, 1024)? == ([32, warps, 1], warps * 512)
+    }
+    assert projection_block(.Nvidia, part(768, 3072, 0)?, 256)? == ([32, 8, 1], 4096)
+}
+
+test "a split that needs more than one warp is refused for Qepler alone" {
+    for split in [2u64, 4, 32] {
+        assert (try check_split(.Qepler, split)) is .Err(.Bounds(_))
+        assert (try check_split(.QeplerCompat, split)) is .Err(.Bounds(_))
+        assert (try projection_block(.Qepler, part(3072, 3072, split)?, 1024)) is .Err(.Bounds(_))
+        assert (try projection_block(.QeplerCompat, part(3072, 3072, split)?, 1024)) is .Err(.Bounds(_))
+        assert (try check_split(.Nvidia, split)).is_ok()
+    }
+}
+
+test "only the pinned bytes open as Qepler" {
+    assert (try check_qepler(.File("/qepler.cubin"))) is .Err(.BadDevice(_))
+    assert (try check_qepler_compat(.File("/qepler-compat.cubin"))) is .Err(.BadDevice(_))
+    for image in [std.bytes.of_str(""), std.bytes.of_str("not the image")] {
+        assert (try check_qepler(.S30(image.clone()))) is .Err(.BadDevice(_))
+        assert (try check_qepler(.Bytes(image.clone()))) is .Err(.BadDevice(_))
+        assert (try check_qepler_compat(.S30(image.clone()))) is .Err(.BadDevice(_))
+        assert (try check_qepler_compat(.Bytes(image.clone()))) is .Err(.BadDevice(_))
+    }
+    assert QEPLER_SHA256 != QEPLER_COMPAT_SHA256
+    assert compat_project_kernel_name(0)? == "fitq_compat_project_fq1p5"
+    assert compat_project_kernel_name(8)? == "fitq_compat_project_fq6"
+    assert (try compat_project_kernel_name(9)) is .Err(.Bounds(_))
+    // The known digest of an empty input, so that the comparison above is with a real one.
+    assert image_sha256([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+test "Qepler parts have the separate row metadata of v4c" {
+    let p = part(256, 384, 0)?
+    assert p.format == .V4c && row_format(.Bytes([]))? == .V4c
+    assert p.scales_bytes == 1024 && p.output_signs_bytes == 32 && p.mask_bytes == 256 && p.mask != 0
+}
+
+test "paired Qepler images require pinned digests and distinct names" {
+    assert (try check_qepler_paired(.File("/paired.cubin"))) is .Err(.BadDevice(_))
+    assert (try check_qepler_compat_paired(.File("/compat-paired.cubin"))) is .Err(.BadDevice(_))
+    for image in [std.bytes.of_str(""), std.bytes.of_str("wrong")] {
+        assert (try check_qepler_paired(.Bytes(image.clone()))) is .Err(.BadDevice(_))
+        assert (try check_qepler_compat_paired(.Bytes(image.clone()))) is .Err(.BadDevice(_))
+    }
+    assert QEPLER_PAIRED_SHA256 != QEPLER_SHA256
+    assert QEPLER_COMPAT_PAIRED_SHA256 != QEPLER_COMPAT_SHA256
+    assert QEPLER_PAIRED_SHA256 != QEPLER_COMPAT_PAIRED_SHA256
+    assert KernelSet.QeplerPaired.has_pairs() && !KernelSet.QeplerPaired.is_compat()
+    assert KernelSet.QeplerCompatPaired.has_pairs() && KernelSet.QeplerCompatPaired.is_compat()
+    assert !KernelSet.Qepler.has_pairs() && !KernelSet.QeplerCompat.has_pairs()
+    assert pair_project_kernel_name(0)? == "fitq_project2_fq1p5"
+    assert compat_pair_project_kernel_name(8)? == "fitq_compat_project2_fq6"
+    assert (try pair_project_kernel_name(9)) is .Err(.Bounds(_))
+    assert (try compat_pair_project_kernel_name(9)) is .Err(.Bounds(_))
+}

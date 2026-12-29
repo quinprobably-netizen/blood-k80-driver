@@ -1,0 +1,172 @@
+diff --git a/layer2/engine/decode/projector.blood b/layer2/engine/decode/projector.blood
+index 9f7f035..98ab253 100644
+--- a/layer2/engine/decode/projector.blood
++++ b/layer2/engine/decode/projector.blood
+@@ -72,7 +72,7 @@ pub fn scalar(w: Weights, stage: Stage) -> Vec<Vec<f32>> fails { Fault } {
+         let place = turned.find_index { r => r.input == c.input && r.signs == signs } ?? turned.len()
+         if place == turned.len() {
+             let x = [v.to_bits() for v in stage.inputs[c.input]]
+-            let scratch = fitq37.rotate(signs, x) catch { _ => fail .Refused }
++            let scratch = fitq37.rotate_compat(signs, x) catch { _ => fail .Refused }
+             turned.push(Turned { input: c.input, signs, scratch })
+         }
+         // The kernels read the order of version 4, the file has the one before it.
+@@ -82,7 +82,7 @@ pub fn scalar(w: Weights, stage: Stage) -> Vec<Vec<f32>> fails { Fault } {
+             code, rows: t.rows, inputs: t.inputs, streams, row_scales: words(w.row_scales(c.matrix)), output_signs: words(w.output_signs(c.matrix))
+             mask: std.slice.to_vec(w.mask(c.matrix)), scratch: turned[place].scratch.clone()
+         }
+-        let y = fitq37.project(job) catch { _ => fail .Refused }
++        let y = fitq37.project_compat(job) catch { _ => fail .Refused }
+         out.push([std.f32.from_bits(v) for v in y])
+     }
+     out
+diff --git a/layer2/engine/execute/card_tests.blood b/layer2/engine/execute/card_tests.blood
+index 05e8e18..890ef31 100644
+--- a/layer2/engine/execute/card_tests.blood
++++ b/layer2/engine/execute/card_tests.blood
+@@ -75,7 +75,7 @@ priv fn new_card() -> Card fails { fitq37.Refused } {
+ }
+ 
+ priv fn compiled(kernel: fitq37.Kernel, vectors: u64) -> fitq37.Built fails { fitq37.Refused } {
+-    if vectors == 2 { fitq37.build_pair(kernel)? } else { fitq37.build(kernel)? }
++    fitq37.build_compat(kernel, vectors)?
+ }
+ 
+ priv fn call(mut c: Card, name: str) -> Option<How> {
+@@ -182,7 +182,7 @@ priv fn compute(mut c: Card, set: Map<u64, u32>, ill: Ill) {
+                 if ill is .Old { x = c.second.clone() }
+                 c.second = x.clone()
+             }
+-            out = fitq37.rotate(fetch(c, pointer[2], inputs / 32), x) ?? []
++            out = fitq37.rotate_compat(fetch(c, pointer[2], inputs / 32), x) ?? []
+             // It leaves the sums of blocks that are not there alone.
+             out.truncate(inputs + inputs / 128)
+         }
+@@ -191,7 +191,7 @@ priv fn compute(mut c: Card, set: Map<u64, u32>, ill: Ill) {
+             each = rows
+             let mask: Vec<u8> = []
+             if pointer[4] != 0 { for w in fetch(c, pointer[4], rows / 4) { for b in 0u32..4 { mask.push((w >> (8 * b)).to_u8()) } } }
+-            out = fitq37.project(fitq37.Job {
++            out = fitq37.project_compat(fitq37.Job {
+                 code, rows, inputs, streams: fetch(c, pointer[0], rows / 16 * (inputs / 16) * (fitq37.tile_bytes(code) / 4))
+                 row_scales: fetch(c, pointer[1], rows), output_signs: fetch(c, pointer[3], rows / 32), mask
+                 scratch: fetch(c, pointer[7] + 4 * v * (inputs + 128), inputs + 128)
+diff --git a/layer2/engine/execute/run_tests.blood b/layer2/engine/execute/run_tests.blood
+index 59ccbf3..b0c2bbf 100644
+--- a/layer2/engine/execute/run_tests.blood
++++ b/layer2/engine/execute/run_tests.blood
+@@ -50,9 +50,9 @@ priv fn expected(k: Case) -> Vec<u8> fails { fitq37.Refused } {
+     for w in f[4] { for b in 0u32..4 { mask.push((w >> (8 * b)).to_u8()) } }
+     let y: Vec<u32> = []
+     for v in 0..k.vectors {
+-        y.append_move(fitq37.project(fitq37.Job {
++        y.append_move(fitq37.project_compat(fitq37.Job {
+             code: code_of(k), rows: k.rows, inputs: k.inputs, streams: f[0].clone(), row_scales: f[1].clone(), output_signs: f[3].clone(), mask: mask.clone()
+-            scratch: fitq37.rotate(f[2], f[5].view_of()[v * k.inputs..(v + 1) * k.inputs].to_vec())?
++            scratch: fitq37.rotate_compat(f[2], f[5].view_of()[v * k.inputs..(v + 1) * k.inputs].to_vec())?
+         })?)
+     }
+     little(y)
+@@ -339,7 +339,7 @@ test "a slot has room for what goes there" {
+ test "the largest shape" {
+     for v in 1u64..=2 {
+         let k = Case { vectors: v, ..case("fq6", fitq37.MOST_ROWS, fitq37.MOST_INPUTS, true) }
+-        let slots = paper(Case { vectors: v, ..small() })?
++        let slots = paper(Case { vectors: v, ..case("fq6", 128, 128, true) })?
+         let sizes = planner.layout(k.format, k.rows, k.inputs, true)?
+         for i in 0..8 {
+             slots[i].at = 0x3000000000 + 0x1000000000 * i
+diff --git a/layer2/engine/worker/native.blood b/layer2/engine/worker/native.blood
+index 3469cd9..1b5b126 100644
+--- a/layer2/engine/worker/native.blood
++++ b/layer2/engine/worker/native.blood
+@@ -172,7 +172,7 @@ layer OnCard(w: view decode.Weights, state: view std.sync.Mutex<Native>): decode
+ priv const GROUP: u64 = 128
+ 
+ priv fn rotated(w: decode.Weights, id: u64, x: [f32]) -> Vec<u32> fails { Stop } {
+-    fitq37.rotate(words(w.input_signs(id)), [v.to_bits() for v in x]) catch { _ => fail .Invalid(.Number) }
++    fitq37.rotate_compat(words(w.input_signs(id)), [v.to_bits() for v in x]) catch { _ => fail .Invalid(.Number) }
+ }
+ 
+ // `y` is what a die gave for the rows from `begin` on.
+@@ -192,7 +192,7 @@ priv fn check_group(w: decode.Weights, id: u64, begin: u64, scratch: Vec<u32>, y
+         for j in 0..width { packed.push(std.bytes.load_u32_le(stream, 4 * (from+j))) }
+     }
+     k80.reorder_streams(mut packed, GROUP, t.inputs, f.code) catch { _ => fail .Invalid(.Format) }
+-    let expected = fitq37.project(fitq37.Job {
++    let expected = fitq37.project_compat(fitq37.Job {
+         code, rows: GROUP, inputs: t.inputs, streams: move packed
+         row_scales: words(w.row_scales(id)[begin*4..end*4])
+         output_signs: words(w.output_signs(id)[begin/8..end/8])
+diff --git a/layer2/engine/worker/projection.blood b/layer2/engine/worker/projection.blood
+index 14da9d3..8dbfb1c 100644
+--- a/layer2/engine/worker/projection.blood
++++ b/layer2/engine/worker/projection.blood
+@@ -76,8 +76,8 @@ priv fn part_words(data: [u8], p: Part, i: u64) -> Vec<u32> {
+ priv fn compare(name: str, part: Part, data: [u8], x: [u8], y: [u8]) fails { Invalid } {
+     let k = fitq37.kernel("fitq_project_$name") catch { _ => fail .Format }
+     let .Project(code) = k else { fail .Format }
+-    let scratch = fitq37.rotate(part_words(data, part, 2), words(x)) catch { _ => fail .Number }
+-    let expected = fitq37.project(fitq37.Job {
++    let scratch = fitq37.rotate_compat(part_words(data, part, 2), words(x)) catch { _ => fail .Number }
++    let expected = fitq37.project_compat(fitq37.Job {
+         code, rows: part.rows, inputs: x.len()/4, streams: part_words(data, part, 0)
+         row_scales: part_words(data, part, 1), output_signs: part_words(data, part, 3)
+         mask: data[part.from[4]..part.from[4]+part.size[4]].to_vec(), scratch: move scratch
+diff --git a/layer2/engine/worker/scheduler_card_tests.blood b/layer2/engine/worker/scheduler_card_tests.blood
+index 5c998a9..ff6d38f 100644
+--- a/layer2/engine/worker/scheduler_card_tests.blood
++++ b/layer2/engine/worker/scheduler_card_tests.blood
+@@ -85,8 +85,8 @@ priv struct Desk {
+ /// The programs as the compiler makes them, all of them for one vector and then for two. Building them for every desk anew takes
+ /// longer than most tests.
+ priv fn programs() -> Vec<Vec<u8>> fails { fitq37.Refused } {
+-    let out = [fitq37.build(k)?.bytes().into_vec() for k in fitq37.ALL]
+-    for k in fitq37.ALL { out.push(fitq37.build_pair(k)?.bytes().into_vec()) }
++    let out = [fitq37.build_compat(k, 1)?.bytes().into_vec() for k in fitq37.ALL]
++    for k in fitq37.ALL { out.push(fitq37.build_compat(k, 2)?.bytes().into_vec()) }
+     out
+ }
+ 
+@@ -220,13 +220,13 @@ priv fn perform(mut c: Chip, code: Vec<Vec<u8>>, die: u64, at: u64, bytes: u64,
+     for v in 0..vectors {
+         let one: Vec<u32> = []
+         if input {
+-            one = fitq37.rotate(fetch(c, pointer(bank, 2), inputs / 32), fetch(c, pointer(bank, 5) + 4 * v * inputs, inputs)) ?? []
++            one = fitq37.rotate_compat(fetch(c, pointer(bank, 2), inputs / 32), fetch(c, pointer(bank, 5) + 4 * v * inputs, inputs)) ?? []
+             one.truncate(inputs + inputs / 128)
+         }
+         if kernel is .Project(which) {
+             let mask: Vec<u8> = []
+             if pointer(bank, 4) != 0 { for w in fetch(c, pointer(bank, 4), rows / 4) { for b in 0u32..4 { mask.push((w >> (8 * b)).to_u8()) } } }
+-            one = fitq37.project(fitq37.Job {
++            one = fitq37.project_compat(fitq37.Job {
+                 code: which, rows, inputs, streams: fetch(c, pointer(bank, 0), rows / 16 * (inputs / 16) * (fitq37.tile_bytes(which) / 4))
+                 row_scales: fetch(c, pointer(bank, 1), rows), output_signs: fetch(c, pointer(bank, 3), rows / 32), mask
+                 scratch: fetch(c, pointer(bank, 7) + 4 * v * (inputs + 128), inputs + 128)
+diff --git a/layer2/fitq37/launch/planner/codes.blood b/layer2/fitq37/launch/planner/codes.blood
+index 136602e..47dead7 100644
+--- a/layer2/fitq37/launch/planner/codes.blood
++++ b/layer2/fitq37/launch/planner/codes.blood
+@@ -50,7 +50,7 @@ priv fn place(mut c: Codes, kernel: fitq37.Kernel, vectors: u64) -> u64 fails {
+     if c.slots[key].is_none() {
+         // A lost slot must not turn a hit into a second compilation.
+         for p in c.kept { if p.kernel == kernel && p.vectors == vectors { fail .Damaged(kernel) } }
+-        let built = try { if vectors == 2 { fitq37.build_pair(kernel)? } else { fitq37.build(kernel)? } } catch { why => fail .Compiler(why) }
++        let built = try { fitq37.build_compat(kernel, vectors)? } catch { why => fail .Compiler(why) }
+         let code = built.bytes().into_vec()
+         let seal = sealed(built.kernel, built.vectors, built.registers, code)
+         c.slots[key] = .Some(c.kept.len())
+diff --git a/layer2/fitq37/launch/planner/codes_tests.blood b/layer2/fitq37/launch/planner/codes_tests.blood
+index 27afc2b..f71b019 100644
+--- a/layer2/fitq37/launch/planner/codes_tests.blood
++++ b/layer2/fitq37/launch/planner/codes_tests.blood
+@@ -12,7 +12,7 @@ pub fn Codes.spoil(mut c: Codes, kernel: fitq37.Kernel, vectors: u64, byte: Opti
+ pub fn Codes.count(c: Codes) -> u64 { c.kept.len() }
+ 
+ priv fn compiled(kernel: fitq37.Kernel, vectors: u64) -> fitq37.Built fails { fitq37.Refused } {
+-    if vectors == 2 { fitq37.build_pair(kernel)? } else { fitq37.build(kernel)? }
++    fitq37.build_compat(kernel, vectors)?
+ }
+ 
+ /// A request with fourteen spans of the least size. `up` moves all of them.

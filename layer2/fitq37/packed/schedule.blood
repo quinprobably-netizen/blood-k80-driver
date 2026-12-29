@@ -1,0 +1,213 @@
+/// Kepler sm_37 instruction placement, branch displacement resolution, conservative
+/// single-issue control-word generation, and qlinic-compatible listing output.
+namespace fitq37
+
+/// Symbolic branch fixup: instruction at index `from_idx` branches to instruction index `to_idx`.
+@derive(Copy, Eq)
+pub struct BranchFixup {
+    pub from_idx: u64
+    pub to_idx: u64
+    pub guard: u8
+}
+
+/// A lowered, not-yet-placed instruction sequence with explicit branch fixups.
+pub struct Lowered {
+    pub kind: KernelKind
+    pub insts: Vec<Inst>
+    pub fixups: Vec<BranchFixup>
+}
+
+/// Assembled sm_37 code section ready for cubin linking or native Layer 2 code buffers.
+pub struct Assembled {
+    pub kind: KernelKind
+    pub abi: KernelAbi
+    /// Raw little-endian 64-bit words (control words at k%8==0, instructions elsewhere).
+    pub words: Vec<u64>
+    /// Byte offset of the terminating `EXIT` instruction inside the code section.
+    pub exit_offset: u32
+    /// Number of real instructions (excluding control words, BRA-self, and tail NOPs).
+    pub inst_count: u32
+}
+
+/// Byte address of instruction index `idx` (0-based) when preceded by one control word per 7 instructions.
+pub fn inst_addr(idx: u64) -> u64 {
+    8 * (idx + idx / 7 + 1)
+}
+
+/// Kepler sm_37 branch target address for instruction index `idx`:
+/// a target leading a 7-instruction group is named by the control word in front of it
+/// (confirmed across all 143 BRA instructions in fitq_projection.sass).
+pub fn branch_target_addr(idx: u64) -> u64 {
+    let at = inst_addr(idx)
+    if idx % 7 == 0 { at - 8 } else { at }
+}
+
+/// Conservative single-issue Kepler stall hint (`0x20 + n`, never `0x04` dual-issue).
+///
+/// Offline conservative choice: eliminates all slow A+A pairs and dual-issue bank/RAW hazards.
+/// Hardware latency sufficiency on live GK210 silicon remains unproven until spare-K80 testing.
+priv fn stall_hint(cur: Inst, next_opt: Option<Inst>) -> u8 {
+    match cur.op {
+        .Exit => 0x2f
+        .Bra => 0x2f
+        .LoadU8 | .LoadS8 | .Load32 | .Load128 => {
+            if next_opt is .Some(nxt) && reads_any_dest(cur, nxt) { 0x3f } else { 0x2f }
+        }
+        .ShflIdxW4 | .ShflBfly | .I2fU16 | .I2fS16 | .MulImm | .UMulBankCarry | .UMulHighBank
+        | .ReadSpecial | .IsetpGeU32Reg | .IsetpGtU32Reg | .IsetpEqReg | .IsetpNeReg => 0x2c
+        .AddCarry | .AddBankCarry | .AddImmCarry | .ScaleAddBankCarry => 0x28
+        .Ffma | .Fadd | .Fsub | .Fmul | .FmulBank | .FmulImm32 | .FmulImm20 => 0x28
+        .MovBank | .MovReg | .MovImm | .Add | .AddHigh | .AddBankHigh | .AddImm | .Sub
+        | .ShlImm | .UShrImm | .ShfLU64 | .AndImm | .OrImm | .AndReg | .OrReg | .XorReg | .Prmt => 0x28
+        .Store32 | .Store128 => 0x24
+        .Nop => 0x20
+    }
+}
+
+/// True if `nxt` reads a register written by `cur` (conservative check for load->use stall bump).
+priv fn reads_any_dest(cur: Inst, nxt: Inst) -> bool {
+    let span: u8 = match cur.op {
+        .Load128 => 4
+        .LoadU8 | .LoadS8 | .Load32 => 1
+        _ => return false
+    }
+    let lo = cur.d
+    let hi = lo + span
+    if nxt.a >= lo && nxt.a < hi && nxt.a != RZ { return true }
+    if nxt.b_kind == .Reg && nxt.b.to_u8() >= lo && nxt.b.to_u8() < hi && nxt.b.to_u8() != RZ { return true }
+    if (nxt.op == .Ffma || nxt.op == .Prmt || nxt.op == .ShfLU64 || nxt.op == .UMulBankCarry || nxt.op == .UMulHighBank)
+        && nxt.c >= lo && nxt.c < hi && nxt.c != RZ {
+        return true
+    }
+    if (nxt.op == .Store32 || nxt.op == .Store128) && nxt.d >= lo && nxt.d < hi && nxt.d != RZ { return true }
+    false
+}
+
+/// Pack 7 eight-bit scheduling hints into a Kepler control word (`top = 2`, `low = 0`).
+pub fn pack_control_word(hints: [u8; 7]) -> u64 {
+    let w: u64 = 0x0800000000000000
+    for s in 0u64..7 {
+        w = w | (hints[s].to_u64() << (2 + 8 * s))
+    }
+    w
+}
+
+/// Extract the 7 scheduling hints from a Kepler control word.
+pub fn unpack_control_word(w: u64) -> [u8; 7] {
+    let out: [u8; 7] = [0; 7]
+    for s in 0u64..7 {
+        out[s] = ((w >> (2 + 8 * s)) & 0xff).to_u8()
+    }
+    out
+}
+
+/// Place instructions around control words, resolve all branch displacements, emit EXIT + BRA-self + NOP tail.
+pub fn assemble(lowered: Lowered) -> Assembled fails { Error } {
+    let abi = kernel_abi(lowered.kind)
+    let insts = lowered.insts.clone()
+    if insts.len() == 0 || insts[insts.len() - 1].op != .Exit {
+        fail .ValidationFailed("lowered program must end with EXIT")
+    }
+    // Keep EXIT off slot 6 so trailing BRA-self stays inside the final 64-byte group,
+    // matching layer2/sm37 and qlinic's Blood listing parser.
+    if (insts.len() - 1) % 7 == 6 {
+        let exit_inst = insts.pop() catch { NotFound {} => inst_none(.Exit, GUARD_PT) }
+        insts.push(inst_none(.Nop, GUARD_PT))
+        insts.push(exit_inst)
+    }
+
+    // Resolve symbolic branch targets now that instruction indices are final.
+    for fx in lowered.fixups {
+        if fx.from_idx >= insts.len() || fx.to_idx >= insts.len() {
+            fail .ValidationFailed("branch fixup index out of range")
+        }
+        let from_pc = inst_addr(fx.from_idx)
+        let target_pc = branch_target_addr(fx.to_idx)
+        let disp = target_pc.to_i64() - (from_pc.to_i64() + 8)
+        insts[fx.from_idx] = inst_bra(fx.guard, disp)?
+    }
+
+    let inst_count = insts.len()
+    let exit_offset = inst_addr(inst_count - 1).to_u32()
+
+    // Encode instructions and interleave one control word per 7 instructions.
+    // After EXIT, append BRA-self and pad with NOPs to fill the 64-byte group.
+    let total_slots = ((inst_count + 1 + 6) / 7) * 7
+    let groups = total_slots / 7
+    let words: Vec<u64> = Vec.with_capacity(groups * 8)
+
+    for g in 0..groups {
+        let hints: [u8; 7] = [0; 7]
+        let group_words: [u64; 7] = [WORD_NOP; 7]
+        for s in 0u64..7 {
+            let idx = g * 7 + s
+            if idx < inst_count {
+                let cur = insts[idx]
+                let nxt: Option<Inst> = if idx + 1 < inst_count { .Some(insts[idx + 1]) } else { .None }
+                hints[s] = stall_hint(cur, nxt)
+                group_words[s] = encode(cur)?
+            } else if idx == inst_count {
+                hints[s] = 0x00
+                group_words[s] = WORD_BRA_SELF
+            } else {
+                hints[s] = 0x00
+                group_words[s] = WORD_NOP
+            }
+        }
+        words.push(pack_control_word(hints))
+        for s in 0u64..7 {
+            words.push(group_words[s])
+        }
+    }
+
+    Assembled {
+        kind: lowered.kind
+        abi
+        words
+        exit_offset
+        inst_count: inst_count.to_u32()
+    }
+}
+
+/// Raw little-endian byte buffer of the `.text.<symbol>` code section.
+pub fn code_bytes(a: Assembled) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(a.words.len() * 8)
+    for w in a.words {
+        b.push_u64_le(w)
+    }
+    b
+}
+
+/// Format an assembled kernel as qlinic-compatible Blood listing text.
+pub fn format_listing(a: Assembled) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# ${a.abi.symbol}, ${a.abi.regcount} registers\n")
+    out.push_str("# shared ${a.abi.shared_bytes} bytes\n")
+    for k in 0..a.words.len() {
+        let at = 8 * k
+        let w = a.words[k]
+        let at_hex = hex_u64_min(at)
+        let w_hex = hex_u64_fixed(w, 16)
+        if k % 8 == 0 {
+            let hints = unpack_control_word(w)
+            out.push_str("0x$at_hex 0x$w_hex waits")
+            for s in 0u64..7 {
+                let h = hints[s]
+                let label: str = if h == 0x04 {
+                    "pair"
+                } else if h >= 0x20 && h <= 0x3f {
+                    "${(h - 0x20 + 1).to_u64()}"
+                } else {
+                    "0x${hex_u64_fixed(h.to_u64(), 2)}"
+                }
+                out.push_str(" $label")
+            }
+            out.push_str("\n")
+        } else {
+            let inst = decode(w)?
+            let text = format_sass(inst, at)
+            out.push_str("0x$at_hex 0x$w_hex $text\n")
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => fail .InvalidOperand("listing encoding") }
+}

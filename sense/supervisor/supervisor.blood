@@ -1,0 +1,405 @@
+/// Independent telemetry supervisor for Frank's Tesla K80.
+///
+///   supervisor sense SECONDS      Reads both dies ten times a second and prints one JSON line each time.
+///                                 It takes the place of fitq-pace-v2/sensors.py under guard.py, which
+///                                 owns the lease.
+///   supervisor supervise SECONDS  The same, and also runs the pace controller and owns the lease in the
+///                                 NANO_GUARD_FD page. Needs that page.
+///   supervisor admission          Two looks, a second apart: Qwen is loaded, idle and cool, and the card
+///                                 is healthy. Needs --engine.
+///   supervisor vacancy            One look: both dies are empty, idle and cool, and the card is healthy.
+///
+/// Options: --kmsg FILE, --pci DIR, --meminfo FILE, --proc DIR   where to read the host's state
+///          --targets MW,MW                                      power targets of `supervise`
+///          --engine FILE                                        the program that may own the dies
+///          --corrected N,N,N,N --log LENGTH,SHA256              what `admission` printed, for `vacancy`:
+///                                                               no error since then may be missed
+///
+/// Exit status: 0 done, 2 usage, 3 breach (a person has to look), 4 not yet (look again later),
+/// 5 the driver refused a call or gave no answer (nothing may touch the driver after that).
+///
+/// Both monitoring modes require HostPolicy's fan and GPU policy. Service transitions,
+/// router health and the external watchdog still belong to the caller.
+namespace supervisor
+
+const PERIOD_NS: u64 = 100_000_000
+/// Oldest a reading may be, and the longest gap since the last lease (tighter than the worker's 480 ms cutoff).
+const STALE_NS: u64 = 450_000_000
+/// Clean samples before the worker gets a lease, the pace it starts with, and samples per pace step.
+const WARM: u64 = 8
+const FIRST_PACE: i64 = 30
+const SAMPLES_PER_STEP: u64 = 5
+/// Between two looks that must both pass.
+const SETTLE_NS: i64 = 1_000_000_000
+
+struct Options {
+    places: Places
+    targets: Targets
+    engine: Option<str>
+    corrected: Option<[u64; 4]>
+    log: Option<LogMark>
+}
+
+@derive(Copy)
+struct Usage {}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, nvml.Api, nvml.Monotonic, HostPolicy } { run(std.os.args()) }
+}
+
+/// The whole program. sense/smoke calls it from a binary that can only start with the fake library.
+pub fn run(args: Vec<str>) -> u8 needs { HostPolicy, nvml.Api, nvml.Monotonic, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let page = nvml.Page.none()
+    let status: u8 = try {
+        command(args, mut page)?
+        0
+    } catch {
+        Usage {} => {
+            std.sys.Stdio.eprintln("usage: supervisor sense SECONDS | supervise SECONDS | admission | vacancy, see supervisor.blood")
+            2
+        }
+        Breach { why } => failed(3, "breach: $why")
+        NotYet { why } => failed(4, "not yet: $why")
+        nvml.Refused { call, code } => failed(5, "driver: $call returned $code")
+        std.sys.IoError { path, .. } => failed(3, "breach: cannot read $path")
+        std.Malformed { .. } => failed(3, "breach: a host file is not text")
+    }
+    status
+}
+
+priv fn failed(status: u8, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    status
+}
+
+priv fn command(args: Vec<str>, mut page: nvml.Page)
+needs { HostPolicy, nvml.Api, nvml.Monotonic, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+fails { Breach, NotYet, Usage, nvml.Refused, std.Malformed, std.sys.IoError } {
+    if args.len() == 0 { fail Usage {} }
+    let verb = args[0]
+    if verb == "sense" || verb == "supervise" {
+        if args.len() < 2 { fail Usage {} }
+        let seconds = number(args[1])?
+        if seconds == 0 || seconds > 1_000_000 { fail Usage {} }
+        let options = parse(args, 2)?
+        let owner = verb == "supervise"
+        page = guard_page()?
+        if owner && page == nvml.Page.none() { fail Breach { why: "supervise needs the page in NANO_GUARD_FD" } }
+        watch(seconds, options, mut page, owner)?
+        return
+    }
+    let options = parse(args, 1)?
+    if verb == "admission" { return admission(options)? }
+    if verb == "vacancy" { return vacancy(options)? }
+    fail Usage {}
+}
+
+priv fn number(text: str) -> u64 fails { Usage } {
+    std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => fail Usage {} }
+}
+
+priv fn parse(args: Vec<str>, from: u64) -> Options fails { Usage } {
+    let o = Options { places: Places {}, targets: Targets {}, engine: .None, corrected: .None, log: .None }
+    let i = from
+    while i < args.len() {
+        if i + 1 >= args.len() { fail Usage {} }
+        let value = args[i + 1]
+        match args[i] {
+            "--kmsg" => { o.places.kernel_log = value.clone() }
+            "--pci" => { o.places.pci = value.clone() }
+            "--meminfo" => { o.places.meminfo = value.clone() }
+            "--proc" => { o.places.proc = value.clone() }
+            "--engine" => { o.engine = .Some(value.clone()) }
+            "--targets" => {
+                let two = value.split(",")
+                if two.len() != 2 { fail Usage {} }
+                o.targets = Targets {
+                    die0: target(two[0], LIMITS[0].milliwatts.to_u64())?
+                    die1: target(two[1], LIMITS[1].milliwatts.to_u64())?
+                }
+            }
+            "--corrected" => {
+                let four = value.split(",")
+                if four.len() != 4 { fail Usage {} }
+                o.corrected = .Some([number(four[0])?, number(four[1])?, number(four[2])?, number(four[3])?])
+            }
+            "--log" => {
+                let two = value.split(",")
+                if two.len() != 2 { fail Usage {} }
+                let length = number(two[0])?
+                if length == 0 || two[1].len() != 64 { fail Usage {} }
+                o.log = .Some(LogMark { length, sha256: two[1].clone() })
+            }
+            _ => fail Usage {}
+        }
+        i += 2
+    }
+    o
+}
+
+/// Milliwatts. Must stay strictly below the die's hard limit, and above near-idle power.
+priv fn target(text: str, limit_mw: u64) -> i64 fails { Usage } {
+    let mw = number(text)?
+    if mw < 60000 || mw >= limit_mw { fail Usage {} }
+    mw.to_i64()
+}
+
+/// The page in NANO_GUARD_FD, or no page if the variable isn't set.
+priv fn guard_page() -> nvml.Page needs { nvml.Api, std.sys.Env } fails { Breach } {
+    let .Some(text) = std.sys.Env.var("NANO_GUARD_FD") else { return nvml.Page.none() }
+    let fd = std.num.parse_i32(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail Breach { why: "NANO_GUARD_FD is $text" }
+    }
+    nvml.Page.map_fd(fd) catch {
+        nvml.Refused { .. } => fail Breach { why: "NANO_GUARD_FD $fd is no 4096-byte page" }
+    }
+}
+
+// --- Ten times a second
+
+/// What every sample needs open.
+struct Monitor {
+    dies: (nvml.Device, nvml.Device)
+    baseline: [u64; 2]
+    log: KernelLog
+    counters: Vec<str>
+    meminfo: str
+}
+
+priv fn Monitor.open(p: Places, page: nvml.Page) -> Monitor
+needs { nvml.Api, std.sys.Fs } fails { Breach, nvml.Refused, std.Malformed, std.sys.IoError } {
+    let log = KernelLog.open(p.kernel_log)?
+    let counters = counter_files(p.pci)?
+    scan_host(mut log, counters, p.meminfo, page)?
+    page.phase("nvml-init")
+    nvml.init()?
+    page.phase("nvml-handles")
+    let dies = open_dies()?
+    // Camp 2 must verify the board before publishing the first sample.
+    // Unlike vacancy, this also runs while another process has a context.
+    let baseline: [u64; 2] = if VERIFY_BEFORE_SAMPLING { boot_baseline(dies, page)? } else { [0, DIE1_SAMPLE_SBE] }
+    Monitor { dies, baseline, log, counters, meminfo: p.meminfo.clone() }
+}
+
+/// Kernel log, PCIe counters and free memory. Cheap, and before NVML: after an Xid nothing should call it.
+priv fn scan_host(mut log: KernelLog, counters: Vec<str>, meminfo: str, page: nvml.Page)
+needs { nvml.Api, std.sys.Fs } fails { Breach, std.Malformed, std.sys.IoError } {
+    page.phase("kernel-log")
+    log.scan_news()?
+    page.phase("aer-counters")
+    check_counters(counters)?
+    page.phase("memory")
+    let free = free_kib(meminfo)?
+    need(enough_memory(free), "only $free KiB of host memory")?
+}
+
+priv fn Monitor.scan(mut m: Monitor, page: nvml.Page)
+needs { nvml.Api, std.sys.Fs } fails { Breach, std.Malformed, std.sys.IoError } {
+    scan_host(mut m.log, m.counters, m.meminfo, page)?
+}
+
+/// The phase names are the ones sensors.py writes, because guard.py puts them in its abort record.
+priv fn read_die(i: u64, d: nvml.Device, page: nvml.Page) -> Reading needs { nvml.Api } fails { nvml.Refused } {
+    page.phase("$i-Temperature")
+    let celsius = d.temperature()?
+    page.phase("$i-PowerUsage")
+    let milliwatts = d.power()?
+    page.phase("$i-EnforcedPowerLimit")
+    let limit = d.power_limit()?
+    page.phase("$i-ClockInfo")
+    let graphics_mhz = d.clock(nvml.CLOCK_GRAPHICS)?
+    let memory_mhz = d.clock(nvml.CLOCK_MEMORY)?
+    page.phase("$i-TotalEccErrors")
+    let corrected = d.volatile_ecc(nvml.CORRECTED)?
+    let uncorrected = d.volatile_ecc(nvml.UNCORRECTED)?
+    page.phase("$i-RetiredPagesPendingStatus")
+    let pending = d.retired_pending()?
+    Reading { celsius, milliwatts, limit, graphics_mhz, memory_mhz, corrected, uncorrected, pending }
+}
+
+priv fn revoke_if(owner: bool, page: nvml.Page) needs { nvml.Api, nvml.Monotonic } {
+    if owner { page.revoke() }
+}
+
+priv fn watch(seconds: u64, o: Options, mut page: nvml.Page, owner: bool)
+needs { HostPolicy, nvml.Api, nvml.Monotonic, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+fails { Breach, nvml.Refused, std.Malformed, std.sys.IoError } {
+    page.phase("hostpolicy-status")
+    let checked = initial_policy()?
+    let status = std.sync.Mutex.new(PolicyStatus { checked, failure: .None, stop: false })
+    defer finish_policy(move status)
+    scope {
+        let task = fork { refresh_policy(status) }
+        defer std.tasks.Task.join_ok(move task)
+        defer stop_policy(status)
+        watch_loop(seconds, o, mut page, owner, status, checked)?
+    }
+    check_policy(status)?
+    page.phase("nvml-shutdown")
+    nvml.shutdown()?
+}
+
+priv fn stop_policy(status: std.sync.Mutex<PolicyStatus>) {
+    status.with { mut s => s.stop = true }
+}
+
+priv fn finish_policy(move status: std.sync.Mutex<PolicyStatus>) {
+    let _ = std.sync.Mutex.into_inner(move status)
+}
+
+fn next_stamp(prev: u64, now: u64) -> u64 fails { Breach } {
+    need(now > 0, "monotonic clock failed")?
+    need(now >= prev, "monotonic clock regressed")?
+    now
+}
+
+priv fn monotonic_next(mut prev: u64) -> u64 needs { nvml.Monotonic } fails { Breach } {
+    let now = next_stamp(prev, nvml.monotonic_ns())?
+    prev = now
+    now
+}
+
+priv fn watch_loop(seconds: u64, o: Options, mut page: nvml.Page, owner: bool, status: std.sync.Mutex<PolicyStatus>, initial: u64)
+needs { nvml.Api, nvml.Monotonic, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+fails { Breach, nvml.Refused, std.Malformed, std.sys.IoError } {
+    // Any way out of the loop revokes the worker's lease before nvml.shutdown() or return.
+    defer revoke_if(owner, page)
+    let m = Monitor.open(o.places, page)?
+    let prev = initial
+    let started = monotonic_next(mut prev)?
+    let span = seconds * 1_000_000_000
+    need(started <= std.u64.MAX - span, "monotonic clock overflow")?
+    let deadline = started + span
+    let state = PaceState.new()
+    let pace_now = FIRST_PACE
+    let clean: u64 = 0
+    let last: Option<u64> = .None
+    loop {
+        let began = monotonic_next(mut prev)?
+        if began >= deadline { break }
+        m.scan(page)?
+        page.phase("hostpolicy-status")
+        check_policy(status)?
+        let rows = [read_die(0, m.dies.0, page)?, read_die(1, m.dies.1, page)?]
+        page.phase("hostpolicy-status")
+        check_policy(status)?
+        check(rows, m.baseline)?
+        print_row(began, rows)?
+        page.phase("timer")
+        if owner {
+            let now = monotonic_next(mut prev)?
+            let age = now - began
+            let since_last = now - (last ?? began)
+            need(age < STALE_NS && since_last < STALE_NS,
+                "telemetry took ${age / 1_000_000} ms, ${since_last / 1_000_000} ms since the last lease")?
+            if clean > WARM && clean % SAMPLES_PER_STEP == 0 {
+                pace_now = pace(rows[0], rows[1], pace_now, mut state, o.targets)
+            }
+            clean += 1
+            page.renew(began, if clean >= WARM { pace_now.to_u32() } else { 0 }) catch {
+                nvml.Refused { .. } => fail Breach { why: "somebody else wrote the lease" }
+            }
+            last = .Some(began)
+        }
+        let ended = monotonic_next(mut prev)?
+        let used = ended - began
+        if used < PERIOD_NS { std.sys.Clock.sleep(std.time.Duration { ns: (PERIOD_NS - used).to_i64() }) }
+    }
+}
+
+/// `[seconds, [[temperature, power, cap, graphics, memory, corrected, uncorrected, pending], [...]]]`.
+priv fn print_row(began: u64, rows: [Reading; 2]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.with_capacity(160)
+    line.push_byte('[')
+    line.push_u64(began / 1_000_000_000)
+    line.push_byte('.')
+    let fraction = began % 1_000_000_000
+    let place: u64 = 100_000_000
+    while place > 0 {
+        line.push_byte('0' + (fraction / place % 10).to_u8())
+        place /= 10
+    }
+    line.push_str(", [")
+    for i in 0..DIES {
+        let r = rows[i]
+        if i > 0 { line.push_str(", ") }
+        line.push_str("[${r.celsius}, ${r.milliwatts}, ${r.limit}, ${r.graphics_mhz}, ${r.memory_mhz}, ")
+        line.push_str("${r.corrected}, ${r.uncorrected}, ${r.pending}]")
+    }
+    line.push_str("]]\n")
+    std.sys.Stdio.write_out(line)?
+}
+
+// --- One look
+
+/// Everything but the kernel log, which `admission` and `vacancy` follow from different places.
+priv fn check_host(p: Places) needs { std.sys.Fs } fails { Breach, NotYet, std.Malformed, std.sys.IoError } {
+    check_counters(counter_files(p.pci)?)?
+    let free = free_kib(p.meminfo)?
+    wait_need(enough_memory(free), "only $free KiB of host memory")?
+}
+
+priv fn admission(o: Options)
+needs { nvml.Api, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+fails { Breach, NotYet, Usage, nvml.Refused, std.Malformed, std.sys.IoError } {
+    let .Some(engine) = o.engine else { fail Usage {} }
+    let page = guard_page()?
+    let log = KernelLog.open(o.places.kernel_log)?
+    log.scan()?
+    check_host(o.places)?
+    page.phase("nvml-init")
+    nvml.init()?
+    page.phase("nvml-handles")
+    let dies = open_dies()?
+    let owners = check_owners(dies, engine, o.places.proc, page)?
+    let first = look_both(dies, page)?
+    check_quiet(first, true)?
+    std.sys.Clock.sleep(std.time.Duration { ns: SETTLE_NS })
+    log.scan()?
+    check_host(o.places)?
+    let second = look_both(dies, page)?
+    check_quiet(second, true)?
+    check_unmoved(corrected(first), corrected(second))?
+    need(check_owners(dies, engine, o.places.proc, page)? == owners, "the processes on the dies changed")?
+    page.phase("nvml-shutdown")
+    nvml.shutdown()?
+    let mark = log.mark()
+    // Any later log starts with an empty one, so that would prove nothing.
+    wait_need(mark.length > 0, "the kernel log is empty")?
+    report("admitted", second, " log=${mark.length},${mark.sha256}")?
+}
+
+priv fn vacancy(o: Options)
+needs { nvml.Api, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+fails { Breach, NotYet, nvml.Refused, std.Malformed, std.sys.IoError } {
+    let page = guard_page()?
+    if o.log is .Some(since) {
+        scan_since(o.places.kernel_log, since)?
+    } else {
+        let log = KernelLog.open(o.places.kernel_log)?
+        log.scan()?
+    }
+    check_host(o.places)?
+    page.phase("nvml-init")
+    nvml.init()?
+    page.phase("nvml-handles")
+    let dies = open_dies()?
+    check_no_owners(dies, page)?
+    let cards = look_both(dies, page)?
+    if o.corrected is .Some(before) { check_unmoved(before, corrected(cards))? }
+    check_quiet(cards, false)?
+    page.phase("nvml-shutdown")
+    nvml.shutdown()?
+    report("vacant", cards, "")?
+}
+
+/// One line for the caller.
+priv fn report(word: str, cards: (Card, Card), more: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "$word corrected=${numbers(corrected(cards))}"
+    for c in [cards.0, cards.1] {
+        line.push(" die=${c.celsius}C,${c.milliwatts}mW,${c.utilization}%,${c.used_mib}MiB,P${c.state}")
+    }
+    line.push(more)
+    line.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(line))?
+}

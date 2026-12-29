@@ -1,0 +1,8 @@
+--release
+dispatch/ and sm37/ are the frozen files
+native Camp 2 replay: dequant 256 b8d5828edc19ab264902fa0b79423f812e971b021b082d3824a2dcb29e48b4bb
+verify: 448 errors, 6 busy retries with exact output, 442 refused with empty stdout
+native Camp 2 replay: offset 256 1c35a5cda40b3af2c9fdc33dcdabae5538a1ac17938f7c307663000ca4472522
+native Camp 2 replay: unsigned_weight 256 27bc54732a7976ad346c0192b8729ea04fc2fd7e280e1cb14bb40a3bc0f863ed
+native Camp 2 replay: unsigned_offset 256 11f189f16ea11c28a8456f78f42ccbf7df47f301ebea56bbb456e7ee5c34fcaf
+12 bit flips, 4 late close errors and 4 wrong card reports rejected without output

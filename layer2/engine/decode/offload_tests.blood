@@ -1,0 +1,252 @@
+namespace decode
+
+// The math that a device can take over: what each operation is, which ones a real run asks for, and what an answer that
+// is wrong must not do.
+
+/// Only math, as the reference does it.
+layer Projector.Plain: Projector {
+    fn run(stage: Stage) -> Vec<Vec<f32>> fails { Fault } { fail .Refused }
+    fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { Fault } { math_ref(op, rows, width, a, b, k)? }
+}
+
+/// Nobody may ask this one.
+layer Projector.Dead: Projector {
+    fn run(stage: Stage) -> Vec<Vec<f32>> fails { Fault } { fail .Lost }
+    fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { Fault } { fail .Lost }
+}
+
+/// One operation as it was asked for, with its answer.
+priv struct Step { op: fitq37.MathOp, rows: u64, width: u64, a: Vec<u32>, b: Vec<u32>, k: u32, y: Vec<u32> }
+
+/// What is wrong with one answer.
+@derive(Copy, Eq, std.Show)
+priv enum Slip { Nothing, Refused, Lost, Shorter, Longer, NotANumber, Infinite }
+
+priv struct Watch {
+    /// Operations so far, and the one that goes wrong. `every` lets all of them go wrong.
+    count: u64
+    at: u64
+    slip: Slip
+    every: bool
+    /// With projections that are right, and all steps kept.
+    real: bool
+    steps: Vec<Step>
+}
+
+priv layer Projector.Watched(w: view Weights, watch: view std.sync.Mutex<Watch>): Projector {
+    fn run(stage: Stage) -> Vec<Vec<f32>> fails { Fault } {
+        let real = watch.with { mut n => n.real }
+        if real { scalar(w, stage)? } else { quick(w, stage) }
+    }
+    fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { Fault } {
+        // The decoder has to keep to the contract on its own. A refusal here would go unnoticed.
+        let y = math_ref(op, rows, width, a, b, k) catch { _ => fail .Lost }
+        let slip = watch.with { mut n =>
+            let now = if n.every || n.count == n.at { n.slip } else { Slip.Nothing }
+            n.count += 1
+            if n.real { n.steps.push(Step { op, rows, width, a: a.to_vec(), b: b.to_vec(), k, y: y.clone() }) }
+            now
+        }
+        match slip {
+            .Nothing => {},
+            .Refused => fail .Refused,
+            .Lost => fail .Lost,
+            .Shorter => { let _ = y.pop() ?? 0 },
+            .Longer => y.push(0),
+            .NotANumber => { y[0] = 0x7fffffff },
+            .Infinite => { y[0] = 0xff800000 },
+        }
+        y
+    }
+}
+
+priv fn watch(at: u64, slip: Slip, every: bool, real: bool) -> std.sync.Mutex<Watch> {
+    std.sync.Mutex.new(Watch { count: 0, at, slip, every, real, steps: [] })
+}
+
+priv fn seen(move t: std.sync.Mutex<Watch>) -> Watch { std.sync.Mutex.into_inner(move t) }
+
+/// The five operations once more, number by number and without the code of the engine.
+priv fn by_definition(s: Step) -> Vec<u32> {
+    let a = reals(s.a)
+    let b = reals(s.b)
+    let out: Vec<u32> = []
+    match s.op {
+        .Dot => { for r in 0..s.rows {
+            let sums: Vec<f32> = Vec.filled(8, 0.0)
+            for i in 0..s.width { sums[i % 8] = std.f32.fma(a[r * s.width + i], b[i], sums[i % 8]) }
+            let half: Vec<f32> = [sums[i] + sums[i + 4] for i in 0..4]
+            out.push(((half[0] + half[1]) + (half[2] + half[3])).to_bits())
+        } },
+        .Mix => { for i in 0..s.width {
+            let sum: f32 = 0.0
+            for r in 0..s.rows { sum = std.f32.fma(b[r], a[r * s.width + i], sum) }
+            out.push(sum.to_bits())
+        } },
+        .Scale => { for i in 0..s.width { out.push((a[i] * (b[i] * std.f32.from_bits(s.k))).to_bits()) } },
+        .Rank => { for i in 0..s.rows {
+            let before: u32 = 0
+            for j in 0..s.rows { if a[j] + b[j] > a[i] + b[i] || (a[j] + b[j] == a[i] + b[i] && j < i) { before += 1 } }
+            out.push(before)
+        } },
+        .Gather => { for i in 0..(s.b.len() * s.width) { out.push(s.a[s.b[i / s.width].to_u64() * s.width + i % s.width]) } },
+    }
+    out
+}
+
+test "every operation of a real run fits a device and is what its definition says" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let plain = Session.new(m, 0)
+    provide { Projector.Scalar(w) } { plain.feed(m, w, START, true)? }
+    let t = watch(NEVER, .Nothing, false, true)
+    let s = Session.new(m, 0)
+    let fed = provide { Projector.Watched(w, t) } { try s.feed(m, w, START, true) }
+    let steps = seen(move t).steps
+    assert fed is .Ok(_) && same(s, plain)
+    // Eight tokens, six positions at most for attention: tokens 7 and 8 use the index. Each count is a sum over the layers.
+    let shapes: Map<str, u64> = Map.new()
+    for n in steps {
+        assert math_fits(n.op, n.rows, n.width, n.a, n.b, n.k)
+        assert math_ref(n.op, n.rows, n.width, n.a, n.b, n.k)? == n.y
+        assert by_definition(n) == n.y
+        let picked = if n.op is .Gather { " takes ${n.b.len()}" } else { "" }
+        let shape = "${n.op} ${n.rows} x ${n.width}$picked".replace("MathOp.", "")
+        shapes.insert(shape.clone(), (shapes.lookup(shape) ?? 0) + 1)
+    }
+    let expected: Vec<(str, u64)> = [
+        // Norms of the hidden width (9 a token, and the last one), of the experts' width and of the recurrent heads.
+        ("Dot 1 x 128", 8 * (9 + 2) + 1 + 2), ("Scale 1 x 128", 8 * (9 + 2) + 1), ("Dot 1 x 64", 8 * 6), ("Scale 1 x 64", 8 * 6)
+        ("Rank 8 x 1", 8 * 2)
+        // Two heads for each token. The 2 above are those of the first token.
+        ("Dot 2 x 128", 2), ("Dot 3 x 128", 2), ("Dot 4 x 128", 2), ("Dot 5 x 128", 2), ("Dot 6 x 128", 3 * 2)
+        ("Mix 1 x 128", 2), ("Mix 2 x 128", 2), ("Mix 3 x 128", 2), ("Mix 4 x 128", 2), ("Mix 5 x 128", 2), ("Mix 6 x 128", 3 * 2)
+        // Four heads of the index, then keys and values.
+        ("Dot 7 x 32", 4), ("Dot 8 x 32", 4), ("Gather 7 x 128 takes 6", 2), ("Gather 8 x 128 takes 6", 2)
+    ]
+    for (shape, count) in expected { assert (shapes.lookup(shape) ?? 0) == count }
+    assert shapes.len() == expected.len()
+}
+
+/// The math of one token over nine positions: how many operations in a row are for the inputs of which stage. A mixer has
+/// its results before the experts are chosen, though they go out one stage later.
+priv const ASKED: [(u64, u64, u64); 14] = [
+    (2, 0, 1), (4, 0, 3), (2, 0, 4), (2, 1, 1), (4, 1, 3), (4, 2, 1), (10, 2, 3), (1, 2, 2), (4, 2, 4), (4, 3, 1), (4, 3, 3), (1, 3, 2), (4, 3, 4), (2, 4, 0),
+]
+
+test "math that fails anywhere changes nothing, and a refusal changes no bit" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let how = Choice { temperature: 1.0 }
+    let s = Session.new(m, 11)
+    provide { Projector.Quick(w) } { s.feed(m, w, START, true)? }
+    let before = s.clone()
+    let after = s.clone()
+    let token = provide { Projector.Quick(w) } { after.next(m, w, how)? }
+    let at: u64 = 0
+    for (calls, layer, stage) in ASKED { for _ in 0..calls {
+        for slip in [Slip.Refused, .Lost, .Shorter, .Longer, .NotANumber, .Infinite] {
+            let t = watch(at, slip, false, false)
+            let one = before.clone()
+            let got = provide { Projector.Watched(w, t) } { try one.next(m, w, how) }
+            let count = seen(move t).count
+            if slip == .Refused {
+                assert got is .Ok(answer) && answer == token
+                assert count == 48 && same(one, after)
+                continue
+            }
+            assert failed(got, if slip == .Lost { Error.Projection { layer, stage, fault: .Lost } } else { Error.Answer { layer, stage } })
+            assert count == at + 1 && same(one, before)
+        }
+        at += 1
+    } }
+    assert at == 48
+    // Nobody does any math but the host.
+    let t = watch(0, .Refused, true, false)
+    let alone = before.clone()
+    let got = provide { Projector.Watched(w, t) } { try alone.next(m, w, how) }
+    assert seen(move t).count == 48 && got is .Ok(_) && same(alone, after)
+}
+
+test "a start with math that fails leaves the old conversation" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let s = Session.new(m, 0)
+    provide { Projector.Quick(w) } { s.feed(m, w, START, true)? }
+    let before = s.clone()
+    // In the last layer, when the drafts of the three before it are done.
+    let t = watch(250, .Lost, false, false)
+    let got = provide { Projector.Watched(w, t) } { try s.start(m, w, START, true) }
+    assert seen(move t).count == 251
+    assert got is .Err(.Projection { .. }) && same(s, before)
+}
+
+priv fn some(n: u64, seed: u32) -> Vec<u32> {
+    let r = Twister.new(seed)
+    [((r.next().to_f64() / 2147483648.0 - 1.0) * 3.0).to_f32().to_bits() for _ in 0..n]
+}
+
+test "the reference is what the definitions say, also far from the sizes of a small model" {
+    let index: Vec<u32> = [4, 0, 4, 2]
+    for (op, rows, width, b) in [
+        (fitq37.MathOp.Dot, 1u64, 32u64, some(32, 1)), (.Dot, 33, 96, some(96, 2)), (.Mix, 1, 64, some(1, 3)), (.Mix, 37, 32, some(37, 4))
+        (.Scale, 1, 3072, some(3072, 5)), (.Rank, 512, 1, some(512, 6)), (.Rank, 1, 1, some(1, 7)), (.Gather, 5, 96, index)
+    ] {
+        let a = some(rows * width, 8)
+        let k = (0.3f32).to_bits()
+        let y = math_ref(op, rows, width, a, b, k)?
+        assert y == by_definition(Step { op, rows, width, a, b: b.clone(), k, y: [] })
+    }
+    // Equal sums from different parts, and both zeros: the lower row comes first.
+    let a = bits([1.0, 2.0, 0.0, 3.0, 0.0 - 0.0])
+    let b = bits([2.0, 1.0, 0.0, 1.0, 0.0])
+    a[4] = 0x80000000
+    b[4] = 0x80000000
+    assert math_ref(.Rank, 5, 1, a, b, 0)? == [1u32, 2, 3, 0, 4]
+}
+
+test "what the reference refuses" {
+    let one: u32 = 0x3f800000
+    let row: Vec<u32> = Vec.filled(32, one)
+    let rows: Vec<u32> = Vec.filled(64, one)
+    let two: Vec<u32> = Vec.filled(2, one)
+    let bad: Vec<u32> = Vec.filled(64, one)
+    bad[40] = 0x7f800000
+    let pick: Vec<u32> = [1, 0, 1]
+    assert math_ref(.Dot, 2, 32, rows, row, 0)?.len() == 2 && math_ref(.Mix, 2, 32, rows, two, 0)?.len() == 32
+    assert math_ref(.Gather, 2, 32, rows, pick, 0)?.len() == 96 && math_ref(.Scale, 1, 32, row, row, one)?.len() == 32
+    // Whole rows are copied, whatever they are.
+    assert math_ref(.Gather, 2, 32, bad, pick, 0)?[8] == 0x7f800000
+    let none: Vec<u32> = []
+    let past: Vec<u32> = [1, 2]
+    // Two rows and the beginning of a third.
+    let more: Vec<u32> = Vec.filled(70, one)
+    for (op, count, width, a, b, k) in [
+        (fitq37.MathOp.Dot, 0u64, 32u64, none.clone(), row.clone(), 0u32), (.Dot, 2, 0, rows.clone(), none.clone(), 0), (.Dot, 3, 32, rows.clone(), row.clone(), 0)
+        (.Dot, 4, 16, rows.clone(), row.slice(0, 16), 0), (.Dot, 2, 32, rows.clone(), two.clone(), 0), (.Dot, 2, 32, bad.clone(), row.clone(), 0)
+        (.Dot, 2, 32, more.clone(), row.clone(), 0), (.Mix, 2, 32, more.clone(), two.clone(), 0), (.Gather, 2, 32, more, pick.clone(), 0)
+        (.Dot, 1 << 59, 32, none.clone(), row.clone(), 0), (.Mix, 2, 32, rows.clone(), row.clone(), 0), (.Mix, 2, 32, bad.clone(), two.clone(), 0)
+        (.Scale, 2, 32, rows.clone(), row.clone(), one), (.Scale, 1, 32, row.clone(), row.clone(), 0x7fc00000), (.Scale, 1, 32, row.clone(), two.clone(), one)
+        (.Rank, 32, 2, rows.clone(), row.clone(), 0), (.Rank, 64, 1, rows.clone(), bad.clone(), 0), (.Rank, 64, 1, rows.clone(), row.clone(), 0)
+        (.Gather, 2, 32, rows.clone(), none.clone(), 0), (.Gather, 2, 32, rows.clone(), past, 0), (.Gather, 4, 16, rows.clone(), pick, 0)
+    ] {
+        assert !math_fits(op, count, width, a, b, k)
+        assert (try math_ref(op, count, width, a, b, k)) is .Err(.Refused)
+    }
+}
+
+test "numbers that got out of hand stay on the host, and an overflow is what it was there" {
+    let weight: Vec<f32> = Vec.filled(32, 1.0)
+    // An infinite square gives a factor of 0. That is a right answer, though not a finite one.
+    let x: Vec<f32> = Vec.filled(32, 1.0e30)
+    provide { Projector.Plain } { rms(mut x, weight, 32, 0.00001, 0, 1)? }
+    assert x == Vec.filled(32, 0.0f32)
+    x[5] = std.f32.INFINITY
+    provide { Projector.Dead } { rms(mut x, weight, 32, 0.00001, 0, 1)? }
+    assert !finite(x)
+}
+
+test "an order that is none" {
+    assert is_order([]) && is_order([2, 0, 1])
+    for place in [[0u32, 0, 1], [1, 2, 3], [0, 1, 0x7fffffff]] { assert !is_order(place) }
+}

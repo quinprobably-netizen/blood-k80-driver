@@ -1,0 +1,104 @@
+b09f324704c7023396a965af4560a9cd921b18af1f654bb4481ac7bcf72f46d1  SHA256SUMS
+supervisor: OK
+k80: OK
+v4c.cubin: OK
+s30.cubin: OK
+vectors.bin: OK
+
+9be1255ce39b35888813c90d1378d0a64d14a1b81547d23c1f21bd00320c1515  supervisor
+  Class:                             ELF64
+  Data:                              2's complement, little endian
+  Type:                              DYN (Position-Independent Executable file)
+  Machine:                           Advanced Micro Devices X86-64
+      [Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]
+  GNU_STACK      0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RW  0x10
+  GNU_RELRO      0x0b7750 0x00000000000b8750 0x00000000000b8750 0x0008b0 0x0008b0 R   0x1
+ 0x0000000000000001 (NEEDED)             Shared library: [libnvidia-ml.so.1]
+ 0x0000000000000001 (NEEDED)             Shared library: [libpthread.so.0]
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+ 0x000000000000001e (FLAGS)              BIND_NOW
+ 0x000000006ffffffb (FLAGS_1)            Flags: NOW PIE
+  0x0010:   Name: GLIBC_2.2.5  Flags: none  Version: 4
+  0x0030:   Name: GLIBC_2.14  Flags: none  Version: 9
+  0x0040:   Name: GLIBC_2.3.4  Flags: none  Version: 8
+  0x0050:   Name: GLIBC_2.3.2  Flags: none  Version: 7
+  0x0060:   Name: GLIBC_2.4  Flags: none  Version: 6
+  0x0070:   Name: GLIBC_2.17  Flags: none  Version: 5
+  0x0080:   Name: GLIBC_2.16  Flags: none  Version: 3
+  0x0090:   Name: GLIBC_2.2.5  Flags: none  Version: 2
+No DT_RELR, .relr, RPATH, RUNPATH, TEXTREL or fake symbols.
+nvmlDeviceGetApplicationsClock
+nvmlDeviceGetClockInfo
+nvmlDeviceGetComputeRunningProcesses_v2
+nvmlDeviceGetCurrPcieLinkGeneration
+nvmlDeviceGetCurrPcieLinkWidth
+nvmlDeviceGetCurrentClocksThrottleReasons
+nvmlDeviceGetEccMode
+nvmlDeviceGetEnforcedPowerLimit
+nvmlDeviceGetHandleByIndex_v2
+nvmlDeviceGetHandleByPciBusId_v2
+nvmlDeviceGetMemoryErrorCounter
+nvmlDeviceGetMemoryInfo
+nvmlDeviceGetName
+nvmlDeviceGetPerformanceState
+nvmlDeviceGetPowerUsage
+nvmlDeviceGetRetiredPages
+nvmlDeviceGetRetiredPagesPendingStatus
+nvmlDeviceGetTemperature
+nvmlDeviceGetTotalEccErrors
+nvmlDeviceGetUUID
+nvmlDeviceGetUtilizationRates
+nvmlInit_v2
+nvmlShutdown
+nvmlSystemGetDriverVersion
+24 driver imports
+
+e55a9716d885572f12ae4b8394b953285b626e207b05d69bf4ed1c59ce1bff45  k80
+  Class:                             ELF64
+  Data:                              2's complement, little endian
+  Type:                              DYN (Position-Independent Executable file)
+  Machine:                           Advanced Micro Devices X86-64
+      [Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]
+  GNU_STACK      0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RW  0x10
+  GNU_RELRO      0x05d8b0 0x000000000005d8b0 0x000000000005d8b0 0x000750 0x000750 R   0x1
+ 0x0000000000000001 (NEEDED)             Shared library: [libcuda.so.1]
+ 0x0000000000000001 (NEEDED)             Shared library: [libpthread.so.0]
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+ 0x000000000000001e (FLAGS)              BIND_NOW
+ 0x000000006ffffffb (FLAGS_1)            Flags: NOW PIE
+  0x0010:   Name: GLIBC_2.2.5  Flags: none  Version: 3
+  0x0030:   Name: GLIBC_2.16  Flags: none  Version: 8
+  0x0040:   Name: GLIBC_2.14  Flags: none  Version: 7
+  0x0050:   Name: GLIBC_2.3.2  Flags: none  Version: 6
+  0x0060:   Name: GLIBC_2.4  Flags: none  Version: 5
+  0x0070:   Name: GLIBC_2.17  Flags: none  Version: 4
+  0x0080:   Name: GLIBC_2.2.5  Flags: none  Version: 2
+No DT_RELR, .relr, RPATH, RUNPATH, TEXTREL or fake symbols.
+cuCtxCreate_v2
+cuCtxDestroy_v2
+cuCtxSetCurrent
+cuDeviceGet
+cuDeviceGetAttribute
+cuDeviceGetCount
+cuEventCreate
+cuEventDestroy_v2
+cuEventQuery
+cuEventRecord
+cuFuncGetAttribute
+cuInit
+cuLaunchKernel
+cuMemAllocHost_v2
+cuMemAlloc_v2
+cuMemFreeHost
+cuMemFree_v2
+cuMemGetInfo_v2
+cuMemcpy2DAsync_v2
+cuMemcpyDtoHAsync_v2
+cuMemcpyHtoDAsync_v2
+cuModuleGetFunction
+cuModuleLoad
+cuModuleLoadData
+cuModuleUnload
+cuStreamCreate
+cuStreamDestroy_v2
+27 driver imports

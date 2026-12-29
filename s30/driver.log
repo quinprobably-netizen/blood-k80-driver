@@ -1,0 +1,114 @@
+v4c.cubin: OK
+fitq_projection.h: OK
+fitq_core.h: OK
+fitq_cpu.cpp: OK
+SHA256SUMS: OK
+vectors/fq1p5.txt: OK
+vectors/fq1p75.txt: OK
+vectors/fq2p5.txt: OK
+vectors/fq2.txt: OK
+vectors/fq4p5.txt: OK
+vectors/fq4.txt: OK
+vectors/fq5p5.txt: OK
+vectors/fq5.txt: OK
+vectors/fq6.txt: OK
+s30.cubin: OK
+pack.cpp: OK
+scale30.h: OK
+sandbox: 133 NVIDIA library names masked
+lint ok: 0 lint findings
+vm tests: ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0
+glibc versions: GLIBC_2.4 GLIBC_2.14 GLIBC_2.16 GLIBC_2.17 GLIBC_2.33 GLIBC_2.34 GLIBC_2.2.5 GLIBC_2.3.2 GLIBC_ABI_DT_RELR
+  v4 fq1p75 die 0 relative L2 0
+  v4 fq1p75 die 1 relative L2 0
+  raw fq1p75 die 0 relative L2 1.4667823
+  raw fq1p75 die 1 relative L2 1.3517572
+  v4 fq1p5 die 0 relative L2 0
+  v4 fq1p5 die 1 relative L2 0
+  raw fq1p5 die 0 relative L2 1.2613333
+  raw fq1p5 die 1 relative L2 1.5628465
+  v4 fq2 die 0 relative L2 0
+  v4 fq2 die 1 relative L2 0
+  v4 fq2p5 die 0 relative L2 0
+  v4 fq2p5 die 1 relative L2 0
+  raw fq2p5 die 0 relative L2 1.2425537
+  raw fq2p5 die 1 relative L2 1.1216643
+  v4 fq4 die 0 relative L2 0
+  v4 fq4 die 1 relative L2 0
+  v4 fq4p5 die 0 relative L2 0
+  v4 fq4p5 die 1 relative L2 0
+  raw fq4p5 die 0 relative L2 1.2587701
+  raw fq4p5 die 1 relative L2 1.171104
+  v4 fq5 die 0 relative L2 0
+  v4 fq5 die 1 relative L2 0
+  raw fq5 die 0 relative L2 0.59000113
+  raw fq5 die 1 relative L2 0.54114395
+  v4 fq5p5 die 0 relative L2 0
+  v4 fq5p5 die 1 relative L2 0
+  raw fq5p5 die 0 relative L2 1.3537746
+  raw fq5p5 die 1 relative L2 1.2498156
+  v4 fq6 die 0 relative L2 0
+  v4 fq6 die 1 relative L2 0
+   4/4    isolation
+   1/1    symbol list
+   1/1    no stub, no link
+  31/31   fake matches cuda.h
+  32/32   binding matches cuda.h
+  21/21   k80_* C shims match
+   3/3    imports
+   8/8    single CUDA owner
+   1/1    packed module names
+  24/24   v4c direct lookup
+  24/24   v4c refuses S30 names
+  24/24   S30 direct lookup
+  24/24   S30 refuses v4c names
+   3/3    input-only rename still resolves direct clients
+   3/3    v4c owner refuses mismatched entries
+   4/4    exchange close
+   3/3    retired upload
+   3/3    invalid prior upload
+   1/1    deferred release
+  15/15   wait clock
+  12/12   pointwise
+  12/12   pointwise clean
+   6/6    full widths
+   9/9    dual-die projection
+   9/9    dual-die projection clean
+   9/9    event pending poll (600)
+   6/6    paced projection
+   1/1    lm_head 289 MiB/die
+   1/1    lm_head clean
+   3/3    dual-die exchange
+   3/3    dual-die exchange clean
+   1/1    scalar uses 1D async
+   2/2    batch uses 2D async
+   1/1    pipelined mixed exchange & 6 edges
+   1/1    stream fork/join
+   1/1    stream fork/join clean
+   1/1    stream wait event
+   5/5    memfd lease
+  31/31   all 31 symbols reached
+  15/15   v4c clean run
+  30/30   v4c launch geometry
+  30/30   v4c bank readback
+  15/15   v4c row count
+  18/18   v4c CPU output
+  12/12   v4c skipped reorder caught
+   2/2    S30 metadata across 4 KiB stages
+   6/6    S30 refusal before transfer
+   1/1    unwritten NaN caught
+   1/1    func max_threads clamp
+   1/1    vram headroom OOM
+   1/1    dual-die input lookup
+   1/1    second die missing input
+   9/9    setup rollback
+   3/3    live fault fails closed
+   1/1    2D exchange fault fails closed
+   1/1    quarantine persistence
+   1/1    wait timeout
+   6/6    bad image not sent
+  31/31   missing symbol (-z now)
+   1/1    no library
+   2/2    system library
+   2/2    fake lock
+PASS dual-die K80 Blood driver ABI + owner, fake libcuda only (release build, 534 checks passed, 0 failed)

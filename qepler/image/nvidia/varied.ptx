@@ -1,0 +1,1286 @@
+.version 7.4
+.target sm_37
+.address_size 64
+.visible .entry fitq_project_fq6(
+  .param .u64 fitq_project_fq6_param_0,
+  .param .u64 fitq_project_fq6_param_1,
+  .param .u64 fitq_project_fq6_param_2,
+  .param .u64 fitq_project_fq6_param_3,
+  .param .u64 fitq_project_fq6_param_4,
+  .param .u64 fitq_project_fq6_param_5,
+  .param .u64 fitq_project_fq6_param_6,
+  .param .u64 fitq_project_fq6_param_7,
+  .param .u32 fitq_project_fq6_param_8,
+  .param .u32 fitq_project_fq6_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_project_fq6_param_6];
+  ld.param.u32 %r1, [fitq_project_fq6_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  mov.u32 %r11, %ctaid.y;
+  add.u32 %r7, %r7, %r11;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  setp.ge.u32 %p2, %r7, %r1;
+  @%p2 bra L1;
+  add.u32 %r7, %r7, 4;
+  setp.ge.u32 %p3, %r7, %r1;
+  @%p3 bra L2;
+  add.u32 %r7, %r7, 5;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  ld.global.f32 %f2, [%rd4+132];
+  ld.global.f32 %f3, [%rd4+264];
+  ld.global.f32 %f4, [%rd4+396];
+  ld.global.f32 %f5, [%rd4+528];
+  ld.global.f32 %f6, [%rd4+660];
+  ld.global.f32 %f7, [%rd4+792];
+  ld.global.f32 %f8, [%rd4+924];
+  ld.global.f32 %f9, [%rd4+1056];
+  ld.global.f32 %f10, [%rd4+1188];
+  ld.global.f32 %f11, [%rd4+1320];
+  ld.global.f32 %f12, [%rd4+1452];
+  ld.global.f32 %f13, [%rd4+1584];
+  ld.global.f32 %f14, [%rd4+1716];
+  ld.global.f32 %f15, [%rd4+1848];
+  ld.global.f32 %f16, [%rd4+1980];
+  ld.global.f32 %f17, [%rd4+2112];
+  ld.global.f32 %f18, [%rd4+2244];
+  ld.global.f32 %f19, [%rd4+2376];
+  ld.global.f32 %f20, [%rd4+2508];
+  ld.global.f32 %f21, [%rd4+2640];
+  ld.global.f32 %f22, [%rd4+2772];
+  ld.global.f32 %f23, [%rd4+2904];
+  ld.global.f32 %f24, [%rd4+3036];
+  ld.global.f32 %f25, [%rd4+3168];
+  ld.global.f32 %f26, [%rd4+3300];
+  ld.global.f32 %f27, [%rd4+3432];
+  ld.global.f32 %f28, [%rd4+3564];
+  ld.global.f32 %f29, [%rd4+3696];
+  ld.global.f32 %f30, [%rd4+3828];
+  ld.global.f32 %f31, [%rd4+3960];
+  ld.global.f32 %f32, [%rd4+4092];
+  ld.global.f32 %f33, [%rd4+4224];
+  ld.global.f32 %f34, [%rd4+4356];
+  ld.global.f32 %f35, [%rd4+4488];
+  ld.global.f32 %f36, [%rd4+4620];
+  ld.global.f32 %f37, [%rd4+4752];
+  ld.global.f32 %f38, [%rd4+4884];
+  ld.global.f32 %f39, [%rd4+5016];
+  ld.global.f32 %f40, [%rd4+5148];
+  ld.global.f32 %f41, [%rd4+5280];
+  ld.global.f32 %f42, [%rd4+5412];
+  ld.global.f32 %f43, [%rd4+5544];
+  ld.global.f32 %f44, [%rd4+5676];
+  ld.global.f32 %f45, [%rd4+5808];
+  ld.global.f32 %f46, [%rd4+5940];
+  ld.global.f32 %f47, [%rd4+6072];
+  ld.global.f32 %f48, [%rd4+6204];
+  ld.global.f32 %f49, [%rd4+6336];
+  ld.global.f32 %f50, [%rd4+6468];
+  ld.global.f32 %f51, [%rd4+6600];
+  ld.global.f32 %f52, [%rd4+6732];
+  ld.global.f32 %f53, [%rd4+6864];
+  ld.global.f32 %f54, [%rd4+6996];
+  ld.global.f32 %f55, [%rd4+7128];
+  ld.global.f32 %f56, [%rd4+7260];
+  fma.rn.f32 %f101, %f1, %f2, %f3;
+  fma.rn.f32 %f102, %f2, %f3, %f4;
+  fma.rn.f32 %f103, %f3, %f4, %f5;
+  fma.rn.f32 %f104, %f4, %f5, %f6;
+  fma.rn.f32 %f105, %f5, %f6, %f7;
+  fma.rn.f32 %f106, %f6, %f7, %f8;
+  fma.rn.f32 %f107, %f7, %f8, %f9;
+  fma.rn.f32 %f108, %f8, %f9, %f10;
+  fma.rn.f32 %f109, %f9, %f10, %f11;
+  fma.rn.f32 %f110, %f10, %f11, %f12;
+  fma.rn.f32 %f111, %f11, %f12, %f13;
+  fma.rn.f32 %f112, %f12, %f13, %f14;
+  fma.rn.f32 %f113, %f13, %f14, %f15;
+  fma.rn.f32 %f114, %f14, %f15, %f16;
+  fma.rn.f32 %f115, %f15, %f16, %f17;
+  fma.rn.f32 %f116, %f16, %f17, %f18;
+  fma.rn.f32 %f117, %f17, %f18, %f19;
+  fma.rn.f32 %f118, %f18, %f19, %f20;
+  fma.rn.f32 %f119, %f19, %f20, %f21;
+  fma.rn.f32 %f120, %f20, %f21, %f22;
+  fma.rn.f32 %f121, %f21, %f22, %f23;
+  fma.rn.f32 %f122, %f22, %f23, %f24;
+  fma.rn.f32 %f123, %f23, %f24, %f25;
+  fma.rn.f32 %f124, %f24, %f25, %f26;
+  fma.rn.f32 %f125, %f25, %f26, %f27;
+  fma.rn.f32 %f126, %f26, %f27, %f28;
+  fma.rn.f32 %f127, %f27, %f28, %f29;
+  fma.rn.f32 %f128, %f28, %f29, %f30;
+  fma.rn.f32 %f129, %f29, %f30, %f31;
+  fma.rn.f32 %f130, %f30, %f31, %f32;
+  fma.rn.f32 %f131, %f31, %f32, %f33;
+  fma.rn.f32 %f132, %f32, %f33, %f34;
+  fma.rn.f32 %f133, %f33, %f34, %f35;
+  fma.rn.f32 %f134, %f34, %f35, %f36;
+  fma.rn.f32 %f135, %f35, %f36, %f37;
+  fma.rn.f32 %f136, %f36, %f37, %f38;
+  fma.rn.f32 %f137, %f37, %f38, %f39;
+  fma.rn.f32 %f138, %f38, %f39, %f40;
+  fma.rn.f32 %f139, %f39, %f40, %f41;
+  fma.rn.f32 %f140, %f40, %f41, %f42;
+  fma.rn.f32 %f141, %f41, %f42, %f43;
+  fma.rn.f32 %f142, %f42, %f43, %f44;
+  fma.rn.f32 %f143, %f43, %f44, %f45;
+  fma.rn.f32 %f144, %f44, %f45, %f46;
+  fma.rn.f32 %f145, %f45, %f46, %f47;
+  fma.rn.f32 %f146, %f46, %f47, %f48;
+  fma.rn.f32 %f147, %f47, %f48, %f49;
+  fma.rn.f32 %f148, %f48, %f49, %f50;
+  fma.rn.f32 %f149, %f49, %f50, %f51;
+  fma.rn.f32 %f150, %f50, %f51, %f52;
+  fma.rn.f32 %f151, %f51, %f52, %f53;
+  fma.rn.f32 %f152, %f52, %f53, %f54;
+  fma.rn.f32 %f153, %f53, %f54, %f55;
+  fma.rn.f32 %f154, %f54, %f55, %f56;
+  fma.rn.f32 %f155, %f55, %f56, %f1;
+  fma.rn.f32 %f156, %f56, %f1, %f2;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.f32 [%rd4+65668], %f108;
+  st.global.f32 [%rd4+65800], %f115;
+  st.global.f32 [%rd4+65932], %f122;
+  st.global.f32 [%rd4+66064], %f129;
+  st.global.f32 [%rd4+66196], %f136;
+  st.global.f32 [%rd4+66328], %f143;
+  st.global.f32 [%rd4+66460], %f150;
+  st.global.f32 [%rd4+66592], %f101;
+  st.global.f32 [%rd4+66724], %f108;
+  st.global.f32 [%rd4+66856], %f115;
+  st.global.f32 [%rd4+66988], %f122;
+  st.global.f32 [%rd4+67120], %f129;
+  st.global.f32 [%rd4+67252], %f136;
+  st.global.f32 [%rd4+67384], %f143;
+  st.global.f32 [%rd4+67516], %f150;
+  st.global.f32 [%rd4+67648], %f101;
+  st.global.f32 [%rd4+67780], %f108;
+  st.global.f32 [%rd4+67912], %f115;
+  st.global.f32 [%rd4+68044], %f122;
+  st.global.f32 [%rd4+68176], %f129;
+  st.global.f32 [%rd4+68308], %f136;
+  st.global.f32 [%rd4+68440], %f143;
+  st.global.f32 [%rd4+68572], %f150;
+  st.global.f32 [%rd4+68704], %f101;
+  st.global.f32 [%rd4+68836], %f108;
+  st.global.f32 [%rd4+68968], %f115;
+  st.global.f32 [%rd4+69100], %f122;
+  st.global.f32 [%rd4+69232], %f129;
+  st.global.f32 [%rd4+69364], %f136;
+  st.global.f32 [%rd4+69496], %f143;
+  st.global.f32 [%rd4+69628], %f150;
+  st.global.f32 [%rd4+69760], %f101;
+  st.global.f32 [%rd4+69892], %f108;
+  st.global.f32 [%rd4+70024], %f115;
+  st.global.f32 [%rd4+70156], %f122;
+  st.global.f32 [%rd4+70288], %f129;
+  st.global.f32 [%rd4+70420], %f136;
+  st.global.f32 [%rd4+70552], %f143;
+  st.global.f32 [%rd4+70684], %f150;
+  st.global.f32 [%rd4+70816], %f101;
+  st.global.f32 [%rd4+70948], %f108;
+  st.global.f32 [%rd4+71080], %f115;
+  st.global.f32 [%rd4+71212], %f122;
+  st.global.f32 [%rd4+71344], %f129;
+  st.global.f32 [%rd4+71476], %f136;
+  st.global.f32 [%rd4+71608], %f143;
+  st.global.f32 [%rd4+71740], %f150;
+  st.global.f32 [%rd4+71872], %f101;
+  st.global.f32 [%rd4+72004], %f108;
+  st.global.f32 [%rd4+72136], %f115;
+  st.global.f32 [%rd4+72268], %f122;
+  st.global.f32 [%rd4+72400], %f129;
+  st.global.f32 [%rd4+72532], %f136;
+  st.global.f32 [%rd4+72664], %f143;
+  st.global.f32 [%rd4+72796], %f150;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  L1:
+  L2:
+  ret;
+}
+
+.visible .entry fitq_project_fq5p5(
+  .param .u64 fitq_project_fq5p5_param_0,
+  .param .u64 fitq_project_fq5p5_param_1,
+  .param .u64 fitq_project_fq5p5_param_2,
+  .param .u64 fitq_project_fq5p5_param_3,
+  .param .u64 fitq_project_fq5p5_param_4,
+  .param .u64 fitq_project_fq5p5_param_5,
+  .param .u64 fitq_project_fq5p5_param_6,
+  .param .u64 fitq_project_fq5p5_param_7,
+  .param .u32 fitq_project_fq5p5_param_8,
+  .param .u32 fitq_project_fq5p5_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_project_fq5p5_param_6];
+  ld.param.u32 %r1, [fitq_project_fq5p5_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  setp.ge.u32 %p2, %r7, %r1;
+  @%p2 bra L1;
+  add.u32 %r7, %r7, 4;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  ld.global.f32 %f2, [%rd4+132];
+  ld.global.f32 %f3, [%rd4+264];
+  ld.global.f32 %f4, [%rd4+396];
+  ld.global.f32 %f5, [%rd4+528];
+  ld.global.f32 %f6, [%rd4+660];
+  ld.global.f32 %f7, [%rd4+792];
+  ld.global.f32 %f8, [%rd4+924];
+  ld.global.f32 %f9, [%rd4+1056];
+  ld.global.f32 %f10, [%rd4+1188];
+  ld.global.f32 %f11, [%rd4+1320];
+  ld.global.f32 %f12, [%rd4+1452];
+  ld.global.f32 %f13, [%rd4+1584];
+  ld.global.f32 %f14, [%rd4+1716];
+  ld.global.f32 %f15, [%rd4+1848];
+  ld.global.f32 %f16, [%rd4+1980];
+  ld.global.f32 %f17, [%rd4+2112];
+  ld.global.f32 %f18, [%rd4+2244];
+  ld.global.f32 %f19, [%rd4+2376];
+  ld.global.f32 %f20, [%rd4+2508];
+  ld.global.f32 %f21, [%rd4+2640];
+  ld.global.f32 %f22, [%rd4+2772];
+  ld.global.f32 %f23, [%rd4+2904];
+  ld.global.f32 %f24, [%rd4+3036];
+  ld.global.f32 %f25, [%rd4+3168];
+  ld.global.f32 %f26, [%rd4+3300];
+  ld.global.f32 %f27, [%rd4+3432];
+  ld.global.f32 %f28, [%rd4+3564];
+  ld.global.f32 %f29, [%rd4+3696];
+  ld.global.f32 %f30, [%rd4+3828];
+  ld.global.f32 %f31, [%rd4+3960];
+  ld.global.f32 %f32, [%rd4+4092];
+  ld.global.f32 %f33, [%rd4+4224];
+  ld.global.f32 %f34, [%rd4+4356];
+  ld.global.f32 %f35, [%rd4+4488];
+  ld.global.f32 %f36, [%rd4+4620];
+  ld.global.f32 %f37, [%rd4+4752];
+  ld.global.f32 %f38, [%rd4+4884];
+  ld.global.f32 %f39, [%rd4+5016];
+  ld.global.f32 %f40, [%rd4+5148];
+  ld.global.f32 %f41, [%rd4+5280];
+  ld.global.f32 %f42, [%rd4+5412];
+  ld.global.f32 %f43, [%rd4+5544];
+  ld.global.f32 %f44, [%rd4+5676];
+  ld.global.f32 %f45, [%rd4+5808];
+  ld.global.f32 %f46, [%rd4+5940];
+  ld.global.f32 %f47, [%rd4+6072];
+  ld.global.f32 %f48, [%rd4+6204];
+  ld.global.f32 %f49, [%rd4+6336];
+  ld.global.f32 %f50, [%rd4+6468];
+  fma.rn.f32 %f101, %f1, %f2, %f3;
+  fma.rn.f32 %f102, %f2, %f3, %f4;
+  fma.rn.f32 %f103, %f3, %f4, %f5;
+  fma.rn.f32 %f104, %f4, %f5, %f6;
+  fma.rn.f32 %f105, %f5, %f6, %f7;
+  fma.rn.f32 %f106, %f6, %f7, %f8;
+  fma.rn.f32 %f107, %f7, %f8, %f9;
+  fma.rn.f32 %f108, %f8, %f9, %f10;
+  fma.rn.f32 %f109, %f9, %f10, %f11;
+  fma.rn.f32 %f110, %f10, %f11, %f12;
+  fma.rn.f32 %f111, %f11, %f12, %f13;
+  fma.rn.f32 %f112, %f12, %f13, %f14;
+  fma.rn.f32 %f113, %f13, %f14, %f15;
+  fma.rn.f32 %f114, %f14, %f15, %f16;
+  fma.rn.f32 %f115, %f15, %f16, %f17;
+  fma.rn.f32 %f116, %f16, %f17, %f18;
+  fma.rn.f32 %f117, %f17, %f18, %f19;
+  fma.rn.f32 %f118, %f18, %f19, %f20;
+  fma.rn.f32 %f119, %f19, %f20, %f21;
+  fma.rn.f32 %f120, %f20, %f21, %f22;
+  fma.rn.f32 %f121, %f21, %f22, %f23;
+  fma.rn.f32 %f122, %f22, %f23, %f24;
+  fma.rn.f32 %f123, %f23, %f24, %f25;
+  fma.rn.f32 %f124, %f24, %f25, %f26;
+  fma.rn.f32 %f125, %f25, %f26, %f27;
+  fma.rn.f32 %f126, %f26, %f27, %f28;
+  fma.rn.f32 %f127, %f27, %f28, %f29;
+  fma.rn.f32 %f128, %f28, %f29, %f30;
+  fma.rn.f32 %f129, %f29, %f30, %f31;
+  fma.rn.f32 %f130, %f30, %f31, %f32;
+  fma.rn.f32 %f131, %f31, %f32, %f33;
+  fma.rn.f32 %f132, %f32, %f33, %f34;
+  fma.rn.f32 %f133, %f33, %f34, %f35;
+  fma.rn.f32 %f134, %f34, %f35, %f36;
+  fma.rn.f32 %f135, %f35, %f36, %f37;
+  fma.rn.f32 %f136, %f36, %f37, %f38;
+  fma.rn.f32 %f137, %f37, %f38, %f39;
+  fma.rn.f32 %f138, %f38, %f39, %f40;
+  fma.rn.f32 %f139, %f39, %f40, %f41;
+  fma.rn.f32 %f140, %f40, %f41, %f42;
+  fma.rn.f32 %f141, %f41, %f42, %f43;
+  fma.rn.f32 %f142, %f42, %f43, %f44;
+  fma.rn.f32 %f143, %f43, %f44, %f45;
+  fma.rn.f32 %f144, %f44, %f45, %f46;
+  fma.rn.f32 %f145, %f45, %f46, %f47;
+  fma.rn.f32 %f146, %f46, %f47, %f48;
+  fma.rn.f32 %f147, %f47, %f48, %f49;
+  fma.rn.f32 %f148, %f48, %f49, %f50;
+  fma.rn.f32 %f149, %f49, %f50, %f1;
+  fma.rn.f32 %f150, %f50, %f1, %f2;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.f32 [%rd4+65668], %f108;
+  st.global.f32 [%rd4+65800], %f115;
+  st.global.f32 [%rd4+65932], %f122;
+  st.global.f32 [%rd4+66064], %f129;
+  st.global.f32 [%rd4+66196], %f136;
+  st.global.f32 [%rd4+66328], %f143;
+  st.global.f32 [%rd4+66460], %f150;
+  st.global.f32 [%rd4+66592], %f107;
+  st.global.f32 [%rd4+66724], %f114;
+  st.global.f32 [%rd4+66856], %f121;
+  st.global.f32 [%rd4+66988], %f128;
+  st.global.f32 [%rd4+67120], %f135;
+  st.global.f32 [%rd4+67252], %f142;
+  st.global.f32 [%rd4+67384], %f149;
+  st.global.f32 [%rd4+67516], %f106;
+  st.global.f32 [%rd4+67648], %f113;
+  st.global.f32 [%rd4+67780], %f120;
+  st.global.f32 [%rd4+67912], %f127;
+  st.global.f32 [%rd4+68044], %f134;
+  st.global.f32 [%rd4+68176], %f141;
+  st.global.f32 [%rd4+68308], %f148;
+  st.global.f32 [%rd4+68440], %f105;
+  st.global.f32 [%rd4+68572], %f112;
+  st.global.f32 [%rd4+68704], %f119;
+  st.global.f32 [%rd4+68836], %f126;
+  st.global.f32 [%rd4+68968], %f133;
+  st.global.f32 [%rd4+69100], %f140;
+  st.global.f32 [%rd4+69232], %f147;
+  st.global.f32 [%rd4+69364], %f104;
+  st.global.f32 [%rd4+69496], %f111;
+  st.global.f32 [%rd4+69628], %f118;
+  st.global.f32 [%rd4+69760], %f125;
+  st.global.f32 [%rd4+69892], %f132;
+  st.global.f32 [%rd4+70024], %f139;
+  st.global.f32 [%rd4+70156], %f146;
+  st.global.f32 [%rd4+70288], %f103;
+  st.global.f32 [%rd4+70420], %f110;
+  st.global.f32 [%rd4+70552], %f117;
+  st.global.f32 [%rd4+70684], %f124;
+  st.global.f32 [%rd4+70816], %f131;
+  st.global.f32 [%rd4+70948], %f138;
+  st.global.f32 [%rd4+71080], %f145;
+  st.global.f32 [%rd4+71212], %f102;
+  st.global.f32 [%rd4+71344], %f109;
+  st.global.f32 [%rd4+71476], %f116;
+  st.global.f32 [%rd4+71608], %f123;
+  st.global.f32 [%rd4+71740], %f130;
+  st.global.f32 [%rd4+71872], %f137;
+  st.global.f32 [%rd4+72004], %f144;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  L1:
+  ret;
+}
+
+.visible .entry fitq_project_fq5(
+  .param .u64 fitq_project_fq5_param_0,
+  .param .u64 fitq_project_fq5_param_1,
+  .param .u64 fitq_project_fq5_param_2,
+  .param .u64 fitq_project_fq5_param_3,
+  .param .u64 fitq_project_fq5_param_4,
+  .param .u64 fitq_project_fq5_param_5,
+  .param .u64 fitq_project_fq5_param_6,
+  .param .u64 fitq_project_fq5_param_7,
+  .param .u32 fitq_project_fq5_param_8,
+  .param .u32 fitq_project_fq5_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_project_fq5_param_6];
+  ld.param.u32 %r1, [fitq_project_fq5_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  mov.u32 %r11, %ctaid.y;
+  add.u32 %r7, %r7, %r11;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  ld.global.f32 %f2, [%rd4+132];
+  ld.global.f32 %f3, [%rd4+264];
+  ld.global.f32 %f4, [%rd4+396];
+  ld.global.f32 %f5, [%rd4+528];
+  ld.global.f32 %f6, [%rd4+660];
+  ld.global.f32 %f7, [%rd4+792];
+  ld.global.f32 %f8, [%rd4+924];
+  ld.global.f32 %f9, [%rd4+1056];
+  ld.global.f32 %f10, [%rd4+1188];
+  ld.global.f32 %f11, [%rd4+1320];
+  ld.global.f32 %f12, [%rd4+1452];
+  ld.global.f32 %f13, [%rd4+1584];
+  ld.global.f32 %f14, [%rd4+1716];
+  ld.global.f32 %f15, [%rd4+1848];
+  ld.global.f32 %f16, [%rd4+1980];
+  ld.global.f32 %f17, [%rd4+2112];
+  ld.global.f32 %f18, [%rd4+2244];
+  ld.global.f32 %f19, [%rd4+2376];
+  ld.global.f32 %f20, [%rd4+2508];
+  ld.global.f32 %f21, [%rd4+2640];
+  ld.global.f32 %f22, [%rd4+2772];
+  ld.global.f32 %f23, [%rd4+2904];
+  ld.global.f32 %f24, [%rd4+3036];
+  ld.global.f32 %f25, [%rd4+3168];
+  ld.global.f32 %f26, [%rd4+3300];
+  ld.global.f32 %f27, [%rd4+3432];
+  ld.global.f32 %f28, [%rd4+3564];
+  ld.global.f32 %f29, [%rd4+3696];
+  ld.global.f32 %f30, [%rd4+3828];
+  ld.global.f32 %f31, [%rd4+3960];
+  ld.global.f32 %f32, [%rd4+4092];
+  ld.global.f32 %f33, [%rd4+4224];
+  ld.global.f32 %f34, [%rd4+4356];
+  ld.global.f32 %f35, [%rd4+4488];
+  ld.global.f32 %f36, [%rd4+4620];
+  ld.global.f32 %f37, [%rd4+4752];
+  ld.global.f32 %f38, [%rd4+4884];
+  ld.global.f32 %f39, [%rd4+5016];
+  ld.global.f32 %f40, [%rd4+5148];
+  ld.global.f32 %f41, [%rd4+5280];
+  ld.global.f32 %f42, [%rd4+5412];
+  ld.global.f32 %f43, [%rd4+5544];
+  ld.global.f32 %f44, [%rd4+5676];
+  fma.rn.f32 %f101, %f1, %f2, %f3;
+  fma.rn.f32 %f102, %f2, %f3, %f4;
+  fma.rn.f32 %f103, %f3, %f4, %f5;
+  fma.rn.f32 %f104, %f4, %f5, %f6;
+  fma.rn.f32 %f105, %f5, %f6, %f7;
+  fma.rn.f32 %f106, %f6, %f7, %f8;
+  fma.rn.f32 %f107, %f7, %f8, %f9;
+  fma.rn.f32 %f108, %f8, %f9, %f10;
+  fma.rn.f32 %f109, %f9, %f10, %f11;
+  fma.rn.f32 %f110, %f10, %f11, %f12;
+  fma.rn.f32 %f111, %f11, %f12, %f13;
+  fma.rn.f32 %f112, %f12, %f13, %f14;
+  fma.rn.f32 %f113, %f13, %f14, %f15;
+  fma.rn.f32 %f114, %f14, %f15, %f16;
+  fma.rn.f32 %f115, %f15, %f16, %f17;
+  fma.rn.f32 %f116, %f16, %f17, %f18;
+  fma.rn.f32 %f117, %f17, %f18, %f19;
+  fma.rn.f32 %f118, %f18, %f19, %f20;
+  fma.rn.f32 %f119, %f19, %f20, %f21;
+  fma.rn.f32 %f120, %f20, %f21, %f22;
+  fma.rn.f32 %f121, %f21, %f22, %f23;
+  fma.rn.f32 %f122, %f22, %f23, %f24;
+  fma.rn.f32 %f123, %f23, %f24, %f25;
+  fma.rn.f32 %f124, %f24, %f25, %f26;
+  fma.rn.f32 %f125, %f25, %f26, %f27;
+  fma.rn.f32 %f126, %f26, %f27, %f28;
+  fma.rn.f32 %f127, %f27, %f28, %f29;
+  fma.rn.f32 %f128, %f28, %f29, %f30;
+  fma.rn.f32 %f129, %f29, %f30, %f31;
+  fma.rn.f32 %f130, %f30, %f31, %f32;
+  fma.rn.f32 %f131, %f31, %f32, %f33;
+  fma.rn.f32 %f132, %f32, %f33, %f34;
+  fma.rn.f32 %f133, %f33, %f34, %f35;
+  fma.rn.f32 %f134, %f34, %f35, %f36;
+  fma.rn.f32 %f135, %f35, %f36, %f37;
+  fma.rn.f32 %f136, %f36, %f37, %f38;
+  fma.rn.f32 %f137, %f37, %f38, %f39;
+  fma.rn.f32 %f138, %f38, %f39, %f40;
+  fma.rn.f32 %f139, %f39, %f40, %f41;
+  fma.rn.f32 %f140, %f40, %f41, %f42;
+  fma.rn.f32 %f141, %f41, %f42, %f43;
+  fma.rn.f32 %f142, %f42, %f43, %f44;
+  fma.rn.f32 %f143, %f43, %f44, %f1;
+  fma.rn.f32 %f144, %f44, %f1, %f2;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.f32 [%rd4+65668], %f108;
+  st.global.f32 [%rd4+65800], %f115;
+  st.global.f32 [%rd4+65932], %f122;
+  st.global.f32 [%rd4+66064], %f129;
+  st.global.f32 [%rd4+66196], %f136;
+  st.global.f32 [%rd4+66328], %f143;
+  st.global.f32 [%rd4+66460], %f106;
+  st.global.f32 [%rd4+66592], %f113;
+  st.global.f32 [%rd4+66724], %f120;
+  st.global.f32 [%rd4+66856], %f127;
+  st.global.f32 [%rd4+66988], %f134;
+  st.global.f32 [%rd4+67120], %f141;
+  st.global.f32 [%rd4+67252], %f104;
+  st.global.f32 [%rd4+67384], %f111;
+  st.global.f32 [%rd4+67516], %f118;
+  st.global.f32 [%rd4+67648], %f125;
+  st.global.f32 [%rd4+67780], %f132;
+  st.global.f32 [%rd4+67912], %f139;
+  st.global.f32 [%rd4+68044], %f102;
+  st.global.f32 [%rd4+68176], %f109;
+  st.global.f32 [%rd4+68308], %f116;
+  st.global.f32 [%rd4+68440], %f123;
+  st.global.f32 [%rd4+68572], %f130;
+  st.global.f32 [%rd4+68704], %f137;
+  st.global.f32 [%rd4+68836], %f144;
+  st.global.f32 [%rd4+68968], %f107;
+  st.global.f32 [%rd4+69100], %f114;
+  st.global.f32 [%rd4+69232], %f121;
+  st.global.f32 [%rd4+69364], %f128;
+  st.global.f32 [%rd4+69496], %f135;
+  st.global.f32 [%rd4+69628], %f142;
+  st.global.f32 [%rd4+69760], %f105;
+  st.global.f32 [%rd4+69892], %f112;
+  st.global.f32 [%rd4+70024], %f119;
+  st.global.f32 [%rd4+70156], %f126;
+  st.global.f32 [%rd4+70288], %f133;
+  st.global.f32 [%rd4+70420], %f140;
+  st.global.f32 [%rd4+70552], %f103;
+  st.global.f32 [%rd4+70684], %f110;
+  st.global.f32 [%rd4+70816], %f117;
+  st.global.f32 [%rd4+70948], %f124;
+  st.global.f32 [%rd4+71080], %f131;
+  st.global.f32 [%rd4+71212], %f138;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  ret;
+}
+
+.visible .entry fitq_project_fq4p5(
+  .param .u64 fitq_project_fq4p5_param_0,
+  .param .u64 fitq_project_fq4p5_param_1,
+  .param .u64 fitq_project_fq4p5_param_2,
+  .param .u64 fitq_project_fq4p5_param_3,
+  .param .u64 fitq_project_fq4p5_param_4,
+  .param .u64 fitq_project_fq4p5_param_5,
+  .param .u64 fitq_project_fq4p5_param_6,
+  .param .u64 fitq_project_fq4p5_param_7,
+  .param .u32 fitq_project_fq4p5_param_8,
+  .param .u32 fitq_project_fq4p5_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_project_fq4p5_param_6];
+  ld.param.u32 %r1, [fitq_project_fq4p5_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  ld.global.f32 %f2, [%rd4+132];
+  ld.global.f32 %f3, [%rd4+264];
+  ld.global.f32 %f4, [%rd4+396];
+  ld.global.f32 %f5, [%rd4+528];
+  ld.global.f32 %f6, [%rd4+660];
+  ld.global.f32 %f7, [%rd4+792];
+  ld.global.f32 %f8, [%rd4+924];
+  ld.global.f32 %f9, [%rd4+1056];
+  ld.global.f32 %f10, [%rd4+1188];
+  ld.global.f32 %f11, [%rd4+1320];
+  ld.global.f32 %f12, [%rd4+1452];
+  ld.global.f32 %f13, [%rd4+1584];
+  ld.global.f32 %f14, [%rd4+1716];
+  ld.global.f32 %f15, [%rd4+1848];
+  ld.global.f32 %f16, [%rd4+1980];
+  ld.global.f32 %f17, [%rd4+2112];
+  ld.global.f32 %f18, [%rd4+2244];
+  ld.global.f32 %f19, [%rd4+2376];
+  ld.global.f32 %f20, [%rd4+2508];
+  ld.global.f32 %f21, [%rd4+2640];
+  ld.global.f32 %f22, [%rd4+2772];
+  ld.global.f32 %f23, [%rd4+2904];
+  ld.global.f32 %f24, [%rd4+3036];
+  ld.global.f32 %f25, [%rd4+3168];
+  ld.global.f32 %f26, [%rd4+3300];
+  ld.global.f32 %f27, [%rd4+3432];
+  ld.global.f32 %f28, [%rd4+3564];
+  ld.global.f32 %f29, [%rd4+3696];
+  ld.global.f32 %f30, [%rd4+3828];
+  ld.global.f32 %f31, [%rd4+3960];
+  ld.global.f32 %f32, [%rd4+4092];
+  ld.global.f32 %f33, [%rd4+4224];
+  ld.global.f32 %f34, [%rd4+4356];
+  ld.global.f32 %f35, [%rd4+4488];
+  ld.global.f32 %f36, [%rd4+4620];
+  ld.global.f32 %f37, [%rd4+4752];
+  ld.global.f32 %f38, [%rd4+4884];
+  fma.rn.f32 %f101, %f1, %f2, %f3;
+  fma.rn.f32 %f102, %f2, %f3, %f4;
+  fma.rn.f32 %f103, %f3, %f4, %f5;
+  fma.rn.f32 %f104, %f4, %f5, %f6;
+  fma.rn.f32 %f105, %f5, %f6, %f7;
+  fma.rn.f32 %f106, %f6, %f7, %f8;
+  fma.rn.f32 %f107, %f7, %f8, %f9;
+  fma.rn.f32 %f108, %f8, %f9, %f10;
+  fma.rn.f32 %f109, %f9, %f10, %f11;
+  fma.rn.f32 %f110, %f10, %f11, %f12;
+  fma.rn.f32 %f111, %f11, %f12, %f13;
+  fma.rn.f32 %f112, %f12, %f13, %f14;
+  fma.rn.f32 %f113, %f13, %f14, %f15;
+  fma.rn.f32 %f114, %f14, %f15, %f16;
+  fma.rn.f32 %f115, %f15, %f16, %f17;
+  fma.rn.f32 %f116, %f16, %f17, %f18;
+  fma.rn.f32 %f117, %f17, %f18, %f19;
+  fma.rn.f32 %f118, %f18, %f19, %f20;
+  fma.rn.f32 %f119, %f19, %f20, %f21;
+  fma.rn.f32 %f120, %f20, %f21, %f22;
+  fma.rn.f32 %f121, %f21, %f22, %f23;
+  fma.rn.f32 %f122, %f22, %f23, %f24;
+  fma.rn.f32 %f123, %f23, %f24, %f25;
+  fma.rn.f32 %f124, %f24, %f25, %f26;
+  fma.rn.f32 %f125, %f25, %f26, %f27;
+  fma.rn.f32 %f126, %f26, %f27, %f28;
+  fma.rn.f32 %f127, %f27, %f28, %f29;
+  fma.rn.f32 %f128, %f28, %f29, %f30;
+  fma.rn.f32 %f129, %f29, %f30, %f31;
+  fma.rn.f32 %f130, %f30, %f31, %f32;
+  fma.rn.f32 %f131, %f31, %f32, %f33;
+  fma.rn.f32 %f132, %f32, %f33, %f34;
+  fma.rn.f32 %f133, %f33, %f34, %f35;
+  fma.rn.f32 %f134, %f34, %f35, %f36;
+  fma.rn.f32 %f135, %f35, %f36, %f37;
+  fma.rn.f32 %f136, %f36, %f37, %f38;
+  fma.rn.f32 %f137, %f37, %f38, %f1;
+  fma.rn.f32 %f138, %f38, %f1, %f2;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.f32 [%rd4+65668], %f108;
+  st.global.f32 [%rd4+65800], %f115;
+  st.global.f32 [%rd4+65932], %f122;
+  st.global.f32 [%rd4+66064], %f129;
+  st.global.f32 [%rd4+66196], %f136;
+  st.global.f32 [%rd4+66328], %f105;
+  st.global.f32 [%rd4+66460], %f112;
+  st.global.f32 [%rd4+66592], %f119;
+  st.global.f32 [%rd4+66724], %f126;
+  st.global.f32 [%rd4+66856], %f133;
+  st.global.f32 [%rd4+66988], %f102;
+  st.global.f32 [%rd4+67120], %f109;
+  st.global.f32 [%rd4+67252], %f116;
+  st.global.f32 [%rd4+67384], %f123;
+  st.global.f32 [%rd4+67516], %f130;
+  st.global.f32 [%rd4+67648], %f137;
+  st.global.f32 [%rd4+67780], %f106;
+  st.global.f32 [%rd4+67912], %f113;
+  st.global.f32 [%rd4+68044], %f120;
+  st.global.f32 [%rd4+68176], %f127;
+  st.global.f32 [%rd4+68308], %f134;
+  st.global.f32 [%rd4+68440], %f103;
+  st.global.f32 [%rd4+68572], %f110;
+  st.global.f32 [%rd4+68704], %f117;
+  st.global.f32 [%rd4+68836], %f124;
+  st.global.f32 [%rd4+68968], %f131;
+  st.global.f32 [%rd4+69100], %f138;
+  st.global.f32 [%rd4+69232], %f107;
+  st.global.f32 [%rd4+69364], %f114;
+  st.global.f32 [%rd4+69496], %f121;
+  st.global.f32 [%rd4+69628], %f128;
+  st.global.f32 [%rd4+69760], %f135;
+  st.global.f32 [%rd4+69892], %f104;
+  st.global.f32 [%rd4+70024], %f111;
+  st.global.f32 [%rd4+70156], %f118;
+  st.global.f32 [%rd4+70288], %f125;
+  st.global.f32 [%rd4+70420], %f132;
+  st.global.u32 [%rd4], %r7;
+  ret;
+}
+
+.visible .entry fitq_project_fq4(
+  .param .u64 fitq_project_fq4_param_0,
+  .param .u64 fitq_project_fq4_param_1,
+  .param .u64 fitq_project_fq4_param_2,
+  .param .u64 fitq_project_fq4_param_3,
+  .param .u64 fitq_project_fq4_param_4,
+  .param .u64 fitq_project_fq4_param_5,
+  .param .u64 fitq_project_fq4_param_6,
+  .param .u64 fitq_project_fq4_param_7,
+  .param .u32 fitq_project_fq4_param_8,
+  .param .u32 fitq_project_fq4_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_project_fq4_param_6];
+  ld.param.u32 %r1, [fitq_project_fq4_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  mov.u32 %r11, %ctaid.y;
+  add.u32 %r7, %r7, %r11;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  setp.ge.u32 %p2, %r7, %r1;
+  @%p2 bra L1;
+  add.u32 %r7, %r7, 4;
+  setp.ge.u32 %p3, %r7, %r1;
+  @%p3 bra L2;
+  add.u32 %r7, %r7, 5;
+  setp.ge.u32 %p4, %r7, %r1;
+  @%p4 bra L3;
+  add.u32 %r7, %r7, 6;
+  setp.ge.u32 %p5, %r7, %r1;
+  @%p5 bra L4;
+  add.u32 %r7, %r7, 7;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  ld.global.f32 %f2, [%rd4+132];
+  ld.global.f32 %f3, [%rd4+264];
+  ld.global.f32 %f4, [%rd4+396];
+  ld.global.f32 %f5, [%rd4+528];
+  ld.global.f32 %f6, [%rd4+660];
+  ld.global.f32 %f7, [%rd4+792];
+  ld.global.f32 %f8, [%rd4+924];
+  ld.global.f32 %f9, [%rd4+1056];
+  ld.global.f32 %f10, [%rd4+1188];
+  ld.global.f32 %f11, [%rd4+1320];
+  ld.global.f32 %f12, [%rd4+1452];
+  ld.global.f32 %f13, [%rd4+1584];
+  ld.global.f32 %f14, [%rd4+1716];
+  ld.global.f32 %f15, [%rd4+1848];
+  ld.global.f32 %f16, [%rd4+1980];
+  ld.global.f32 %f17, [%rd4+2112];
+  ld.global.f32 %f18, [%rd4+2244];
+  ld.global.f32 %f19, [%rd4+2376];
+  ld.global.f32 %f20, [%rd4+2508];
+  ld.global.f32 %f21, [%rd4+2640];
+  ld.global.f32 %f22, [%rd4+2772];
+  ld.global.f32 %f23, [%rd4+2904];
+  ld.global.f32 %f24, [%rd4+3036];
+  ld.global.f32 %f25, [%rd4+3168];
+  ld.global.f32 %f26, [%rd4+3300];
+  ld.global.f32 %f27, [%rd4+3432];
+  ld.global.f32 %f28, [%rd4+3564];
+  ld.global.f32 %f29, [%rd4+3696];
+  ld.global.f32 %f30, [%rd4+3828];
+  ld.global.f32 %f31, [%rd4+3960];
+  ld.global.f32 %f32, [%rd4+4092];
+  fma.rn.f32 %f101, %f1, %f2, %f3;
+  fma.rn.f32 %f102, %f2, %f3, %f4;
+  fma.rn.f32 %f103, %f3, %f4, %f5;
+  fma.rn.f32 %f104, %f4, %f5, %f6;
+  fma.rn.f32 %f105, %f5, %f6, %f7;
+  fma.rn.f32 %f106, %f6, %f7, %f8;
+  fma.rn.f32 %f107, %f7, %f8, %f9;
+  fma.rn.f32 %f108, %f8, %f9, %f10;
+  fma.rn.f32 %f109, %f9, %f10, %f11;
+  fma.rn.f32 %f110, %f10, %f11, %f12;
+  fma.rn.f32 %f111, %f11, %f12, %f13;
+  fma.rn.f32 %f112, %f12, %f13, %f14;
+  fma.rn.f32 %f113, %f13, %f14, %f15;
+  fma.rn.f32 %f114, %f14, %f15, %f16;
+  fma.rn.f32 %f115, %f15, %f16, %f17;
+  fma.rn.f32 %f116, %f16, %f17, %f18;
+  fma.rn.f32 %f117, %f17, %f18, %f19;
+  fma.rn.f32 %f118, %f18, %f19, %f20;
+  fma.rn.f32 %f119, %f19, %f20, %f21;
+  fma.rn.f32 %f120, %f20, %f21, %f22;
+  fma.rn.f32 %f121, %f21, %f22, %f23;
+  fma.rn.f32 %f122, %f22, %f23, %f24;
+  fma.rn.f32 %f123, %f23, %f24, %f25;
+  fma.rn.f32 %f124, %f24, %f25, %f26;
+  fma.rn.f32 %f125, %f25, %f26, %f27;
+  fma.rn.f32 %f126, %f26, %f27, %f28;
+  fma.rn.f32 %f127, %f27, %f28, %f29;
+  fma.rn.f32 %f128, %f28, %f29, %f30;
+  fma.rn.f32 %f129, %f29, %f30, %f31;
+  fma.rn.f32 %f130, %f30, %f31, %f32;
+  fma.rn.f32 %f131, %f31, %f32, %f1;
+  fma.rn.f32 %f132, %f32, %f1, %f2;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.f32 [%rd4+65668], %f108;
+  st.global.f32 [%rd4+65800], %f115;
+  st.global.f32 [%rd4+65932], %f122;
+  st.global.f32 [%rd4+66064], %f129;
+  st.global.f32 [%rd4+66196], %f104;
+  st.global.f32 [%rd4+66328], %f111;
+  st.global.f32 [%rd4+66460], %f118;
+  st.global.f32 [%rd4+66592], %f125;
+  st.global.f32 [%rd4+66724], %f132;
+  st.global.f32 [%rd4+66856], %f107;
+  st.global.f32 [%rd4+66988], %f114;
+  st.global.f32 [%rd4+67120], %f121;
+  st.global.f32 [%rd4+67252], %f128;
+  st.global.f32 [%rd4+67384], %f103;
+  st.global.f32 [%rd4+67516], %f110;
+  st.global.f32 [%rd4+67648], %f117;
+  st.global.f32 [%rd4+67780], %f124;
+  st.global.f32 [%rd4+67912], %f131;
+  st.global.f32 [%rd4+68044], %f106;
+  st.global.f32 [%rd4+68176], %f113;
+  st.global.f32 [%rd4+68308], %f120;
+  st.global.f32 [%rd4+68440], %f127;
+  st.global.f32 [%rd4+68572], %f102;
+  st.global.f32 [%rd4+68704], %f109;
+  st.global.f32 [%rd4+68836], %f116;
+  st.global.f32 [%rd4+68968], %f123;
+  st.global.f32 [%rd4+69100], %f130;
+  st.global.f32 [%rd4+69232], %f105;
+  st.global.f32 [%rd4+69364], %f112;
+  st.global.f32 [%rd4+69496], %f119;
+  st.global.f32 [%rd4+69628], %f126;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  L1:
+  L2:
+  L3:
+  L4:
+  ret;
+}
+
+.visible .entry fitq_project_fq2p5(
+  .param .u64 fitq_project_fq2p5_param_0,
+  .param .u64 fitq_project_fq2p5_param_1,
+  .param .u64 fitq_project_fq2p5_param_2,
+  .param .u64 fitq_project_fq2p5_param_3,
+  .param .u64 fitq_project_fq2p5_param_4,
+  .param .u64 fitq_project_fq2p5_param_5,
+  .param .u64 fitq_project_fq2p5_param_6,
+  .param .u64 fitq_project_fq2p5_param_7,
+  .param .u32 fitq_project_fq2p5_param_8,
+  .param .u32 fitq_project_fq2p5_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_project_fq2p5_param_6];
+  ld.param.u32 %r1, [fitq_project_fq2p5_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  setp.ge.u32 %p2, %r7, %r1;
+  @%p2 bra L1;
+  add.u32 %r7, %r7, 4;
+  setp.ge.u32 %p3, %r7, %r1;
+  @%p3 bra L2;
+  add.u32 %r7, %r7, 5;
+  setp.ge.u32 %p4, %r7, %r1;
+  @%p4 bra L3;
+  add.u32 %r7, %r7, 6;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  ld.global.f32 %f2, [%rd4+132];
+  ld.global.f32 %f3, [%rd4+264];
+  ld.global.f32 %f4, [%rd4+396];
+  ld.global.f32 %f5, [%rd4+528];
+  ld.global.f32 %f6, [%rd4+660];
+  ld.global.f32 %f7, [%rd4+792];
+  ld.global.f32 %f8, [%rd4+924];
+  ld.global.f32 %f9, [%rd4+1056];
+  ld.global.f32 %f10, [%rd4+1188];
+  ld.global.f32 %f11, [%rd4+1320];
+  ld.global.f32 %f12, [%rd4+1452];
+  ld.global.f32 %f13, [%rd4+1584];
+  ld.global.f32 %f14, [%rd4+1716];
+  ld.global.f32 %f15, [%rd4+1848];
+  ld.global.f32 %f16, [%rd4+1980];
+  ld.global.f32 %f17, [%rd4+2112];
+  ld.global.f32 %f18, [%rd4+2244];
+  ld.global.f32 %f19, [%rd4+2376];
+  ld.global.f32 %f20, [%rd4+2508];
+  ld.global.f32 %f21, [%rd4+2640];
+  ld.global.f32 %f22, [%rd4+2772];
+  ld.global.f32 %f23, [%rd4+2904];
+  ld.global.f32 %f24, [%rd4+3036];
+  ld.global.f32 %f25, [%rd4+3168];
+  ld.global.f32 %f26, [%rd4+3300];
+  fma.rn.f32 %f101, %f1, %f2, %f3;
+  fma.rn.f32 %f102, %f2, %f3, %f4;
+  fma.rn.f32 %f103, %f3, %f4, %f5;
+  fma.rn.f32 %f104, %f4, %f5, %f6;
+  fma.rn.f32 %f105, %f5, %f6, %f7;
+  fma.rn.f32 %f106, %f6, %f7, %f8;
+  fma.rn.f32 %f107, %f7, %f8, %f9;
+  fma.rn.f32 %f108, %f8, %f9, %f10;
+  fma.rn.f32 %f109, %f9, %f10, %f11;
+  fma.rn.f32 %f110, %f10, %f11, %f12;
+  fma.rn.f32 %f111, %f11, %f12, %f13;
+  fma.rn.f32 %f112, %f12, %f13, %f14;
+  fma.rn.f32 %f113, %f13, %f14, %f15;
+  fma.rn.f32 %f114, %f14, %f15, %f16;
+  fma.rn.f32 %f115, %f15, %f16, %f17;
+  fma.rn.f32 %f116, %f16, %f17, %f18;
+  fma.rn.f32 %f117, %f17, %f18, %f19;
+  fma.rn.f32 %f118, %f18, %f19, %f20;
+  fma.rn.f32 %f119, %f19, %f20, %f21;
+  fma.rn.f32 %f120, %f20, %f21, %f22;
+  fma.rn.f32 %f121, %f21, %f22, %f23;
+  fma.rn.f32 %f122, %f22, %f23, %f24;
+  fma.rn.f32 %f123, %f23, %f24, %f25;
+  fma.rn.f32 %f124, %f24, %f25, %f26;
+  fma.rn.f32 %f125, %f25, %f26, %f1;
+  fma.rn.f32 %f126, %f26, %f1, %f2;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.f32 [%rd4+65668], %f108;
+  st.global.f32 [%rd4+65800], %f115;
+  st.global.f32 [%rd4+65932], %f122;
+  st.global.f32 [%rd4+66064], %f103;
+  st.global.f32 [%rd4+66196], %f110;
+  st.global.f32 [%rd4+66328], %f117;
+  st.global.f32 [%rd4+66460], %f124;
+  st.global.f32 [%rd4+66592], %f105;
+  st.global.f32 [%rd4+66724], %f112;
+  st.global.f32 [%rd4+66856], %f119;
+  st.global.f32 [%rd4+66988], %f126;
+  st.global.f32 [%rd4+67120], %f107;
+  st.global.f32 [%rd4+67252], %f114;
+  st.global.f32 [%rd4+67384], %f121;
+  st.global.f32 [%rd4+67516], %f102;
+  st.global.f32 [%rd4+67648], %f109;
+  st.global.f32 [%rd4+67780], %f116;
+  st.global.f32 [%rd4+67912], %f123;
+  st.global.f32 [%rd4+68044], %f104;
+  st.global.f32 [%rd4+68176], %f111;
+  st.global.f32 [%rd4+68308], %f118;
+  st.global.f32 [%rd4+68440], %f125;
+  st.global.f32 [%rd4+68572], %f106;
+  st.global.f32 [%rd4+68704], %f113;
+  st.global.f32 [%rd4+68836], %f120;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  L1:
+  L2:
+  L3:
+  ret;
+}
+
+.visible .entry fitq_project_fq2(
+  .param .u64 fitq_project_fq2_param_0,
+  .param .u64 fitq_project_fq2_param_1,
+  .param .u64 fitq_project_fq2_param_2,
+  .param .u64 fitq_project_fq2_param_3,
+  .param .u64 fitq_project_fq2_param_4,
+  .param .u64 fitq_project_fq2_param_5,
+  .param .u64 fitq_project_fq2_param_6,
+  .param .u64 fitq_project_fq2_param_7,
+  .param .u32 fitq_project_fq2_param_8,
+  .param .u32 fitq_project_fq2_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_project_fq2_param_6];
+  ld.param.u32 %r1, [fitq_project_fq2_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  mov.u32 %r11, %ctaid.y;
+  add.u32 %r7, %r7, %r11;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  setp.ge.u32 %p2, %r7, %r1;
+  @%p2 bra L1;
+  add.u32 %r7, %r7, 4;
+  setp.ge.u32 %p3, %r7, %r1;
+  @%p3 bra L2;
+  add.u32 %r7, %r7, 5;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  ld.global.f32 %f2, [%rd4+132];
+  ld.global.f32 %f3, [%rd4+264];
+  ld.global.f32 %f4, [%rd4+396];
+  ld.global.f32 %f5, [%rd4+528];
+  ld.global.f32 %f6, [%rd4+660];
+  ld.global.f32 %f7, [%rd4+792];
+  ld.global.f32 %f8, [%rd4+924];
+  ld.global.f32 %f9, [%rd4+1056];
+  ld.global.f32 %f10, [%rd4+1188];
+  ld.global.f32 %f11, [%rd4+1320];
+  ld.global.f32 %f12, [%rd4+1452];
+  ld.global.f32 %f13, [%rd4+1584];
+  ld.global.f32 %f14, [%rd4+1716];
+  ld.global.f32 %f15, [%rd4+1848];
+  ld.global.f32 %f16, [%rd4+1980];
+  ld.global.f32 %f17, [%rd4+2112];
+  ld.global.f32 %f18, [%rd4+2244];
+  ld.global.f32 %f19, [%rd4+2376];
+  ld.global.f32 %f20, [%rd4+2508];
+  fma.rn.f32 %f101, %f1, %f2, %f3;
+  fma.rn.f32 %f102, %f2, %f3, %f4;
+  fma.rn.f32 %f103, %f3, %f4, %f5;
+  fma.rn.f32 %f104, %f4, %f5, %f6;
+  fma.rn.f32 %f105, %f5, %f6, %f7;
+  fma.rn.f32 %f106, %f6, %f7, %f8;
+  fma.rn.f32 %f107, %f7, %f8, %f9;
+  fma.rn.f32 %f108, %f8, %f9, %f10;
+  fma.rn.f32 %f109, %f9, %f10, %f11;
+  fma.rn.f32 %f110, %f10, %f11, %f12;
+  fma.rn.f32 %f111, %f11, %f12, %f13;
+  fma.rn.f32 %f112, %f12, %f13, %f14;
+  fma.rn.f32 %f113, %f13, %f14, %f15;
+  fma.rn.f32 %f114, %f14, %f15, %f16;
+  fma.rn.f32 %f115, %f15, %f16, %f17;
+  fma.rn.f32 %f116, %f16, %f17, %f18;
+  fma.rn.f32 %f117, %f17, %f18, %f19;
+  fma.rn.f32 %f118, %f18, %f19, %f20;
+  fma.rn.f32 %f119, %f19, %f20, %f1;
+  fma.rn.f32 %f120, %f20, %f1, %f2;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.f32 [%rd4+65668], %f108;
+  st.global.f32 [%rd4+65800], %f115;
+  st.global.f32 [%rd4+65932], %f102;
+  st.global.f32 [%rd4+66064], %f109;
+  st.global.f32 [%rd4+66196], %f116;
+  st.global.f32 [%rd4+66328], %f103;
+  st.global.f32 [%rd4+66460], %f110;
+  st.global.f32 [%rd4+66592], %f117;
+  st.global.f32 [%rd4+66724], %f104;
+  st.global.f32 [%rd4+66856], %f111;
+  st.global.f32 [%rd4+66988], %f118;
+  st.global.f32 [%rd4+67120], %f105;
+  st.global.f32 [%rd4+67252], %f112;
+  st.global.f32 [%rd4+67384], %f119;
+  st.global.f32 [%rd4+67516], %f106;
+  st.global.f32 [%rd4+67648], %f113;
+  st.global.f32 [%rd4+67780], %f120;
+  st.global.f32 [%rd4+67912], %f107;
+  st.global.f32 [%rd4+68044], %f114;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  L1:
+  L2:
+  ret;
+}
+
+.visible .entry fitq_project_fq1p75(
+  .param .u64 fitq_project_fq1p75_param_0,
+  .param .u64 fitq_project_fq1p75_param_1,
+  .param .u64 fitq_project_fq1p75_param_2,
+  .param .u64 fitq_project_fq1p75_param_3,
+  .param .u64 fitq_project_fq1p75_param_4,
+  .param .u64 fitq_project_fq1p75_param_5,
+  .param .u64 fitq_project_fq1p75_param_6,
+  .param .u64 fitq_project_fq1p75_param_7,
+  .param .u32 fitq_project_fq1p75_param_8,
+  .param .u32 fitq_project_fq1p75_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_project_fq1p75_param_6];
+  ld.param.u32 %r1, [fitq_project_fq1p75_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  setp.ge.u32 %p2, %r7, %r1;
+  @%p2 bra L1;
+  add.u32 %r7, %r7, 4;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  ld.global.f32 %f2, [%rd4+132];
+  ld.global.f32 %f3, [%rd4+264];
+  ld.global.f32 %f4, [%rd4+396];
+  ld.global.f32 %f5, [%rd4+528];
+  ld.global.f32 %f6, [%rd4+660];
+  ld.global.f32 %f7, [%rd4+792];
+  ld.global.f32 %f8, [%rd4+924];
+  ld.global.f32 %f9, [%rd4+1056];
+  ld.global.f32 %f10, [%rd4+1188];
+  ld.global.f32 %f11, [%rd4+1320];
+  ld.global.f32 %f12, [%rd4+1452];
+  ld.global.f32 %f13, [%rd4+1584];
+  ld.global.f32 %f14, [%rd4+1716];
+  fma.rn.f32 %f101, %f1, %f2, %f3;
+  fma.rn.f32 %f102, %f2, %f3, %f4;
+  fma.rn.f32 %f103, %f3, %f4, %f5;
+  fma.rn.f32 %f104, %f4, %f5, %f6;
+  fma.rn.f32 %f105, %f5, %f6, %f7;
+  fma.rn.f32 %f106, %f6, %f7, %f8;
+  fma.rn.f32 %f107, %f7, %f8, %f9;
+  fma.rn.f32 %f108, %f8, %f9, %f10;
+  fma.rn.f32 %f109, %f9, %f10, %f11;
+  fma.rn.f32 %f110, %f10, %f11, %f12;
+  fma.rn.f32 %f111, %f11, %f12, %f13;
+  fma.rn.f32 %f112, %f12, %f13, %f14;
+  fma.rn.f32 %f113, %f13, %f14, %f1;
+  fma.rn.f32 %f114, %f14, %f1, %f2;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.f32 [%rd4+65668], %f108;
+  st.global.f32 [%rd4+65800], %f101;
+  st.global.f32 [%rd4+65932], %f108;
+  st.global.f32 [%rd4+66064], %f101;
+  st.global.f32 [%rd4+66196], %f108;
+  st.global.f32 [%rd4+66328], %f101;
+  st.global.f32 [%rd4+66460], %f108;
+  st.global.f32 [%rd4+66592], %f101;
+  st.global.f32 [%rd4+66724], %f108;
+  st.global.f32 [%rd4+66856], %f101;
+  st.global.f32 [%rd4+66988], %f108;
+  st.global.f32 [%rd4+67120], %f101;
+  st.global.f32 [%rd4+67252], %f108;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  L1:
+  ret;
+}
+
+.visible .entry fitq_project_fq1p5(
+  .param .u64 fitq_project_fq1p5_param_0,
+  .param .u64 fitq_project_fq1p5_param_1,
+  .param .u64 fitq_project_fq1p5_param_2,
+  .param .u64 fitq_project_fq1p5_param_3,
+  .param .u64 fitq_project_fq1p5_param_4,
+  .param .u64 fitq_project_fq1p5_param_5,
+  .param .u64 fitq_project_fq1p5_param_6,
+  .param .u64 fitq_project_fq1p5_param_7,
+  .param .u32 fitq_project_fq1p5_param_8,
+  .param .u32 fitq_project_fq1p5_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_project_fq1p5_param_6];
+  ld.param.u32 %r1, [fitq_project_fq1p5_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  mov.u32 %r11, %ctaid.y;
+  add.u32 %r7, %r7, %r11;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  ld.global.f32 %f2, [%rd4+132];
+  ld.global.f32 %f3, [%rd4+264];
+  ld.global.f32 %f4, [%rd4+396];
+  ld.global.f32 %f5, [%rd4+528];
+  ld.global.f32 %f6, [%rd4+660];
+  ld.global.f32 %f7, [%rd4+792];
+  ld.global.f32 %f8, [%rd4+924];
+  fma.rn.f32 %f101, %f1, %f2, %f3;
+  fma.rn.f32 %f102, %f2, %f3, %f4;
+  fma.rn.f32 %f103, %f3, %f4, %f5;
+  fma.rn.f32 %f104, %f4, %f5, %f6;
+  fma.rn.f32 %f105, %f5, %f6, %f7;
+  fma.rn.f32 %f106, %f6, %f7, %f8;
+  fma.rn.f32 %f107, %f7, %f8, %f1;
+  fma.rn.f32 %f108, %f8, %f1, %f2;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.f32 [%rd4+65668], %f108;
+  st.global.f32 [%rd4+65800], %f107;
+  st.global.f32 [%rd4+65932], %f106;
+  st.global.f32 [%rd4+66064], %f105;
+  st.global.f32 [%rd4+66196], %f104;
+  st.global.f32 [%rd4+66328], %f103;
+  st.global.f32 [%rd4+66460], %f102;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  ret;
+}
+
+.visible .entry fitq_input(
+  .param .u64 fitq_input_param_0,
+  .param .u64 fitq_input_param_1,
+  .param .u64 fitq_input_param_2,
+  .param .u64 fitq_input_param_3,
+  .param .u64 fitq_input_param_4,
+  .param .u64 fitq_input_param_5,
+  .param .u64 fitq_input_param_6,
+  .param .u64 fitq_input_param_7,
+  .param .u32 fitq_input_param_8,
+  .param .u32 fitq_input_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_input_param_6];
+  ld.param.u32 %r1, [fitq_input_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  ld.global.f32 %f2, [%rd4+132];
+  fma.rn.f32 %f101, %f1, %f2, %f1;
+  fma.rn.f32 %f102, %f2, %f1, %f2;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.f32 [%rd4+65668], %f102;
+  st.global.u32 [%rd4], %r7;
+  ret;
+}

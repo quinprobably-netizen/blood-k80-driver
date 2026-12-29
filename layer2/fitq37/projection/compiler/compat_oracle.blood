@@ -1,0 +1,73 @@
+namespace fitq37
+
+// What the kernels of build_compat have to give, bit for bit, computed on the CPU. They take the place of `rotate` and `project`
+// where a launch of those kernels is computed again. The weights come from oracle.blood.
+//
+// The order is that of the original engine's CPU code, but like the loop this multiplies the numbers of the scratch, which have
+// a scale. That code takes the scale off first. Both give the same bits as long as every rotated input is 0 or from 2^-41
+// up to 2^64 in size. Below that a product here is a subnormal and has fewer bits.
+
+/// What fitq_compat_input leaves in the scratch. Words that it does not write are 0.
+pub fn rotate_compat(signs: Vec<u32>, x: Vec<u32>) -> Vec<u32> fails { Refused } {
+    let out = rotate(signs, x)?
+    let n = x.len()
+    for b in 0..(n / 128) {
+        let v = [real(x[128 * b + i] ^ (if negative(signs, 128 * b + i) { 0x80000000 } else { 0 })) for i in 0..128]
+        transform(mut v, 1)
+        let sum: f64 = 0.0
+        for one in normed(v) { sum += one.to_f64() }
+        out[n + b] = sum.to_f32().to_bits()
+    }
+    out
+}
+
+/// y as FP32 bits, from the scratch of `rotate_compat`.
+pub fn project_compat(j: Job) -> Vec<u32> fails { Refused } {
+    let k = shape(j.code)
+    let words = k.tile / 4
+    if !fits(j) { fail .Input }
+    let total: f64 = 0.0
+    for b in 0..(j.inputs / 128) { total += real(j.scratch[j.inputs + b]).to_f64() }
+    let middle = total * real(k.centre.to_u32()).to_f64() // less than 0
+    let unscale = real(UNSCALE.to_u32()).to_f64()
+    let unit = real(k.unit.to_u32()).to_f64()
+    // Of a row of a tile.
+    let steps = 16 / k.weights
+    let levels: [f32; 16] = [0.0; 16]
+
+    let out: Vec<u32> = []
+    for block in 0..(j.rows / 128) {
+        let plain = stored_block(j, block)
+        let v: Vec<f32> = []
+        for i in 0..128 {
+            let acc: f64 = 0.0
+            for c in 0..(j.inputs / 16) {
+                let at = (c * 8 + i / 16) * words
+                let tile = plain.view_of()[at..(at + words)]
+                for n in 0..steps {
+                    let step = steps * (i % 16) + n
+                    let state = state_of(k, tile, step)
+                    for input in (n * k.weights)..((n + 1) * k.weights) {
+                        levels[input] = small_level_in(k, tile, step, state, input)
+                    }
+                }
+                // The second eight products are fused into the first eight, and these sums follow each other.
+                let eight = [real(j.scratch[16 * c + n]) * levels[n] for n in 0..8]
+                for n in 0..8 { eight[n] = std.f32.fma(real(j.scratch[16 * c + 8 + n]), levels[8 + n], eight[n]) }
+                let sum = eight[0]
+                for n in 1..8 { sum += eight[n] }
+                acc += sum.to_f64()
+            }
+            v.push(((acc * unscale + middle) * unit * real(j.row_scales[128 * block + i]).to_f64()).to_f32())
+        }
+        transform(mut v, 1)
+        v = normed(v)
+        for i in 0..128 {
+            let row = 128 * block + i
+            let kept = j.mask.is_empty() || j.mask[row] != 0
+            let sign: u32 = if negative(j.output_signs, row) { 0x80000000 } else { 0 }
+            out.push(if kept { v[i].to_bits() ^ sign } else { 0 })
+        }
+    }
+    out
+}

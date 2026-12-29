@@ -1,0 +1,536 @@
+namespace drm_ffi
+
+// The tables of kv.blood on a card that computes from its own memory. A row that is missing or old there gives an answer that the
+// worker has to refuse, so an answer at all is a right one.
+
+/// Four layers, the third with attention: 80 positions, keys and values of 128 words, an index of 32, 6 positions picked.
+priv fn small_model() -> (decode.Weights, decode.Model) fails { decode.Unusable } {
+    decode.Fixture.make(174, [12, 14, 16, 20, 32, 36, 40, 44, 48])?.load()?
+}
+
+priv fn some_words(n: u64, salt: u64) -> Vec<u32> { [v.to_bits() for v in vector(n, salt)] }
+
+priv fn table(part: decode.Part) -> decode.Table { decode.Table { layer: 2, part } }
+
+priv fn quick_desk() -> std.sync.Mutex<Desk> { std.sync.Mutex.new(new_desk((3, 1), (3, 1), [])) }
+
+priv fn drop_book(move b: std.sync.Mutex<Book>) { let _ = std.sync.Mutex.into_inner(move b) }
+
+/// Where the tables of these tests are. `check-kv/check.sh --visible` puts them on the card.
+priv const KEPT: submission.Place = .System
+
+/// A worker on one die, with tables if there are to be any.
+priv fn with_tables(w: decode.Weights, c: decode.Config, rows: Option<u64>) -> std.sync.Mutex<Native> needs { queue.Kernel } fails { Stop } {
+    let .Some(most) = rows else { return std.sync.Mutex.new(Native.new(w, false)?) }
+    let n = Native.open(w, false, Video { kv: if KEPT is .Visible { kept_bytes(c, most) } else { 0 } })?
+    keep_rows(mut n, c, most, KEPT)?
+    std.sync.Mutex.new(move n)
+}
+
+priv fn drop_native(move state: std.sync.Mutex<Native>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+priv fn finished(state: std.sync.Mutex<Native>) needs { queue.Kernel } fails { Stop } {
+    let end = state.with { mut n => try n.board.finish() }
+    if end is .Err(why) { fail why }
+}
+
+/// Where launches find a table, and where it begins in its buffer.
+priv fn place_of(state: std.sync.Mutex<Native>, from: decode.Table) -> (buffers.Mapping, u64) {
+    state.with { mut n =>
+        let i = std.slice.find_index(n.math_work.kept, { s => s.holds == from }) ?? 1000
+        (n.math_work.kept[i].home, n.math_work.kept[i].home.at - n.math_work.kept[i].all.at)
+    }
+}
+
+/// What the host stored into a buffer since the last time that somebody asked, about whichever buffer.
+priv fn stores_to(book: std.sync.Mutex<Book>, buffers: [u32]) -> Vec<Stored> {
+    book.with { mut b =>
+        let out: Vec<Stored> = []
+        for s in b.stores { for buffer in buffers { if s.buffer == buffer.to_u64() { out.push(s) } } }
+        b.stores = []
+        out
+    }
+}
+
+priv fn launches(book: std.sync.Mutex<Book>) -> Vec<Launched> { book.with { mut b => std.mem.take(mut b.launches) } }
+
+test "a table gets only rows that are new, and every launch reads them there" {
+    let (w, m) = small_model()?
+    defer decode.Weights.close(move w)
+    let desk = quick_desk()
+    defer drop_desk(move desk)
+    let book = std.sync.Mutex.new(new_book()?)
+    defer drop_book(move book)
+    provide { Reckoner(desk, book) } {
+        let state = with_tables(w, m.plan.config, .Some(80))?
+        defer drop_native(move state)
+        let text = some_words(80 * 128, 5)
+        for (part, op) in [(decode.Part.Keys, fitq37.MathOp.Dot), (.Values, .Mix)] {
+            let (home, start) = place_of(state, table(part))
+            for rows in 1u64..=80 {
+                // Two heads, one after the other.
+                for head in 0u64..2 {
+                    let b = some_words(if op is .Dot { 128 } else { rows }, 1000 * rows + head)
+                    let _ = offload_from(state, .Some(table(part)), op, rows, 128, text.view_of()[..rows * 128], b, 0)?
+                    let expected: Vec<Stored> = if head > 0 { [] } else {
+                        [Stored { buffer: home.buffer.handle.to_u64(), from: start + 512 * (rows - 1), bytes: 512 }]
+                    }
+                    assert stores_to(book, [home.buffer.handle]) == expected
+                    let ran = launches(book)
+                    assert ran.len() == 1 && ran[0].op == op && ran[0].rows == rows && ran[0].width == 128 && ran[0].a == home.at
+                }
+            }
+        }
+        finished(state)?
+    }
+    desk.with { mut d => for o in d.chips[0].objects { assert !o.held && o.at == 0 } }
+}
+
+/// Rows at the start that are the same in both.
+priv fn common_rows(a: [u32], b: [u32], width: u64) -> u64 {
+    let r: u64 = 0
+    while (r + 1) * width <= std.num.min(a.len(), b.len()) && a[r * width..(r + 1) * width] == b[r * width..(r + 1) * width] { r += 1 }
+    r
+}
+
+test "whatever becomes of the text, the answers are those of its rows" {
+    let (w, m) = small_model()?
+    defer decode.Weights.close(move w)
+    let desk = quick_desk()
+    defer drop_desk(move desk)
+    let book = std.sync.Mutex.new(new_book()?)
+    defer drop_book(move book)
+    provide { Reckoner(desk, book) } {
+        let state = with_tables(w, m.plan.config, .Some(80))?
+        defer drop_native(move state)
+        let (home, start) = place_of(state, table(.Keys))
+        // Two texts that take turns, and what the rule in kv.blood leaves on the card.
+        let texts: Vec<Vec<u32>> = [some_words(5 * 128, 1), some_words(9 * 128, 2)]
+        let have: Vec<u32> = []
+        let kinds: Vec<u64> = Vec.filled(6, 0)
+        for turn in 0u64..400 {
+            let dice = [(v >> 7).to_u64() for v in some_words(4, 77 + turn)]
+            let which = dice[0] % 7 / 6
+            let kind = dice[1] % 6
+            kinds[kind] += 1
+            let rows = texts[which].len() / 128
+            match kind {
+                // It goes on. It goes back to an earlier position. Another one begins. The last token is another. Or the same again.
+                0 | 1 => { if rows < 78 { texts[which].append_move(some_words((1 + dice[2] % 3) * 128, 900 + turn)) } }
+                2 => texts[which].truncate((1 + dice[2] % rows) * 128)
+                3 => { texts[which] = some_words((1 + dice[2] % 40) * 128, 900 + turn) }
+                4 => { texts[which][(rows - 1) * 128 + 17] ^= 0x100 }
+                _ => {}
+            }
+            rows = texts[which].len() / 128
+            // The tokens of a group look at fewer rows than there are.
+            let seen = rows - dice[3] % std.num.min(rows, 4)
+            let a = texts[which].view_of()[..seen * 128]
+            let same = common_rows(have, a, 128)
+            let _ = offload_from(state, .Some(table(.Keys)), .Dot, seen, 128, a, some_words(128, turn), 0)?
+            let expected: Vec<Stored> = if same == seen { [] } else {
+                [Stored { buffer: home.buffer.handle.to_u64(), from: start + 512 * same, bytes: 512 * (seen - same) }]
+            }
+            assert stores_to(book, [home.buffer.handle]) == expected
+            if same < seen { have = a.to_vec() }
+        }
+        for k in kinds { assert k > 20 }
+        finished(state)?
+    }
+}
+
+/// The rows of one layer, for as many tokens as a test needs.
+priv struct Text { layer: u64, keys: Vec<u32>, values: Vec<u32>, index: Vec<u32> }
+
+priv fn text_of(layer: u64, salt: u64) -> Text {
+    Text { layer, keys: some_words(40 * 128, salt), values: some_words(40 * 128, salt + 1), index: some_words(40 * 32, salt + 2) }
+}
+
+/// What attention does for one token once there are more rows than it picks. Gives the picked ones.
+priv fn sparse_token(state: std.sync.Mutex<Native>, t: Text, rows: u64, salt: u64) -> (Vec<u32>, Vec<u32>) needs { queue.Kernel } fails { decode.Fault } {
+    let layer = t.layer
+    for i in 0u64..4 {
+        let _ = offload_from(state, .Some(decode.Table { layer, part: .Index }), .Dot, rows, 32, t.index.view_of()[..rows * 32], some_words(32, salt + i), 0)?
+    }
+    let at: Vec<u32> = [(i * (rows / 6) + (rows + salt) % (rows / 6)).to_u32() for i in 0u64..6]
+    let keys = offload_from(state, .Some(decode.Table { layer, part: .Keys }), .Gather, rows, 128, t.keys.view_of()[..rows * 128], at, 0)?
+    let values = offload_from(state, .Some(decode.Table { layer, part: .Values }), .Gather, rows, 128, t.values.view_of()[..rows * 128], at, 0)?
+    two_heads(state, layer, keys, values, salt)?
+    (keys, values)
+}
+
+priv fn two_heads(state: std.sync.Mutex<Native>, layer: u64, keys: [u32], values: [u32], salt: u64) needs { queue.Kernel } fails { decode.Fault } {
+    for i in 0u64..2 { let _ = offload_from(state, .Some(decode.Table { layer, part: .PickedKeys }), .Dot, 6, 128, keys, some_words(128, salt + 10 + i), 0)? }
+    for i in 0u64..2 { let _ = offload_from(state, .Some(decode.Table { layer, part: .PickedValues }), .Mix, 6, 128, values, some_words(6, salt + 20 + i), 0)? }
+}
+
+test "picked rows are read where the Gather has put them" {
+    let (w, m) = small_model()?
+    defer decode.Weights.close(move w)
+    let desk = quick_desk()
+    defer drop_desk(move desk)
+    let book = std.sync.Mutex.new(new_book()?)
+    defer drop_book(move book)
+    provide { Reckoner(desk, book) } {
+        let state = with_tables(w, m.plan.config, .Some(80))?
+        defer drop_native(move state)
+        let t = text_of(2, 40)
+        let (keys, keys_at) = place_of(state, table(.Keys))
+        let (values, values_at) = place_of(state, table(.Values))
+        let (index, index_at) = place_of(state, table(.Index))
+        let (near_keys, _) = place_of(state, decode.Table { layer: 0, part: .PickedKeys })
+        let (near_values, _) = place_of(state, decode.Table { layer: 0, part: .PickedValues })
+        let gem = keys.buffer.handle
+        assert values.buffer.handle == gem && index.buffer.handle == gem && near_keys.buffer.handle != gem && near_values.buffer.handle != gem
+        // The first of these tokens brings all rows before it along: nobody has looked at any yet.
+        let old: u64 = 0
+        for rows in 7u64..=40 {
+            let _ = sparse_token(state, t, rows, 100 * rows)?
+            let new = rows - old
+            // An empty output is stored before each launch: 128 words more than the answer.
+            let empty = 4 * (6 * 128 + 128)
+            assert stores_to(book, [gem, near_keys.buffer.handle, near_values.buffer.handle]) == [
+                Stored { buffer: gem.to_u64(), from: index_at + 128 * old, bytes: 128 * new }
+                Stored { buffer: gem.to_u64(), from: keys_at + 512 * old, bytes: 512 * new }
+                Stored { buffer: near_keys.buffer.handle.to_u64(), from: 0, bytes: empty }
+                Stored { buffer: gem.to_u64(), from: values_at + 512 * old, bytes: 512 * new }
+                Stored { buffer: near_values.buffer.handle.to_u64(), from: 0, bytes: empty }
+            ]
+            let ran = launches(book)
+            let answers = ran[0].y
+            let expected: Vec<Launched> = [Launched { op: .Dot, rows, width: 32, a: index.at, y: answers } for _ in 0..4]
+            expected.push(Launched { op: .Gather, rows, width: 128, a: keys.at, y: near_keys.at })
+            expected.push(Launched { op: .Gather, rows, width: 128, a: values.at, y: near_values.at })
+            for _ in 0..2 { expected.push(Launched { op: .Dot, rows: 6, width: 128, a: near_keys.at, y: answers }) }
+            for _ in 0..2 { expected.push(Launched { op: .Mix, rows: 6, width: 128, a: near_values.at, y: answers }) }
+            assert ran == expected
+            old = rows
+        }
+        finished(state)?
+    }
+}
+
+test "layers have rows of their own, and pick into the same tables" {
+    let (w, m) = small_model()?
+    defer decode.Weights.close(move w)
+    let c = m.plan.config.clone()
+    c.blocks[3].mixer = .Attention
+    let desk = quick_desk()
+    defer drop_desk(move desk)
+    let book = std.sync.Mutex.new(new_book()?)
+    defer drop_book(move book)
+    provide { Reckoner(desk, book) } {
+        let state = with_tables(w, c, .Some(40))?
+        defer drop_native(move state)
+        let one = text_of(2, 50)
+        let two = text_of(3, 60)
+        let (near_keys, _) = place_of(state, decode.Table { layer: 0, part: .PickedKeys })
+        let (all_rows, _) = place_of(state, table(.Keys))
+        for rows in [20u64, 21] {
+            let (keys, values) = sparse_token(state, one, rows, rows)?
+            let _ = sparse_token(state, two, rows, rows)?
+            // The second token brings one row for each table: index, keys and values of the one layer, then of the other.
+            let sent = [s.bytes for s in stores_to(book, [all_rows.buffer.handle])]
+            let new = if rows == 20 { 20u64 } else { 1 }
+            assert sent == [128 * new, 512 * new, 512 * new, 128 * new, 512 * new, 512 * new]
+            // Nobody has to ask in this order. The rows of the first layer are gone, and they are sent.
+            two_heads(state, 2, keys, values, 7)?
+            assert stores_to(book, [near_keys.buffer.handle]) == [Stored { buffer: near_keys.buffer.handle.to_u64(), from: 0, bytes: 4 * 6 * 128 }]
+        }
+        finished(state)?
+    }
+}
+
+test "a text that is longer than the tables is sent as before" {
+    let (w, m) = small_model()?
+    defer decode.Weights.close(move w)
+    let c = m.plan.config
+    let desk = quick_desk()
+    defer drop_desk(move desk)
+    let book = std.sync.Mutex.new(new_book()?)
+    defer drop_book(move book)
+    provide { Reckoner(desk, book) } {
+        let state = with_tables(w, c, .Some(20))?
+        defer drop_native(move state)
+        let t = text_of(2, 70)
+        let (keys, _) = place_of(state, table(.Keys))
+        let (near_keys, _) = place_of(state, decode.Table { layer: 0, part: .PickedKeys })
+        let _ = sparse_token(state, t, 20, 1)?
+        assert stores_to(book, [keys.buffer.handle]).len() == 3
+        let sent = state.with { mut n => n.math_work.slots[0] }
+        let _ = launches(book)
+        let _ = sparse_token(state, t, 21, 2)?
+        let ran = launches(book)
+        assert [r.a for r in ran.view_of()[..6]] == Vec.filled(6, sent.at)
+        // The Gathers went elsewhere, so the first head brings the picked rows, and the second finds them.
+        assert ran[6].a == near_keys.at && ran[7].a == near_keys.at
+        assert stores_to(book, [keys.buffer.handle, near_keys.buffer.handle]) == [Stored { buffer: near_keys.buffer.handle.to_u64(), from: 0, bytes: 4 * 6 * 128 }]
+        // Back to where the tables are right.
+        let _ = sparse_token(state, t, 20, 3)?
+        assert launches(book)[4].a == keys.at && stores_to(book, [keys.buffer.handle]).is_empty()
+        finished(state)?
+    }
+}
+
+/// Everything that the kernel heard.
+priv fn heard(desk: std.sync.Mutex<Desk>, book: std.sync.Mutex<Book>) -> (Vec<What>, Vec<Stored>, Vec<Launched>) {
+    let (stores, launches) = book.with { mut b => (b.stores.clone(), b.launches.clone()) }
+    (desk.with { mut d => [c.what for c in d.calls] }, stores, launches)
+}
+
+test "without tables nothing is different" {
+    let (w, m) = small_model()?
+    defer decode.Weights.close(move w)
+    let t = text_of(2, 80)
+    let all: Vec<(Vec<What>, Vec<Stored>, Vec<Launched>)> = []
+    for named in [true, false] {
+        let desk = quick_desk()
+        defer drop_desk(move desk)
+        let book = std.sync.Mutex.new(new_book()?)
+        defer drop_book(move book)
+        provide { Reckoner(desk, book) } {
+            let state = with_tables(w, m.plan.config, .None)?
+            defer drop_native(move state)
+            let at: Vec<u32> = [0, 3, 4, 6, 7, 8]
+            for (part, op, width, b) in [(decode.Part.Index, fitq37.MathOp.Dot, 32u64, some_words(32, 1)), (.Keys, .Gather, 128, at), (.Values, .Mix, 128, some_words(9, 2))] {
+                let rows = if part is .Index { t.index.view_of() } else if part is .Keys { t.keys.view_of() } else { t.values.view_of() }
+                let y = if named { offload_from(state, .Some(table(part)), op, 9, width, rows[..9 * width], b, 0)? } else { offload(state, op, 9, width, rows[..9 * width], b, 0)? }
+                assert y == decode.math_ref(op, 9, width, rows[..9 * width], b, 0)?
+            }
+            finished(state)?
+        }
+        all.push(heard(desk, book))
+    }
+    assert all[0].0 == all[1].0 && all[0].1 == all[1].1 && all[0].2 == all[1].2 && all[0].2.len() == 3
+}
+
+/// A second token after one that was right, with something wrong. The calls count from its beginning.
+priv struct Second { why: Option<Stop>, right: bool, calls: Vec<Called>, shut: bool }
+
+priv fn short_token(state: std.sync.Mutex<Native>, t: Text, rows: u64) -> Vec<Vec<u32>> needs { queue.Kernel } fails { decode.Fault } {
+    let at: Vec<u32> = [0, 2, 3, 5, 6, (rows - 1).to_u32()]
+    let index = offload_from(state, .Some(table(.Index)), .Dot, rows, 32, t.index.view_of()[..rows * 32], some_words(32, rows), 0)?
+    let keys = offload_from(state, .Some(table(.Keys)), .Gather, rows, 128, t.keys.view_of()[..rows * 128], at, 0)?
+    let head = offload_from(state, .Some(table(.PickedKeys)), .Dot, 6, 128, keys, some_words(128, rows), 0)?
+    [index, keys, head]
+}
+
+priv fn second_token(w: decode.Weights, c: decode.Config, code: Book, t: Text, fault: Option<(u64, How)>, ill: Option<(u64, Ill)>) -> Second fails { Stop, decode.Fault } {
+    let desk = quick_desk()
+    defer drop_desk(move desk)
+    let book = std.sync.Mutex.new(code.clone())
+    defer drop_book(move book)
+    let out = Second { why: .None, right: false, calls: [], shut: false }
+    provide { Reckoner(desk, book) } {
+        let state = with_tables(w, c, .Some(80))?
+        defer drop_native(move state)
+        let _ = short_token(state, t, 7)?
+        let before = count(desk)
+        desk.with { mut d =>
+            if fault is .Some((at, how)) { d.fault = .Some((before + at, how)) }
+            if ill is .Some((number, what)) {
+                d.chips[0].ill = what
+                d.chips[0].sick = d.chips[0].execs + number
+            }
+        }
+        let got = try short_token(state, t, 8)
+        let after = count(desk)
+        if got is .Ok(y) {
+            let at: Vec<u32> = [0, 2, 3, 5, 6, 7]
+            let keys = decode.math_ref(.Gather, 8, 128, t.keys.view_of()[..8 * 128], at, 0)?
+            out.right = y == [decode.math_ref(.Dot, 8, 32, t.index.view_of()[..8 * 32], some_words(32, 8), 0)?, keys.clone(), decode.math_ref(.Dot, 6, 128, keys, some_words(128, 8), 0)?]
+        }
+        out.calls = desk.with { mut d => d.calls.view_of()[before..].to_vec() }
+        // For good, and without another call.
+        let again = (try short_token(state, t, 8)) is .Err(decode.Fault.Lost)
+        let (why, lost) = state.with { mut n => (n.why, n.board.lost && (try n.board.finish()) is .Err(Stop.Lost)) }
+        out.why = why
+        out.shut = again && lost && got is .Err(decode.Fault.Lost) && count(desk) == after
+    }
+    out
+}
+
+test "the first trouble with a table is the last call" {
+    let (w, m) = small_model()?
+    defer decode.Weights.close(move w)
+    let c = m.plan.config
+    let code = new_book()?
+    let t = text_of(2, 90)
+    let whole = second_token(w, c, code, t, .None, .None)?
+    assert whole.right && whole.why.is_none() && !whole.shut
+    for how in [How.Refuse(5), .Refuse(19), .Vanish] {
+        for i in 0..whole.calls.len() {
+            let o = second_token(w, c, code, t, .Some((i, how)), .None)?
+            assert !o.right && o.shut && o.why.is_some() && o.calls.len() == i + 1
+        }
+    }
+    // A store that says yes and does nothing. The new rows of the index and of the keys are the ones with a check of their own.
+    let rows: u64 = 0
+    let others: u64 = 0
+    let harmless: u64 = 0
+    for i in 0..whole.calls.len() {
+        if !(whole.calls[i].what is .Store) { continue }
+        let o = second_token(w, c, code, t, .Some((i, .Hollow)), .None)?
+        assert o.right != o.shut
+        if o.right { harmless += 1 }
+        if o.why is .Some(.Bank(.Mismatch)) { rows += 1 }
+        if o.why is .Some(.Launch(.NotWritten(_))) { others += 1 }
+    }
+    assert rows == 2 && others > 0 && rows + others + harmless == [x for x in whole.calls if x.what is .Store].len()
+}
+
+test "a Gather that went wrong leaves nothing to read" {
+    let (w, m) = small_model()?
+    defer decode.Weights.close(move w)
+    let c = m.plan.config
+    let code = new_book()?
+    let t = text_of(2, 95)
+    // Each launch is one EXEC and two questions for health, so the Gather is number 3.
+    for (ill, number) in [(Ill.Trap, 3u64), (.Word(200, 0x3f800000), 3), (.Word(700, 0x7f800000), 3), (.Lost, 3), (.Dies, 3), (.Dies, 4), (.Word(2, 0x3f800000), 6)] {
+        let o = second_token(w, c, code, t, .None, .Some((number, ill)))?
+        assert !o.right && o.shut
+        let named = match ill {
+            .Trap => o.why is .Some(.Launch(.Unwritten(.Project, 384))),
+            .Word(_, 0x7f800000) => o.why is .Some(.Launch(.NotFinite(.Project, 700))),
+            .Word(place, _) => o.why is .Some(.Invalid(.Mismatch(i))) && i == place,
+            .Lost => o.why is .Some(.Launch(.GivenUp(.Project))),
+            _ => o.why is .Some(.Launch(.Faulted(.Project))),
+        }
+        assert named
+    }
+}
+
+test "a row that changes on the card is noticed by the next launch that reads it" {
+    let (w, m) = small_model()?
+    defer decode.Weights.close(move w)
+    let desk = quick_desk()
+    defer drop_desk(move desk)
+    let book = std.sync.Mutex.new(new_book()?)
+    defer drop_book(move book)
+    provide { Reckoner(desk, book) } {
+        let state = with_tables(w, m.plan.config, .Some(80))?
+        defer drop_native(move state)
+        let t = text_of(2, 97)
+        let (home, start) = place_of(state, table(.Keys))
+        let ask = some_words(128, 3)
+        let _ = offload_from(state, .Some(table(.Keys)), .Dot, 5, 128, t.keys.view_of()[..5 * 128], ask, 0)?
+        // The lowest bit of an exponent in the third row. Two rows do not reach it, and go on.
+        desk.with { mut d => d.chips[0].objects[home.buffer.handle.to_u64() - 1].bytes[start + 4 * (2 * 128 + 9) + 2] ^= 0x80 }
+        let _ = offload_from(state, .Some(table(.Keys)), .Dot, 2, 128, t.keys.view_of()[..2 * 128], ask, 0)?
+        assert (try offload_from(state, .Some(table(.Keys)), .Dot, 6, 128, t.keys.view_of()[..6 * 128], ask, 0)) is .Err(decode.Fault.Lost)
+        let (why, lost) = state.with { mut n => (n.why, n.board.lost) }
+        assert why is .Some(.Invalid(.Mismatch(2))) && lost
+    }
+}
+
+test "a launch over rows that cannot be there is refused before the first call" {
+    let (w, m) = small_model()?
+    defer decode.Weights.close(move w)
+    let desk = quick_desk()
+    defer drop_desk(move desk)
+    let book = std.sync.Mutex.new(new_book()?)
+    defer drop_book(move book)
+    provide { Reckoner(desk, book) } {
+        let state = with_tables(w, m.plan.config, .Some(80))?
+        defer drop_native(move state)
+        let _ = offload_from(state, .Some(table(.Keys)), .Dot, 1, 128, some_words(128, 1), some_words(128, 2), 0)?
+        let before = count(desk)
+        // A table of 80 rows has 128 KiB, which is 256 rows. An answer has room for 2055 of them.
+        for (op, rows, width, b, number) in [
+            (fitq37.MathOp.Dot, 257u64, 128u64, some_words(128, 1), 9u32), (.Dot, 0, 128, some_words(128, 1), 9), (.Dot, 1, 0, some_words(128, 1), 9)
+            (.Dot, 1, 128, some_words(128, 1), 0), (.Dot, 1, 128, [], 9), (.Dot, 1, 128, Vec.filled(128, 0x7f800000), 9), (.Mix, 2, 128, some_words(1, 1), 9)
+            (.Gather, 4, 128, [0, 4], 9), (.Gather, 4, 128, Vec.filled(2056, 3), 9), (.Scale, 1, 128, some_words(128, 1), 9), (.Rank, 128, 1, some_words(128, 1), 9)
+        ] {
+            let refused = state.with { mut n =>
+                let slots = n.math_work.slots.clone()
+                slots[0] = n.math_work.kept[0].home
+                (try n.math_work.programs.run_kept(n.board.dies[0].card, slots, number, PATIENCE, op, rows, width, b)) is .Err(execute.Error.Request)
+            }
+            assert refused && count(desk) == before
+        }
+        finished(state)?
+    }
+}
+
+/// The published model as far as its cache goes, but with attention in so many layers.
+priv fn published(c: decode.Config, layers: u64) -> decode.Config {
+    let out = c.clone()
+    out.blocks = [decode.Block { mixer: if l < layers { .Attention } else { .Recurrent }, after: .Nothing } for l in 0u64..std.num.max(layers, 40)]
+    out.context = 17920
+    out.heads = 16
+    out.head = 256
+    out.index_heads = 4
+    out.index_head = 128
+    out.nearest = 2048
+    out
+}
+
+test "what the tables take" {
+    let (w, m) = small_model()?
+    defer decode.Weights.close(move w)
+    let c = published(m.plan.config, 8)
+    for (rows, bytes) in [(0u64, 0u64), (1, 2097152), (2048, 33554432), (2049, 45088768), (4096, 83886080), (8192, 167772160), (17920, 367001600), (std.u64.MAX, 367001600)] {
+        assert kept_bytes(c, rows) == bytes
+    }
+    for bytes in [0u64, 2097151, 2097152, 33554432, 33554433, 45088768, 100000000, 367001599, 367001600, 457179136] {
+        let rows = kept_rows(c, bytes)
+        assert kept_bytes(c, rows) <= bytes && (rows == c.context || kept_bytes(c, rows + 1) > bytes)
+    }
+    assert kept_rows(c, 457179136) == 17920
+}
+
+test "one launch reads a whole published table" {
+    let (w, m) = small_model()?
+    defer decode.Weights.close(move w)
+    let c = published(m.plan.config, 1)
+    let desk = quick_desk()
+    defer drop_desk(move desk)
+    let book = std.sync.Mutex.new(new_book()?)
+    defer drop_book(move book)
+    provide { Reckoner(desk, book) } {
+        let state = with_tables(w, c, .Some(17920))?
+        defer drop_native(move state)
+        let (home, start) = place_of(state, decode.Table { layer: 0, part: .Keys })
+        let rows = some_words(17920 * 256, 6)
+        let at: Vec<u32> = [(8 * i + 7).to_u32() for i in 0u64..2048]
+        let near = offload_from(state, .Some(decode.Table { layer: 0, part: .Keys }), .Gather, 17920, 256, rows, at, 0)?
+        let _ = offload_from(state, .Some(decode.Table { layer: 0, part: .Index }), .Dot, 17920, 128, rows.view_of()[..17920 * 128], some_words(128, 7), 0)?
+        let _ = offload_from(state, .Some(decode.Table { layer: 0, part: .PickedKeys }), .Dot, 2048, 256, near, some_words(256, 8), 0)?
+        let _ = offload_from(state, .Some(decode.Table { layer: 0, part: .PickedValues }), .Mix, 2048, 256, near, some_words(2048, 9), 0)?
+        assert [(r.op, r.rows, r.width) for r in launches(book)] == [(fitq37.MathOp.Gather, 17920u64, 256u64), (.Dot, 17920, 128), (.Dot, 2048, 256), (.Mix, 2048, 256)]
+        // Not more than 1 MiB goes through the host at once: 18 pieces of keys, the last one half, then 9 of the index.
+        let pieces = stores_to(book, [home.buffer.handle])
+        assert pieces.len() == 27 && start == 0 && pieces[17].from == 17 << 20 && pieces[17].bytes == 1 << 19
+        for p in pieces { assert p.bytes <= 1 << 20 }
+        finished(state)?
+    }
+}
+
+test "tables that cannot be made" {
+    let (w, m) = small_model()?
+    defer decode.Weights.close(move w)
+    let c = m.plan.config
+    for wrong in 0..3 {
+        let desk = quick_desk()
+        defer drop_desk(move desk)
+        let book = std.sync.Mutex.new(new_book()?)
+        defer drop_book(move book)
+        provide { Reckoner(desk, book) } {
+            let n = Native.new(w, false)?
+            let before = count(desk)
+            let got = match wrong {
+                // Memory that the CPU cannot reach. More than the bank may take. Once more.
+                0 => try keep_rows(mut n, c, 80, .Video)
+                1 => try keep_rows(mut n, published(c, 300), 17920, .System)
+                _ => {
+                    keep_rows(mut n, c, 80, .System)?
+                    before = count(desk)
+                    try keep_rows(mut n, c, 80, .System)
+                }
+            }
+            assert (if wrong == 1 { got is .Err(Stop.Bank(.Budget { .. })) } else { got is .Err(Stop.Invalid(.Shape)) })
+            assert n.board.lost && n.why.is_some() && count(desk) == before
+            assert (try n.recall(table(.Keys), .Dot, 1, 128, some_words(128, 1), some_words(128, 2))) is .Err(Stop.Lost)
+        }
+    }
+}

@@ -1,0 +1,237 @@
+/// The formats that `hwmon` doesn't know: PCIe error counters and registers, nouveau's memory health, the taint mask, a module's build
+/// ID and the way to a PCI device. Nothing here reads a file.
+///
+/// Checked against Linux 7.4-rc7. `memory_health` isn't in any kernel yet. README.md has its format.
+namespace supervisor
+
+/// A file that isn't in the form this program knows. Before the first lease that means its source can't be used.
+@derive(Eq, Show)
+pub struct Odd { pub what: str }
+
+// --- PCIe errors, drivers/pci/pcie/aer.c
+
+/// The counters of `aer_dev_correctable`, then those of the other two files, in the kernel's order. A counter that the kernel has no
+/// name for is only printed if it isn't zero, and is then a line too many.
+const CORRECTABLE: [str; 8] = ["RxErr", "BadTLP", "BadDLLP", "Rollover", "Timeout", "NonFatalErr", "CorrIntErr", "HeaderOF"]
+const UNCORRECTABLE: [str; 23] = [
+    "Undefined", "DLP", "SDES", "TLP", "FCP", "CmpltTO", "CmpltAbrt", "UnxCmplt", "RxOF", "MalfTLP", "ECRC", "UnsupReq", "ACSViol"
+    "UncorrIntErr", "BlockedTLP", "AtomicOpBlocked", "TLPBlockedErr", "PoisonTLPBlocked", "DMWrReqBlocked", "IDECheck", "MisIDETLP"
+    "PCRC_CHECK", "TLPXlatBlocked"
+]
+
+@derive(Copy, Eq, Show)
+pub enum Errors { Correctable, Nonfatal, Fatal }
+
+priv fn Errors.total(e: Errors) -> str {
+    match e {
+        .Correctable => "TOTAL_ERR_COR"
+        .Nonfatal => "TOTAL_ERR_NONFATAL"
+        .Fatal => "TOTAL_ERR_FATAL"
+    }
+}
+
+/// The first counter that isn't zero, as the kernel prints it. A file with a line more, less or in another place is odd.
+pub fn first_error(text: str, which: Errors) -> Option<str> fails { Odd } {
+    let names: Vec<str> = []
+    if which is .Correctable { for n in CORRECTABLE { names.push(n.clone()) } } else { for n in UNCORRECTABLE { names.push(n.clone()) } }
+    names.push(which.total())
+    let lines = full_lines(text)?
+    let found: Option<str> = .None
+    for i in 0..lines.len() {
+        if i >= names.len() { fail Odd { what: "'${shown(lines[i])}' after the last counter" } }
+        if !lines[i].starts_with("${names[i]} ") { fail Odd { what: "'${shown(lines[i])}' in the place of ${names[i]}" } }
+        let count = decimal(lines[i][names[i].len() + 1..])?
+        if count > 0 && found is .None { found = .Some(lines[i].clone()) }
+    }
+    if lines.len() < names.len() { fail Odd { what: "ends before ${names[lines.len()]}" } }
+    found
+}
+
+/// The lines of a text that ends with a newline.
+priv fn full_lines(text: str) -> Vec<str> fails { Odd } {
+    let lines = text.split("\n")
+    if lines.len() < 2 || lines[lines.len() - 1] != "" { fail Odd { what: "it is empty or cut off" } }
+    lines.slice(0, lines.len() - 1)
+}
+
+/// `"%llu"`: no sign, no space, no leading zero.
+priv fn decimal(text: str) -> u64 fails { Odd } {
+    let digits = text.len() > 0 && (text.byte(0) != '0' || text.len() == 1)
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { digits = false } }
+    if !digits { fail Odd { what: "'${shown(text)}' is no plain number" } }
+    std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => fail Odd { what: "'${shown(text)}' is no 64-bit number" } }
+}
+
+/// A file with one number.
+pub fn one_number(text: str) -> u64 fails { Odd } {
+    let lines = full_lines(text)?
+    if lines.len() != 1 { fail Odd { what: "${lines.len()} lines instead of one" } }
+    decimal(lines[0])?
+}
+
+/// For a message: printable, and short enough that a few of them fit into what the guard keeps of ours.
+pub fn shown(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..std.num.min(text.len(), SHOWN) { b.push_byte(if text.byte(i) >= ' ' && text.byte(i) < 127 { text.byte(i) } else { '?' }) }
+    if text.len() > SHOWN { b.push_str("...") }
+    b.to_str() ?? "?"
+}
+
+const SHOWN: u64 = 200
+
+// --- A device's own registers of PCIe errors, include/uapi/linux/pci_regs.h
+
+/// Where the list of extended capabilities begins in a device's configuration space.
+const CAPABILITIES: u32 = 256
+/// Each takes at least 8 of the 4096 bytes. A longer list goes in circles.
+const CAPABILITIES_MOST: u64 = 480
+/// The number of the capability for errors. Its last register of errors ends after so many bytes.
+const ERRORS: u32 = 1
+const ERRORS_BYTES: u32 = 20
+
+/// The number of an extended capability, and where the next one is. That is 0 after the last.
+pub fn parse_capability(head: [u8]) -> (u32, u32) fails { Odd } {
+    if head.len() != 4 { fail Odd { what: "its registers of PCIe errors can't be read without more rights" } }
+    let h = std.bytes.load_u32_le(head, 0)
+    (h & 0xffff, h >> 20 & 0xffc)
+}
+
+/// The errors that are in a device's registers now. A device notes every error there, also one that is masked or that it was never told
+/// to report.
+pub fn parse_errors(capability: [u8]) -> Option<str> fails { Odd } {
+    if capability.len() != ERRORS_BYTES.to_u64() || std.bytes.load_u32_le(capability, 0) & 0xffff != ERRORS { fail Odd { what: "its registers of PCIe errors are gone" } }
+    let uncorrectable = std.bytes.load_u32_le(capability, 4)
+    let correctable = std.bytes.load_u32_le(capability, 16)
+    if uncorrectable == 0 && correctable == 0 { return .None }
+    let b = std.bytes.Bytes.new()
+    b.push_str("PCIe errors in its registers, uncorrectable ")
+    b.push_hex(uncorrectable.to_u64(), 8, .Lower)
+    b.push_str(" and correctable ")
+    b.push_hex(correctable.to_u64(), 8, .Lower)
+    .Some(b.to_str() ?? "PCIe errors in its registers")
+}
+
+// --- Memory, a proposed attribute of nouveau
+
+/// When the numbers were read off the card.
+@derive(Copy, Eq, Show)
+pub enum Sampled {
+    /// CLOCK_MONOTONIC right before the first one was read.
+    At { ns: u64 }
+    /// `now`, only for a synthetic tree. Nobody writes such a file again ten times a second.
+    Now
+}
+
+/// When it was, if that lies between the question and the answer.
+pub fn Sampled.within(s: Sampled, asked_ns: u64, answered_ns: u64, synthetic: bool) -> Option<u64> {
+    match s {
+        .At { ns } => if asked_ns <= ns && ns <= answered_ns { .Some(ns) } else { .None }
+        .Now => if synthetic { .Some(asked_ns) } else { .None }
+    }
+}
+
+@derive(Eq, Show)
+pub struct Health {
+    pub sampled: Sampled
+    pub counts: hwmon.EccCounts
+    /// Pages that the allocator of video memory keeps to itself.
+    pub excluded: u64
+}
+
+const HEALTH: [str; 11] = [
+    "abi", "sampled_ns", "ecc_enabled", "volatile_corrected", "volatile_uncorrected", "lifetime_dram_corrected", "lifetime_dram_uncorrected"
+    "retired_single_bit", "retired_double_bit", "retired_pending", "retired_excluded"
+]
+
+pub fn parse_health(text: str) -> Health fails { Odd } {
+    let lines = full_lines(text)?
+    if lines.len() != HEALTH.len() { fail Odd { what: "${lines.len()} lines instead of ${HEALTH.len()}" } }
+    let values: Vec<u64> = []
+    let sampled = Sampled.Now
+    for i in 0..lines.len() {
+        let name = HEALTH[i].clone()
+        if !lines[i].starts_with("$name ") { fail Odd { what: "'${shown(lines[i])}' in the place of $name" } }
+        let value: str = lines[i][name.len() + 1..].clone()
+        if name == "sampled_ns" && value == "now" {
+            values.push(0)
+        } else {
+            values.push(decimal(value)?)
+            if name == "sampled_ns" { sampled = .At(values[i]) }
+        }
+    }
+    if values[0] != 1 { fail Odd { what: "its abi is ${values[0]}, and this program knows 1" } }
+    if values[2] != 1 { fail Odd { what: "ecc_enabled is ${values[2]}, so nobody counts memory errors" } }
+    Health {
+        sampled
+        counts: hwmon.EccCounts {
+            volatile_corrected: .Some(values[3]), volatile_uncorrected: .Some(values[4])
+            lifetime_dram_corrected: .Some(values[5]), lifetime_dram_uncorrected: .Some(values[6])
+            retired_single_bit: .Some(values[7]), retired_double_bit: .Some(values[8]), retired_pending: .Some(values[9])
+        }
+        excluded: values[10]
+    }
+}
+
+/// Retired pages that a program could still be given. PATCH_SPEC section 7 rules out using any.
+pub fn retired_in_use(h: Health) -> Option<str> {
+    let single = h.counts.retired_single_bit ?? 0
+    let double = h.counts.retired_double_bit ?? 0
+    if std.u64.MAX - single < double || single + double != h.excluded {
+        return .Some("$single + $double pages are retired and nouveau keeps ${h.excluded} out of use")
+    }
+    .None
+}
+
+// --- /proc/sys/kernel/tainted, include/linux/panic.h
+
+/// Marks that say something has gone wrong since the machine started, and how the kernel names them.
+const TAINTS: [(u64, str); 5] = [(4, "a machine check"), (5, "a bad page"), (7, "an oops"), (9, "a warning"), (14, "a soft lockup")]
+
+pub fn worst_taint(mask: u64) -> Option<str> {
+    for (bit, name) in TAINTS { if (mask >> bit) & 1 == 1 { return .Some(name.clone()) } }
+    .None
+}
+
+// --- /sys/module/nouveau/notes/.note.gnu.build-id
+
+/// An ELF note: a name of 4 bytes, a text of 20, type 3, `GNU`.
+const NOTE_HEAD: [u8; 16] = b"\x04\x00\x00\x00\x14\x00\x00\x00\x03\x00\x00\x00GNU\x00"
+
+/// The SHA-1 in such a note, as 40 hex digits.
+pub fn parse_build_id(note: [u8]) -> str fails { Odd } {
+    if note.len() != 36 || std.enc.hex_str(note[..16]) != std.enc.hex_str(NOTE_HEAD) { fail Odd { what: "it has no SHA-1" } }
+    std.enc.hex_str(note[16..])
+}
+
+// --- The way from a root port to a device
+
+/// The folders below `/sys/devices`, from a link such as `../../../devices/pci0000:80/0000:80:02.0/0000:81:00.0/0000:82:08.0/0000:83:00.0`.
+pub fn way_to(address: str, link: str) -> Vec<str> fails { Odd } {
+    let parts = link.split("/")
+    let way = if link.starts_with("../../../devices/") { parts.slice(4, parts.len()) } else { [] }
+    let good = way.len() >= 2 && way[way.len() - 1] == address && way[0].len() == 10 && way[0].starts_with("pci") && is_domain_bus(way[0][3..])
+    for i in 1..way.len() { if !is_address(way[i]) { good = false } }
+    if !good { fail Odd { what: "it leads to '${shown(link)}'" } }
+    way
+}
+
+/// How many folders both ways share. After those come two ports of one switch, and a die behind each.
+pub fn shared_way(a: [str], b: [str]) -> u64 fails { Odd } {
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a[same] == b[same] { same += 1 }
+    // The host bridge, a root port and the upper port of the switch at least.
+    if same < 3 || a.len() != same + 2 || b.len() != same + 2 { fail Odd { what: "the dies aren't behind two ports of one switch" } }
+    same
+}
+
+/// Such as `0000:83:00.0`. 32 devices on a bus, 8 functions in each.
+pub fn is_address(s: str) -> bool {
+    s.len() == 12 && is_domain_bus(s[..7]) && s.byte(7) == ':' && lower_hex(s[8..10]) && s.byte(8) <= '1' && s.byte(10) == '.' && s.byte(11) >= '0' && s.byte(11) <= '7'
+}
+
+priv fn is_domain_bus(s: str) -> bool { s.len() == 7 && lower_hex(s[..4]) && s.byte(4) == ':' && lower_hex(s[5..]) }
+
+pub fn lower_hex(s: str) -> bool {
+    for i in 0..s.len() { if !((s.byte(i) >= '0' && s.byte(i) <= '9') || (s.byte(i) >= 'a' && s.byte(i) <= 'f')) { return false } }
+    s.len() > 0
+}

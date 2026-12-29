@@ -1,0 +1,408 @@
+namespace decode
+
+// Whole sessions on the small model of fixture.blood: what tokens do, and what a step that fails must not do.
+
+priv fn small() -> (Weights, Model) fails { Unusable } {
+    Fixture.make(7, [12, 14, 16, 20, 32, 36, 40, 44, 48])?.load()?
+}
+
+/// Bit for bit, with everything that a session has.
+priv fn same(a: Session, b: Session) -> bool {
+    if a.cache.past != b.cache.past || a.cache.clears != b.cache.clears { return false }
+    if bits(a.scores) != bits(b.scores) || a.random.words != b.random.words || a.random.at != b.random.at { return false }
+    same_rows(a.cache, b.cache)
+}
+
+priv fn same_rows(a: Cache, b: Cache) -> bool {
+    if a.layers.len() != b.layers.len() { return false }
+    for l in 0..a.layers.len() {
+        if bits(a.layers[l].state) != bits(b.layers[l].state) || bits(a.layers[l].filter) != bits(b.layers[l].filter) { return false }
+        if bits(a.layers[l].keys) != bits(b.layers[l].keys) || bits(a.layers[l].values) != bits(b.layers[l].values) { return false }
+        if bits(a.layers[l].index) != bits(b.layers[l].index) { return false }
+    }
+    true
+}
+
+priv fn all_finite(s: Session) -> bool {
+    for h in s.cache.layers {
+        if !finite(h.state) || !finite(h.filter) || !finite(h.keys) || !finite(h.values) || !finite(h.index) { return false }
+    }
+    finite(s.scores)
+}
+
+/// What is wrong with one answer of a projector.
+@derive(Copy, Eq, std.Show)
+priv enum Wrong { Refused, Lost, Fewer, More, Shorter, Longer, NotANumber, Infinite, Huge }
+
+priv struct Trouble {
+    /// Stages so far, and the one that goes wrong.
+    count: u64
+    at: u64
+    wrong: Wrong
+    /// The right answers of the stages so far. The same step again gets them from here.
+    kept: Vec<Vec<Vec<f32>>>
+    fast: bool
+}
+
+/// Not a projection, but fast: each output takes two inputs, which ones depends on the row and the matrix. Enough for
+/// tests of what a session does with its tokens.
+priv fn quick(w: Weights, stage: Stage) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for c in stage.calls {
+        let x = stage.inputs[c.input].view_of()
+        let n = x.len()
+        let rows = w.index.tensors[c.matrix].rows
+        out.push([0.7 * x[(7 * r + c.matrix) % n] - 0.6 * x[(3 * r + 5 * c.matrix + 1) % n] for r in 0..rows])
+    }
+    out
+}
+
+layer Projector.Quick(w: view Weights): Projector {
+    fn run(stage: Stage) -> Vec<Vec<f32>> fails { Fault } { quick(w, stage) }
+    fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { Fault } { math_ref(op, rows, width, a, b, k)? }
+}
+
+/// A projector with trouble.
+layer Projector.Troubled(w: view Weights, trouble: view std.sync.Mutex<Trouble>): Projector {
+    fn run(stage: Stage) -> Vec<Vec<f32>> fails { Fault } {
+        let (known, now, fast) = trouble.with { mut t =>
+            let wrong: Option<Wrong> = if t.count == t.at { .Some(t.wrong) } else { .None }
+            t.count += 1
+            (t.kept.get_cloned(t.count - 1), wrong, t.fast)
+        }
+        let out: Vec<Vec<f32>> = []
+        if known is .Some(y) { out = y.clone() } else {
+            out = if fast { quick(w, stage) } else { scalar(w, stage)? }
+            trouble.with { mut t => t.kept.push(out.clone()) }
+        }
+        let .Some(wrong) = now else { return out }
+        let last = out.len() - 1
+        match wrong {
+            .Refused => fail .Refused,
+            .Lost => fail .Lost,
+            .Fewer => { let _ = out.pop() ?? [] },
+            .More => out.push([0.0]),
+            .Shorter => { let _ = out[last].pop() ?? 0.0 },
+            .Longer => out[last].push(0.0),
+            .NotANumber => { out[last][3] = std.f32.NAN },
+            .Infinite => { out[last][3] = std.f32.INFINITY },
+            // Each is a number that a projector may give. What the host makes of them need not be one.
+            .Huge => { for v in mut out[0] { v = 3.0e38 } },
+        }
+        out
+    }
+    fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { Fault } { math_ref(op, rows, width, a, b, k)? }
+}
+
+priv fn trouble(at: u64, wrong: Wrong, fast: bool) -> std.sync.Mutex<Trouble> {
+    std.sync.Mutex.new(Trouble { count: 0, at, wrong, kept: [], fast })
+}
+
+/// Stages that were asked for.
+priv fn asked(move t: std.sync.Mutex<Trouble>) -> u64 { std.sync.Mutex.into_inner(move t).count }
+
+priv fn drop_trouble(move t: std.sync.Mutex<Trouble>) { let _ = asked(move t) }
+
+priv const NEVER: u64 = 1 << 40
+
+priv fn failed<T>(r: Result<T, Error>, e: Error) -> bool { if r is .Err(got) { got == e } else { false } }
+
+/// Layer and stage of every stage of a step, in order.
+priv const STAGES: [(u64, u64); 17] = [
+    (0, 1), (0, 3), (0, 4), (0, 5), (1, 1), (1, 3), (2, 1), (2, 2), (2, 3), (2, 4), (2, 5), (3, 1), (3, 2), (3, 3), (3, 4), (3, 5), (4, 0),
+]
+
+/// Enough of them for attention to pick positions.
+priv const START: [u32; 8] = [5, 9, 200, 7, 7, 31, 99, 250]
+
+/// The best token after each of these, and its score, from check-decode/oracle.py. It computes the same network from
+/// its definition with FP64 numbers and shares no code with this package.
+priv const TEXT: [u32; 13] = [5, 9, 200, 7, 7, 31, 99, 250, 0, 128, 1, 2, 3]
+priv const BEST: [u32; 13] = [204, 9, 241, 78, 200, 148, 73, 236, 65, 81, 121, 34, 9]
+priv const BEST_SCORE: [f32; 13] = [7.03395, 6.18083, 5.12959, 6.38719, 5.84909, 8.04112, 8.76472, 7.56208, 6.28565, 6.95541, 5.8539, 6.45441, 9.331]
+
+test "each token changes what follows, as the oracle says" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    provide { Projector.Scalar(w) } {
+        let s = Session.new(m, 0)
+        for i in 0..TEXT.len() {
+            s.feed(m, w, [TEXT[i]], true)?
+            assert best(s.scores, 1)[0] == BEST[i]
+            assert std.f32.abs(s.scores[BEST[i].to_u64()] - BEST_SCORE[i]) < 0.0001
+            assert s.cache.past == i + 1
+        }
+    }
+}
+
+test "tokens in one run or one by one, the same bits" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    provide { Projector.Quick(w) } {
+        let single = Session.new(m, 0)
+        for t in START { single.feed(m, w, [t], true)? }
+        let run = Session.new(m, 0)
+        run.feed(m, w, START, true)?
+        assert same(single, run)
+        let parts = Session.new(m, 0)
+        parts.feed(m, w, START[0..3], false)?
+        assert parts.scores.is_empty()
+        parts.feed(m, w, START[3..], true)?
+        assert same(single, parts)
+    }
+}
+
+test "scores are those of the last token or none" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    provide { Projector.Quick(w) } {
+        let s = Session.new(m, 0)
+        s.feed(m, w, START, true)?
+        assert s.scores.len() == 256
+        s.feed(m, w, [1], false)?
+        assert s.scores.is_empty() && failed(try s.next(m, w, Choice {}), .Scores)
+        s.feed(m, w, [2], true)?
+        s.start(m, w, [1], false)?
+        assert s.scores.is_empty() && failed(try s.next(m, w, Choice {}), .Scores)
+    }
+}
+
+test "a stage takes all tokens of a group, and a long run takes groups" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let long: Vec<u32> = [(i * 37 + 5).to_u32() % 256 for i in 0..(GROUP + 6)]
+    for (n, stages) in [(1u64, 17u64), (5, 17), (GROUP + 6, 33)] {
+        let t = trouble(NEVER, .Lost, true)
+        let s = Session.new(m, 0)
+        let got = provide { Projector.Troubled(w, t) } { try s.feed(m, w, long[0..n], true) }
+        assert asked(move t) == stages
+        assert got is .Ok(_)
+        if n < GROUP { continue }
+        let single = Session.new(m, 0)
+        provide { Projector.Quick(w) } { for x in long { single.feed(m, w, [x], true)? } }
+        assert same(single, s)
+    }
+}
+
+test "a step that fails in any stage changes nothing" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let how = Choice { temperature: 1.0 }
+    let s = Session.new(m, 11)
+    provide { Projector.Scalar(w) } { s.feed(m, w, START, true)? }
+    let before = s.clone()
+    let t = trouble(0, .Refused, false)
+    defer drop_trouble(move t)
+    for at in 0..STAGES.len() {
+        let (layer, stage) = STAGES[at]
+        for wrong in [Wrong.Refused, .Lost, .Fewer, .More, .Shorter, .Longer, .NotANumber, .Infinite] {
+            t.with { mut now =>
+                now.count = 0
+                now.at = at
+                now.wrong = wrong
+            }
+            let got = provide { Projector.Troubled(w, t) } { try s.next(m, w, how) }
+            assert t.with { mut now => now.count } == at + 1
+            let .Err(e) = got else { assert false; continue }
+            let expected = match wrong {
+                .Refused => Error.Projection { layer, stage, fault: .Refused },
+                .Lost => Error.Projection { layer, stage, fault: .Lost },
+                _ => Error.Answer { layer, stage },
+            }
+            assert e == expected
+            assert same(s, before)
+        }
+    }
+    // The same session goes on as if nothing had happened.
+    provide { Projector.Scalar(w) } {
+        let other = before.clone()
+        for _ in 0..3 { assert s.next(m, w, how)? == other.next(m, w, how)? }
+        assert same(s, other)
+        assert !same(s, before)
+    }
+}
+
+test "huge numbers from a projector end in an error or in numbers" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let before = Session.new(m, 11)
+    provide { Projector.Scalar(w) } { before.feed(m, w, START, true)? }
+    let failed: u64 = 0
+    let t = trouble(0, .Huge, false)
+    defer drop_trouble(move t)
+    for at in 0..STAGES.len() {
+        let s = before.clone()
+        t.with { mut now =>
+            now.count = 0
+            now.at = at
+            // What came after the huge numbers was another step.
+            now.kept.truncate(at)
+        }
+        let got = provide { Projector.Troubled(w, t) } { try s.next(m, w, Choice {}) }
+        if got is .Err(_) {
+            failed += 1
+            assert same(s, before)
+        } else {
+            assert all_finite(s)
+        }
+    }
+    assert failed > 0
+}
+
+test "a run that fails in its second group keeps nothing of the first" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let long: Vec<u32> = [(i * 37 + 5).to_u32() % 256 for i in 0..(GROUP + 2)]
+    let s = Session.new(m, 0)
+    provide { Projector.Quick(w) } { s.feed(m, w, [1, 2], true)? }
+    let before = s.clone()
+    let t = trouble(20, .Lost, true)
+    let got = provide { Projector.Troubled(w, t) } { try s.feed(m, w, long, true) }
+    assert asked(move t) == 21
+    assert failed(got, .Projection { layer: 1, stage: 1, fault: .Lost })
+    assert same(s, before)
+}
+
+test "a start that fails leaves the old conversation" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let s = Session.new(m, 0)
+    provide { Projector.Quick(w) } { s.feed(m, w, START, true)? }
+    let before = s.clone()
+    for at in [0u64, 9, 16] {
+        let t = trouble(at, .Lost, true)
+        let got = provide { Projector.Troubled(w, t) } { try s.start(m, w, [1, 2, 3], true) }
+        assert asked(move t) == at + 1
+        assert got is .Err(.Projection { .. })
+        assert same(s, before)
+    }
+}
+
+test "clear and start forget everything" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    provide { Projector.Quick(w) } {
+        let fresh = Session.new(m, 0)
+        fresh.feed(m, w, [1, 2, 3], true)?
+        let s = Session.new(m, 0)
+        s.feed(m, w, START, true)?
+        s.clear()
+        assert s.cache.past == 0 && s.cache.clears == 1 && s.scores.is_empty()
+        assert failed(try s.next(m, w, Choice {}), .Scores)
+        s.feed(m, w, [1, 2, 3], true)?
+        assert same_rows(s.cache, fresh.cache) && bits(s.scores) == bits(fresh.scores)
+        s.feed(m, w, START, false)?
+        s.start(m, w, [1, 2, 3], true)?
+        assert same_rows(s.cache, fresh.cache) && bits(s.scores) == bits(fresh.scores)
+        assert s.cache.clears == 2
+    }
+}
+
+test "tokens that cannot be fed change nothing" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    provide { Projector.Quick(w) } {
+        let s = Session.new(m, 3)
+        s.feed(m, w, START, true)?
+        let before = s.clone()
+        let wrong: Vec<Vec<u32>> = [[], [256], [1, 2, 256], [4294967295]]
+        for ids in wrong {
+            assert failed(try s.feed(m, w, ids, true), .Token)
+            assert failed(try s.start(m, w, ids, true), .Token)
+        }
+        for how in [Choice { temperature: 0.0 - 1.0 }, Choice { temperature: std.f64.NAN }, Choice { top_p: 0.0 }, Choice { top_p: 1.5 }] {
+            assert failed(try s.next(m, w, how), .Scores)
+        }
+        assert same(s, before)
+    }
+}
+
+test "a full context takes no token more" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let room = m.plan.config.context
+    assert room == 80
+    let long: Vec<u32> = [(i * 11 + 3).to_u32() % 256 for i in 0..(room + 1)]
+    provide { Projector.Quick(w) } {
+        let s = Session.new(m, 3)
+        assert failed(try s.feed(m, w, long, true), .Context)
+        assert s.cache.past == 0
+        s.feed(m, w, long[0..(room - 1)], true)?
+        let before = s.clone()
+        assert failed(try s.feed(m, w, [1, 2], true), .Context)
+        assert same(s, before)
+        assert s.next(m, w, Choice { temperature: 1.0 })? is .Some(_)
+        assert s.cache.past == room
+        let full = s.clone()
+        assert failed(try s.next(m, w, Choice { temperature: 1.0 }), .Context)
+        assert same(s, full)
+    }
+}
+
+test "the stop token ends the text and is not in the cache" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    provide { Projector.Scalar(w) } {
+        let s = Session.new(m, 3)
+        s.feed(m, w, START, true)?
+        let before = s.clone()
+        let first = best(s.scores, 1)[0]
+        assert s.next(m, w, Choice { stop: .Some(first) })? == Option<u32>.None
+        assert same(s, before)
+        assert s.next(m, w, Choice { stop: .Some(first + 1) })? == Option<u32>.Some(first)
+        assert s.cache.past == START.len() + 1
+    }
+}
+
+test "an embedding that is not a number stops the step" {
+    let f = Fixture.make(7, [16])?
+    // The embedding is the first tensor of file 4, FP16 with eight bits of exponent, 128 numbers a token.
+    f.files[4][2 * (3 * 128 + 7)] = 0xc0
+    f.files[4][2 * (3 * 128 + 7) + 1] = 0x7f
+    let (w, m) = f.load()?
+    defer Weights.close(move w)
+    provide { Projector.Quick(w) } {
+        let s = Session.new(m, 0)
+        s.feed(m, w, [1, 2], true)?
+        let before = s.clone()
+        assert failed(try s.feed(m, w, [4, 3], true), .Numbers { layer: 0 })
+        assert same(s, before)
+        s.feed(m, w, [4, 5], true)?
+    }
+}
+
+test "an index that is not a number stops the step" {
+    // FP16. A product of query and key below 0 counts as 0, and a NaN must not pass for one.
+    for name in ["indexer_wq_b", "indexer_weights_proj", "indexer_wk"] {
+        let f = Fixture.make(7, [16])?
+        let index = Index.parse(f.index)?
+        let at = index.tensors[index.places.get("layers.2.mixer.$name.weight")?].data % PLACE
+        f.files[4][at] = 0
+        f.files[4][at + 1] = 0x7e
+        let (w, m) = f.load()?
+        defer Weights.close(move w)
+        provide { Projector.Quick(w) } {
+            let s = Session.new(m, 0)
+            // Six positions only need the keys of the index.
+            let first = try s.feed(m, w, START[0..6], true)
+            assert failed(first, .Numbers { layer: 2 }) == (name == "indexer_wk")
+            let before = s.clone()
+            assert failed(try s.feed(m, w, [START[6]], true), .Numbers { layer: 2 })
+            assert same(s, before)
+        }
+    }
+}
+
+test "the CPU projector refuses what it cannot run" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let p = m.plan
+    let x: Vec<f32> = Vec.filled(128, 1.0)
+    let short: Vec<f32> = Vec.filled(127, 1.0)
+    assert scalar(w, Stage { inputs: [x.clone()], calls: [] })?.is_empty()
+    for (matrix, input) in [(w.index.tensors.len(), 0u64), (p.head, 2), (p.head, 1), (p.embedding, 0)] {
+        let stage = Stage { inputs: [x.clone(), short.clone()], calls: [Call { matrix: p.head, input: 0 }, Call { matrix, input }] }
+        let got = try scalar(w, stage)
+        assert got is .Err(.Refused)
+    }
+}

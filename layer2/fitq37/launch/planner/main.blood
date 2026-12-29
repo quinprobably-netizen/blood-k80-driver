@@ -1,0 +1,117 @@
+namespace planner
+
+// Offline planning for one token, or for two in one pair of launches. Addresses
+// are values supplied by the caller. No device operations. The two kernels
+// share the scratch span.
+priv const LIMIT: u64 = 1 << 40
+
+priv fn validate(spans: [dispatch.Span], sizes: [u64]) fails { dispatch.Refused } {
+    for i in 0..spans.len() {
+        let s = spans[i]
+        if i == 4 && s.base == 0 && s.bytes == 0 { continue } // No mask.
+        let align: u64 = if i >= 8 {
+            if (i - 8) % 3 == 0 { 0x20000 } else { 256 }
+        } else if i == 2 || i == 3 || i == 4 { 4 } else { 16 }
+        if s.base % align != 0 { fail .Misaligned }
+        if s.base < 1 << 32 || s.base >= LIMIT || s.bytes > LIMIT - s.base || s.bytes < sizes[i] { fail .OutOfRange }
+        // No two roles may even share a virtual page. Distinct physical
+        // backing and lifetime must still be checked by the allocator.
+        for j in 0..i {
+            let p = spans[j]
+            if p.bytes == 0 { continue }
+            if p.base / 4096 <= (s.base + s.bytes - 1) / 4096 && s.base / 4096 <= (p.base + p.bytes - 1) / 4096 {
+                fail .Overlap
+            }
+        }
+    }
+}
+
+/// One 256-byte QMD, 512-byte constant bank and the six compute methods.
+priv fn append_launch(mut out: std.bytes.Bytes, p: Program, grid: u64, bank: std.bytes.Bytes,
+                      bank_at: u64, qmd_at: u64) fails { dispatch.Refused } {
+    let fields = dispatch.describe(dispatch.Launch {
+        program: 0, code: p.code.len(), registers: p.registers
+        block: [32, 1, 1], grid: [grid, 1, 1], shared: 0, local: 0, barriers: 0
+        banks: [dispatch.Bank { slot: 0, at: bank_at, bytes: 512 }]
+    })?
+    for word in dispatch.pack(fields.view_of())? { out.push_u32_le(word) }
+    out.push_bytes(bank.view_of())
+    for word in dispatch.launch_words(qmd_at)? { out.push_u32_le(word) }
+}
+
+/// Bytes in the eight data bindings for one token, including a mask when requested.
+/// Keep admission, GEM allocation and the command builder on the same ABI.
+/// Two tokens need twice the last three: x, y and scratch have a vector for each,
+/// the second right behind the first.
+pub fn layout(name: str, rows: u64, inputs: u64, masked: bool) -> [u64; 8] fails { dispatch.Refused } {
+    if rows == 0 || rows > fitq37.MOST_ROWS || rows % 128 != 0 ||
+       inputs == 0 || inputs > fitq37.MOST_INPUTS || inputs % 128 != 0 { fail dispatch.Refused.Unsupported }
+    let k = fitq37.kernel("fitq_project_$name") catch { _ => fail .Unsupported }
+    let .Project(code) = k else { fail .Unsupported }
+    [rows / 16 * (inputs / 16) * fitq37.tile_bytes(code), rows * 4, inputs / 8, rows / 8,
+     if masked { rows } else { 0 }, inputs * 4, rows * 4, (inputs + 128) * 4]
+}
+
+/// The two launches of one projection for one token, from programs compiled for this call alone.
+pub fn pair(name: str, request: [u8]) -> std.bytes.Bytes fails { dispatch.Refused } {
+    let codes = Codes.new()
+    pair_cached(mut codes, name, 1, request) catch { NoProgram.Compiler(_) | NoProgram.Damaged(_) => fail dispatch.Refused.Unsupported, _ => ? }
+}
+
+/// The same bytes and refusals, from programs that `codes` keeps. They are looked up after the sizes have been checked, so a
+/// request with a wrong size compiles nothing. With 2 for `vectors` it is the two launches for two tokens. The request still
+/// has the rows and inputs of one, and the same grids do. `order` selects `.Card` (default) or `.Compat`.
+pub fn pair_cached(mut codes: Codes, name: str, vectors: u64, request: [u8], order: fitq37.Order = .Card) -> std.bytes.Bytes fails { dispatch.Refused, NoProgram } {
+    if request.len() != 8 + 14 * 16 { fail dispatch.Refused.WrongLength }
+    let rows = std.bytes.load_u32_le(request, 0).to_u64()
+    let inputs = std.bytes.load_u32_le(request, 4).to_u64()
+    let sizes = layout(name, rows, inputs, true)?
+    let k = fitq37.kernel("fitq_project_$name") catch { _ => fail .Unsupported }
+    let first = place(mut codes, .Input, vectors, order)?
+    let second = place(mut codes, k, vectors, order)?
+    let rotate = codes.kept[first]
+    let project = codes.kept[second]
+    for i in 5..8 { sizes[i] *= vectors }
+    let spans = [dispatch.Span {
+        base: std.bytes.load_u64_le(request, 8 + i * 16)
+        bytes: std.bytes.load_u64_le(request, 16 + i * 16)
+    } for i in 0u64..14]
+    // Streams, scales, input and output signs, optional mask, x, y,
+    // scratch including space for sums, then code/bank/QMD twice.
+    validate(spans.view_of(), [
+        sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5], sizes[6], sizes[7],
+        rotate.code.len() + 256, 512, 256,
+        project.code.len() + 256, 512, 256,
+    ])?
+    let bank = std.bytes.Bytes.zeroed(512)
+    bank.put_u32_le(0x28, 32)
+    bank.put_u32_le(0x2c, 1)
+    for i in 0u64..8 { bank.put_u64_le(0x140 + i * 8, spans[i].base) }
+    bank.put_u32_le(0x180, rows.to_u32())
+    bank.put_u32_le(0x184, inputs.to_u32())
+    // Programs for two vectors end without a store if this is missing. The others never read it.
+    if vectors == 2 { bank.put_u32_le(0x18c, 2) }
+    let out = std.bytes.Bytes.new()
+    append_launch(mut out, rotate, inputs / 128, bank, spans[9].base, spans[10].base)?
+    append_launch(mut out, project, rows / 128, bank, spans[12].base, spans[13].base)?
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        try {
+            let request = std.sys.Stdio.read_all_bytes(4096)?
+            let result = pair(args[0], request.view_of())?
+            std.sys.Stdio.write_out(result.view_of())?
+        } catch {
+            std.sys.IoError { .. } => return 1,
+            e => {
+                std.sys.Stdio.eprintln("fitq37-plan: refused, $e")
+                return 2
+            },
+        }
+        0
+    }
+}

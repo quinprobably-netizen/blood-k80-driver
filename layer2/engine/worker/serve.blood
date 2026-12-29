@@ -1,0 +1,82 @@
+namespace drm_ffi
+
+priv extern service Guard {
+    fn start() -> i32 = "k80_drm_guard_start"
+    fn check() -> i32 = "k80_drm_guard_check"
+}
+
+// The Linux guard returns a positive errno. Keep the number even when
+// startup failed for a reason that this version of the worker doesn't know.
+priv fn guard_refusal(when: str, code: i32) -> u8 needs { std.sys.Stdio } {
+    let reason = match code {
+        89 => "NANO_GUARD_BOARD must name two distinct PCI addresses for the real worker and be unset for the simulator"
+        126 => "missing or invalid NANO_GUARD_FD"
+        127 => "supervisor lease expired"
+        128 => "supervisor lease revoked"
+        129 => "invalid supervisor lease"
+        _ => "supervisor check failed"
+    }
+    refused("$when: $reason (errno $code)")
+}
+
+// No token/session state crosses a process boundary. The adapter must discard
+// an incomplete line and any worker that fails to report a clean exit.
+priv fn dialogue(w: decode.Weights, m: decode.Model) -> bool
+    needs { Guard, decode.Projector, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, decode.Error } {
+    let s = decode.Session.new(m, 0)
+    if Guard.check() != 0 { return false }
+    std.sys.Stdio.write_out("READY native ${w.index.tensors.len()}\n")?
+    let input = std.bytes.Bytes.new()
+    // Space for a full prompt of decimal u32s. Never buffer an unbounded line.
+    let limit = 32 + 11 * decode.MOST_CONTEXT
+    loop {
+        let end = std.slice.find_index(input.view_of(), { byte => byte == '\n' })
+        let .Some(n) = end else {
+            if input.len() > limit { return false }
+            if std.sys.Stdio.read_in(mut input)? == 0 { return input.len() == 0 }
+            continue
+        }
+        if n > limit || Guard.check() != 0 { return false }
+        let line = std.text.from_utf8_slice(input.view_of()[..n]) catch { std.Malformed { .. } => return false }
+        input.consume(n + 1)
+        if line == "QUIT" { return true }
+        let words = [word.clone() for word in line.split(" ") if !word.is_empty()]
+        let answer = decode.operation(mut s, m, w, words, false)?
+        if Guard.check() != 0 { return false }
+        std.sys.Stdio.write_out("$answer\n")?
+    }
+}
+
+priv fn serve(config: str, index: str, root: str, options: ModelOptions) -> u8
+    needs { Guard, std.sys.Fs, std.sys.Stdio, std.sys.Clock, queue.Kernel, DrmWorker } {
+    let start_error = Guard.start()
+    if start_error != 0 { return guard_refusal("starting worker", start_error) }
+    let (w, m) = decode.load(config, index, root) catch { decode.Unusable { what } => return refused(what) }
+    defer decode.Weights.close(move w)
+    if options.parity && options.exact { return refused("--exact and --parity cannot be combined") }
+    if options.parity { m.enter_parity() }
+    if options.exact { m.enter_compat() }
+    let check_error = Guard.check()
+    if check_error != 0 { return guard_refusal("opening model", check_error) }
+    let state = start_model(w, m.plan.config, options) catch { why => {
+        if Guard.check() == 18 {
+            std.sys.Stdio.eprintln("fitq: the opened render node does not match the watched die in NANO_GUARD_BOARD")
+        }
+        std.sys.Stdio.eprintln("fitq: opening $why")
+        return native_error()
+    } }
+    let clean = provide { OnCard(w, state) } {
+        dialogue(w, m) catch {
+            std.sys.IoError { .. } => false,
+            e => {
+                std.sys.Stdio.eprintln("fitq: ${decode.reason(e)}")
+                false
+            },
+        }
+    }
+    if !clean {
+        std.sys.Stdio.eprintln("fitq: retiring native session")
+        return publish(move state, .None)
+    }
+    publish(move state, .Some(std.bytes.Bytes.new()))
+}

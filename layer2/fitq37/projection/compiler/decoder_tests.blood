@@ -1,0 +1,57 @@
+namespace fitq37
+
+const EVERY: [MathOp; 5] = [.Dot, .Mix, .Scale, .Rank, .Gather]
+
+test "every decoder kernel builds, the same twice" {
+    for op in EVERY {
+        let a = math_code(op)?
+        assert a.words == math_code(op)?.words
+        assert a.words.len() % 8 == 0 && a.words.len() >= 48
+        assert a.registers >= 8 && a.registers <= 63
+        assert a.words[0] >> 58 == 2
+    }
+}
+
+// Scheduling moves instructions and adds idle ones, and does nothing else.
+test "scheduling keeps every instruction of a decoder kernel" {
+    for op in EVERY { for b in math_source(op).blocks {
+        let after = [i for i in arrange(b) if i.op != .Idle]
+        assert after.len() == b.len()
+        for i in b {
+            let same = [j for j in b if j == i]
+            let kept = [j for j in after if j == i]
+            assert same.len() == kept.len()
+        }
+    } }
+}
+
+test "a grid covers every row and column and no more" {
+    let grids: [(MathOp, u64, u64, u64, u64); 18] = [
+        (.Dot, 1, 32, 0, 1), (.Dot, 16, 4096, 0, 1), (.Dot, 17, 32, 0, 2), (.Dot, MOST_ROWS, MOST_INPUTS, 0, 65536)
+        (.Mix, 1, 32, 0, 1), (.Mix, 9, 128, 0, 1), (.Mix, 9, 160, 0, 2), (.Mix, MOST_ROWS, MOST_INPUTS, 0, 128)
+        (.Scale, 1, 96, 0, 1), (.Scale, 1, 4096, 0, 32)
+        (.Rank, 1, 1, 0, 1), (.Rank, 32, 1, 0, 1), (.Rank, 33, 1, 0, 2), (.Rank, 4096, 1, 0, 128)
+        (.Gather, 1, 32, 1, 1), (.Gather, 7, 128, 64, 64), (.Gather, MOST_ROWS, MOST_INPUTS, MOST_ROWS, MOST_ROWS), (.Gather, 2, 640, 3, 3)
+    ]
+    for (op, rows, width, count, blocks) in grids { assert math_blocks(op, rows, width, count)? == blocks }
+}
+
+test "sizes that a decoder kernel does not take have no grid" {
+    for op in EVERY {
+        let width: u64 = if op == .Rank { 1 } else { 64 }
+        let count: u64 = if op == .Gather { 3 } else { 0 }
+        assert (try math_blocks(op, 1, width, count)) is .Ok(1 | 3)
+        for rows in [0u64, MOST_ROWS + 1, 1 << 32, std.u64.MAX] { assert (try math_blocks(op, rows, width, count)) is .Err(Refused.Input) }
+        for bad in [0u64, 2, 16, 33, MOST_INPUTS + 32, 1 << 32, std.u64.MAX] { assert (try math_blocks(op, 1, bad, count)) is .Err(Refused.Input) }
+        // A count is for Gather alone, and there it is needed.
+        assert (try math_blocks(op, 1, width, if op == .Gather { 0 } else { 1 })) is .Err(Refused.Input)
+    }
+    assert (try math_blocks(.Rank, 8, 32, 0)) is .Err(Refused.Input)
+    assert (try math_blocks(.Dot, 8, 1, 0)) is .Err(Refused.Input)
+    assert (try math_blocks(.Scale, 2, 64, 0)) is .Err(Refused.Input)
+    assert (try math_blocks(.Gather, 8, 64, MOST_ROWS + 1)) is .Err(Refused.Input)
+}
+
+test "the highest bit" {
+    for (n, bit) in [(1u64, 1u64), (2, 2), (3, 2), (7, 4), (8, 8), (15, 8), (16, 16), (31, 16)] { assert highest(n) == bit }
+}

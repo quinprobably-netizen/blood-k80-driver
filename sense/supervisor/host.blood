@@ -1,0 +1,173 @@
+/// Checks that don't go through NVML: the kernel log for Xid and PCIe errors, the PCIe error counters of
+/// both dies and the switch above them, and free host memory. Same rules as `Monitor.scan()` in
+/// fitq-pace-v2/sensors.py.
+namespace supervisor
+
+/// Where to read. Tests point these at files of their own.
+@derive(Eq, Show)
+pub struct Places {
+    pub kernel_log: str = "/var/log/kmsg.log"
+    pub pci: str = "/sys/bus/pci/devices"
+    pub meminfo: str = "/proc/meminfo"
+    pub proc: str = "/proc"
+}
+
+/// The root port, the K80's PLX switch (both downstream ports) and the two dies.
+const PCI: [str; 5] = ["0000:01:00.0", "0000:02:08.0", "0000:02:10.0", "0000:03:00.0", "0000:04:00.0"]
+const COUNTERS: u64 = 15
+const FREE_KIB: u64 = 1_500_000
+
+/// Most new kernel log between two samples. HostPolicy rotates the file at this size.
+const MAX_LOG: u64 = 16 * 1024 * 1024
+/// Bytes searched at a time, and bytes kept so that a message cut in two is still found.
+const LOG_CHUNK: u64 = 1024 * 1024
+const OVERLAP: u64 = 1024
+
+/// What the kernel log held at one moment. A later file is the same log if it starts with this. An inode
+/// number wouldn't do: ext4 gives the number of a deleted file to the next new one.
+@derive(Eq, Show)
+pub struct LogMark {
+    pub length: u64
+    pub sha256: str
+}
+
+/// How far the kernel log has been read. The first look starts at its beginning.
+pub struct KernelLog {
+    priv path: str
+    priv file: (u64, u64)
+    priv at: u64
+    priv digest: std.crypto.Sha256
+    priv tail: std.bytes.Bytes
+}
+
+pub fn KernelLog.open(path: str) -> KernelLog needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    KernelLog {
+        path: path.clone(), file: (st.dev, st.inode), at: 0,
+        digest: std.crypto.Sha256.new(), tail: std.bytes.Bytes.new()
+    }
+}
+
+/// Everything read so far.
+pub fn KernelLog.mark(log: KernelLog) -> LogMark {
+    let sum: [u8; 32] = [0; 32]
+    log.digest.finish_into(mut sum)
+    LogMark { length: log.at, sha256: std.enc.hex_str(sum) }
+}
+
+/// Searches what was added since the last look, and fails on an Xid or a PCIe error.
+pub fn KernelLog.scan(mut log: KernelLog) needs { std.sys.Fs } fails { Breach, std.sys.IoError } {
+    log.scan_to(0xffff_ffff_ffff_ffff, false)?
+}
+
+/// `scan`, but not past byte `end`. When `limit_news` is true, also enforces the per-sample cap on the same fd.
+priv fn KernelLog.scan_to(mut log: KernelLog, end: u64, limit_news: bool) needs { std.sys.Fs } fails { Breach, std.sys.IoError } {
+    let fd = std.sys.Fs.open(log.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    need((st.dev, st.inode) == log.file && st.len >= log.at, "the kernel log was rotated or cut")?
+    if limit_news {
+        need(st.len - log.at <= MAX_LOG, "${st.len} bytes of kernel log after ${log.at}")?
+    }
+    let stop = std.num.min(st.len, end)
+    while log.at < stop {
+        let got = std.sys.Fs.read_at(fd, log.at, std.num.min(stop - log.at, LOG_CHUNK), mut log.tail)?
+        need(got > 0, "the kernel log was cut while reading")?
+        log.at += got
+        let length = log.tail.len()
+        log.digest.update(log.tail.view_of()[length - got..length])
+        if first_error(log.tail.view_of()) is .Some(line) { fail Breach { why: "kernel log: $line" } }
+        if length > OVERLAP { log.tail.consume(length - OVERLAP) }
+    }
+}
+
+/// `scan` between two samples, where more than one full log of news means something is badly wrong.
+pub fn KernelLog.scan_news(mut log: KernelLog) needs { std.sys.Fs } fails { Breach, std.sys.IoError } {
+    log.scan_to(0xffff_ffff_ffff_ffff, true)?
+}
+
+/// Every message since the kernel log was `since`. Rotation keeps one old file, so after two of them
+/// some messages are gone and nobody can say that there was no error.
+pub fn scan_since(path: str, since: LogMark) needs { std.sys.Fs } fails { Breach, std.sys.IoError } {
+    let log = KernelLog.open(path)?
+    log.scan_to(since.length, false)?
+    if log.mark() != since {
+        let old = KernelLog.open("$path.1")?
+        old.scan_to(since.length, false)?
+        need(old.mark() == since, "the kernel log since admission is incomplete")?
+        old.scan()?
+    }
+    log.scan()?
+}
+
+/// The first line with an Xid, or with `AER:` and the word error.
+priv fn first_error(block: [u8]) -> Option<str> {
+    let xid = std.bytes.find(block, 0, block.len(), b"NVRM: Xid")
+    if xid < block.len() { return .Some(line_at(block, xid)) }
+    let at = std.bytes.find(block, 0, block.len(), b"AER:")
+    while at < block.len() {
+        let line = line_at(block, at)
+        if std.text.ascii_lower_str(line).contains("error") { return .Some(line) }
+        at = std.bytes.find(block, at + 4, block.len(), b"AER:")
+    }
+    .None
+}
+
+priv fn line_at(block: [u8], at: u64) -> str {
+    let start = match std.bytes.rfind_byte(block[0..at], '\n') {
+        .Some(newline) => newline + 1
+        .None => 0
+    }
+    std.text.from_utf8_lossy(block[start..std.bytes.find_byte(block, at, block.len(), '\n')])
+}
+
+/// Paths of the 15 PCIe error counter files. Fails if the kernel shows any other number.
+pub fn counter_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { Breach, std.sys.IoError } {
+    let files: Vec<str> = []
+    for device in PCI {
+        let folder = std.path.join(root, device)
+        for entry in std.sys.Fs.list(folder)? {
+            if entry.name.starts_with("aer_dev_") { files.push(std.path.join(folder, entry.name)) }
+        }
+    }
+    need(files.len() == COUNTERS, "${files.len()} PCIe error counter files instead of $COUNTERS")?
+    files
+}
+
+pub fn check_counters(files: Vec<str>) needs { std.sys.Fs } fails { Breach, std.Malformed, std.sys.IoError } {
+    let totals: u64 = 0
+    for path in files { totals += clean_totals(path, std.sys.Fs.read_text(path)?)? }
+    need(totals == COUNTERS, "$totals PCIe error totals instead of $COUNTERS")?
+}
+
+/// Number of `TOTAL_ERR` lines in one counter file. Fails if any of them isn't 0.
+priv fn clean_totals(path: str, text: str) -> u64 fails { Breach } {
+    let totals: u64 = 0
+    for line in text.lines() {
+        if line.contains("TOTAL_ERR") {
+            need(line.ends_with(" 0"), "$path: $line")?
+            totals += 1
+        }
+    }
+    totals
+}
+
+/// Memory the host can still give out, in KiB.
+pub fn free_kib(path: str) -> u64 needs { std.sys.Fs } fails { Breach, std.Malformed, std.sys.IoError } {
+    available_kib(std.sys.Fs.read_text(path)?)?
+}
+
+priv fn available_kib(meminfo: str) -> u64 fails { Breach } {
+    for line in meminfo.lines() {
+        if line.starts_with("MemAvailable:") {
+            let words = std.text.split_whitespace(line)
+            need(words.len() >= 2, "MemAvailable has no value")?
+            return std.num.parse_u64(words[1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail Breach { why: "MemAvailable is no number: $line" }
+            }
+        }
+    }
+    fail Breach { why: "no MemAvailable" }
+}
+
+pub fn enough_memory(kib: u64) -> bool { kib > FREE_KIB }

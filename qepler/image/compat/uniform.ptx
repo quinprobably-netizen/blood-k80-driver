@@ -1,0 +1,412 @@
+.version 7.4
+.target sm_37
+.address_size 64
+.visible .entry fitq_compat_project_fq6(
+  .param .u64 fitq_compat_project_fq6_param_0,
+  .param .u64 fitq_compat_project_fq6_param_1,
+  .param .u64 fitq_compat_project_fq6_param_2,
+  .param .u64 fitq_compat_project_fq6_param_3,
+  .param .u64 fitq_compat_project_fq6_param_4,
+  .param .u64 fitq_compat_project_fq6_param_5,
+  .param .u64 fitq_compat_project_fq6_param_6,
+  .param .u64 fitq_compat_project_fq6_param_7,
+  .param .u32 fitq_compat_project_fq6_param_8,
+  .param .u32 fitq_compat_project_fq6_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_compat_project_fq6_param_6];
+  ld.param.u32 %r1, [fitq_compat_project_fq6_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  mov.u32 %r11, %ctaid.y;
+  add.u32 %r7, %r7, %r11;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  fma.rn.f32 %f101, %f1, %f1, %f1;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  ret;
+}
+
+.visible .entry fitq_compat_project_fq5p5(
+  .param .u64 fitq_compat_project_fq5p5_param_0,
+  .param .u64 fitq_compat_project_fq5p5_param_1,
+  .param .u64 fitq_compat_project_fq5p5_param_2,
+  .param .u64 fitq_compat_project_fq5p5_param_3,
+  .param .u64 fitq_compat_project_fq5p5_param_4,
+  .param .u64 fitq_compat_project_fq5p5_param_5,
+  .param .u64 fitq_compat_project_fq5p5_param_6,
+  .param .u64 fitq_compat_project_fq5p5_param_7,
+  .param .u32 fitq_compat_project_fq5p5_param_8,
+  .param .u32 fitq_compat_project_fq5p5_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_compat_project_fq5p5_param_6];
+  ld.param.u32 %r1, [fitq_compat_project_fq5p5_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  mov.u32 %r11, %ctaid.y;
+  add.u32 %r7, %r7, %r11;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  fma.rn.f32 %f101, %f1, %f1, %f1;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  ret;
+}
+
+.visible .entry fitq_compat_project_fq5(
+  .param .u64 fitq_compat_project_fq5_param_0,
+  .param .u64 fitq_compat_project_fq5_param_1,
+  .param .u64 fitq_compat_project_fq5_param_2,
+  .param .u64 fitq_compat_project_fq5_param_3,
+  .param .u64 fitq_compat_project_fq5_param_4,
+  .param .u64 fitq_compat_project_fq5_param_5,
+  .param .u64 fitq_compat_project_fq5_param_6,
+  .param .u64 fitq_compat_project_fq5_param_7,
+  .param .u32 fitq_compat_project_fq5_param_8,
+  .param .u32 fitq_compat_project_fq5_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_compat_project_fq5_param_6];
+  ld.param.u32 %r1, [fitq_compat_project_fq5_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  mov.u32 %r11, %ctaid.y;
+  add.u32 %r7, %r7, %r11;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  fma.rn.f32 %f101, %f1, %f1, %f1;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  ret;
+}
+
+.visible .entry fitq_compat_project_fq4p5(
+  .param .u64 fitq_compat_project_fq4p5_param_0,
+  .param .u64 fitq_compat_project_fq4p5_param_1,
+  .param .u64 fitq_compat_project_fq4p5_param_2,
+  .param .u64 fitq_compat_project_fq4p5_param_3,
+  .param .u64 fitq_compat_project_fq4p5_param_4,
+  .param .u64 fitq_compat_project_fq4p5_param_5,
+  .param .u64 fitq_compat_project_fq4p5_param_6,
+  .param .u64 fitq_compat_project_fq4p5_param_7,
+  .param .u32 fitq_compat_project_fq4p5_param_8,
+  .param .u32 fitq_compat_project_fq4p5_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_compat_project_fq4p5_param_6];
+  ld.param.u32 %r1, [fitq_compat_project_fq4p5_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  mov.u32 %r11, %ctaid.y;
+  add.u32 %r7, %r7, %r11;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  fma.rn.f32 %f101, %f1, %f1, %f1;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  ret;
+}
+
+.visible .entry fitq_compat_project_fq4(
+  .param .u64 fitq_compat_project_fq4_param_0,
+  .param .u64 fitq_compat_project_fq4_param_1,
+  .param .u64 fitq_compat_project_fq4_param_2,
+  .param .u64 fitq_compat_project_fq4_param_3,
+  .param .u64 fitq_compat_project_fq4_param_4,
+  .param .u64 fitq_compat_project_fq4_param_5,
+  .param .u64 fitq_compat_project_fq4_param_6,
+  .param .u64 fitq_compat_project_fq4_param_7,
+  .param .u32 fitq_compat_project_fq4_param_8,
+  .param .u32 fitq_compat_project_fq4_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_compat_project_fq4_param_6];
+  ld.param.u32 %r1, [fitq_compat_project_fq4_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  mov.u32 %r11, %ctaid.y;
+  add.u32 %r7, %r7, %r11;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  fma.rn.f32 %f101, %f1, %f1, %f1;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  ret;
+}
+
+.visible .entry fitq_compat_project_fq2p5(
+  .param .u64 fitq_compat_project_fq2p5_param_0,
+  .param .u64 fitq_compat_project_fq2p5_param_1,
+  .param .u64 fitq_compat_project_fq2p5_param_2,
+  .param .u64 fitq_compat_project_fq2p5_param_3,
+  .param .u64 fitq_compat_project_fq2p5_param_4,
+  .param .u64 fitq_compat_project_fq2p5_param_5,
+  .param .u64 fitq_compat_project_fq2p5_param_6,
+  .param .u64 fitq_compat_project_fq2p5_param_7,
+  .param .u32 fitq_compat_project_fq2p5_param_8,
+  .param .u32 fitq_compat_project_fq2p5_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_compat_project_fq2p5_param_6];
+  ld.param.u32 %r1, [fitq_compat_project_fq2p5_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  mov.u32 %r11, %ctaid.y;
+  add.u32 %r7, %r7, %r11;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  fma.rn.f32 %f101, %f1, %f1, %f1;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  ret;
+}
+
+.visible .entry fitq_compat_project_fq2(
+  .param .u64 fitq_compat_project_fq2_param_0,
+  .param .u64 fitq_compat_project_fq2_param_1,
+  .param .u64 fitq_compat_project_fq2_param_2,
+  .param .u64 fitq_compat_project_fq2_param_3,
+  .param .u64 fitq_compat_project_fq2_param_4,
+  .param .u64 fitq_compat_project_fq2_param_5,
+  .param .u64 fitq_compat_project_fq2_param_6,
+  .param .u64 fitq_compat_project_fq2_param_7,
+  .param .u32 fitq_compat_project_fq2_param_8,
+  .param .u32 fitq_compat_project_fq2_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_compat_project_fq2_param_6];
+  ld.param.u32 %r1, [fitq_compat_project_fq2_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  mov.u32 %r11, %ctaid.y;
+  add.u32 %r7, %r7, %r11;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  fma.rn.f32 %f101, %f1, %f1, %f1;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  ret;
+}
+
+.visible .entry fitq_compat_project_fq1p75(
+  .param .u64 fitq_compat_project_fq1p75_param_0,
+  .param .u64 fitq_compat_project_fq1p75_param_1,
+  .param .u64 fitq_compat_project_fq1p75_param_2,
+  .param .u64 fitq_compat_project_fq1p75_param_3,
+  .param .u64 fitq_compat_project_fq1p75_param_4,
+  .param .u64 fitq_compat_project_fq1p75_param_5,
+  .param .u64 fitq_compat_project_fq1p75_param_6,
+  .param .u64 fitq_compat_project_fq1p75_param_7,
+  .param .u32 fitq_compat_project_fq1p75_param_8,
+  .param .u32 fitq_compat_project_fq1p75_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_compat_project_fq1p75_param_6];
+  ld.param.u32 %r1, [fitq_compat_project_fq1p75_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  mov.u32 %r11, %ctaid.y;
+  add.u32 %r7, %r7, %r11;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  fma.rn.f32 %f101, %f1, %f1, %f1;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  ret;
+}
+
+.visible .entry fitq_compat_project_fq1p5(
+  .param .u64 fitq_compat_project_fq1p5_param_0,
+  .param .u64 fitq_compat_project_fq1p5_param_1,
+  .param .u64 fitq_compat_project_fq1p5_param_2,
+  .param .u64 fitq_compat_project_fq1p5_param_3,
+  .param .u64 fitq_compat_project_fq1p5_param_4,
+  .param .u64 fitq_compat_project_fq1p5_param_5,
+  .param .u64 fitq_compat_project_fq1p5_param_6,
+  .param .u64 fitq_compat_project_fq1p5_param_7,
+  .param .u32 fitq_compat_project_fq1p5_param_8,
+  .param .u32 fitq_compat_project_fq1p5_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_compat_project_fq1p5_param_6];
+  ld.param.u32 %r1, [fitq_compat_project_fq1p5_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  mov.u32 %r11, %ctaid.y;
+  add.u32 %r7, %r7, %r11;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  fma.rn.f32 %f101, %f1, %f1, %f1;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  ret;
+}
+
+.visible .entry fitq_compat_input(
+  .param .u64 fitq_compat_input_param_0,
+  .param .u64 fitq_compat_input_param_1,
+  .param .u64 fitq_compat_input_param_2,
+  .param .u64 fitq_compat_input_param_3,
+  .param .u64 fitq_compat_input_param_4,
+  .param .u64 fitq_compat_input_param_5,
+  .param .u64 fitq_compat_input_param_6,
+  .param .u64 fitq_compat_input_param_7,
+  .param .u32 fitq_compat_input_param_8,
+  .param .u32 fitq_compat_input_param_9
+)
+{
+  .reg .pred %p<20>;
+  .reg .b32 %r<400>;
+  .reg .f32 %f<400>;
+  .reg .b64 %rd<20>;
+  ld.param.u64 %rd1, [fitq_compat_input_param_6];
+  ld.param.u32 %r1, [fitq_compat_input_param_8];
+  mov.u32 %r6, %tid.x;
+  mov.u32 %r4, %ntid.x;
+  mov.u32 %r5, %ntid.y;
+  add.u32 %r7, %r4, %r5;
+  mov.u32 %r10, %ctaid.x;
+  add.u32 %r7, %r7, %r10;
+  mov.u32 %r11, %ctaid.y;
+  add.u32 %r7, %r7, %r11;
+  setp.ge.u32 %p1, %r7, %r1;
+  @%p1 bra L0;
+  add.u32 %r7, %r7, 3;
+  shl.b32 %r9, %r6, 2;
+  cvt.u64.u32 %rd2, %r9;
+  add.u64 %rd4, %rd1, %rd2;
+  ld.global.f32 %f1, [%rd4+0];
+  fma.rn.f32 %f101, %f1, %f1, %f1;
+  st.global.f32 [%rd4+65536], %f101;
+  st.global.u32 [%rd4], %r7;
+  L0:
+  ret;
+}

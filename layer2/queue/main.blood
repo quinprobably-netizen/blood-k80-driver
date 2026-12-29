@@ -1,0 +1,46 @@
+namespace queue
+
+// Show the interface, or send one launch through adapter, mock kernel and simulated card.
+//   queue layout                 every structure and constant, to compare with the C header
+//   queue run KERNEL LANES       the output in hex, on standard error what was called
+// Exit status 0 on success, 1 if stdout fails or nothing was published, 2 for a refusal. No device is opened.
+pub fn main() -> u8 {
+    provide { std.sys.Host } { emit(std.os.args().view_of()) }
+}
+
+priv fn emit(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    if args.len() == 1 && args[0] == "layout" {
+        out.push_str(layout())
+    } else {
+        let lanes = if args.len() == 3 { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
+        let wanted: Option<submission.Request> = if args.len() == 3 && args[0] == "run" && "$lanes" == args[2] { submission.fixture(args[1], lanes) } else { .None }
+        let .Some(request) = wanted else {
+            std.sys.Stdio.eprintln("refused: no such command, kernel or number of lanes")
+            return 2
+        }
+        let kernel = std.sync.Mutex.new(Mock.new(submission.Card {}))
+        let got = provide { Kernel.Pretended(kernel) } { try once(move request) }
+        for name in std.sync.Mutex.into_inner(move kernel).calls { std.sys.Stdio.eprintln(name) }
+        match got {
+            .Err(why) => {
+                std.sys.Stdio.eprintln("nothing published: $why")
+                return 1
+            }
+            .Ok(o) => for byte in o.bytes { out.push_hex(byte.to_u64(), 2, .Lower) }
+        }
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+/// One launch in a session of its own.
+pub fn once(move request: submission.Request) -> submission.Output needs { Kernel } fails { Stopped } {
+    let host = submission.Host.new()
+    let s = Session.new(1000)
+    s.open(mut host, 0, 1)?
+    let o = s.run(mut host, move request)?
+    s.close(mut host)?
+    o
+}

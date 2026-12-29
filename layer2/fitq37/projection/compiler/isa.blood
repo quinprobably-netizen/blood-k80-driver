@@ -1,0 +1,261 @@
+namespace fitq37
+
+// GK210 instruction words. Every base below was read off NVIDIA's own code for this card, isa_tests.blood has one
+// observed word for each. Registers are numbers: 0 to 254 on the card, 255 is RZ, and those from VIRTUAL up are
+// the ones of source.blood that have no place yet. `pack` refuses them.
+
+/// Reads as zero.
+priv const ZERO: u64 = 255
+/// No register in this position.
+priv const NONE: u64 = 0xffff
+/// The first register without a place. Each value has four in a row.
+priv const VIRTUAL: u64 = 0x10000
+/// PT, the predicate that always holds.
+priv const ALWAYS: u64 = 7
+
+@derive(Copy, Eq, std.Show)
+priv enum Op {
+    /// MOV d, c[0x0][imm]
+    MovBank
+    MovReg
+    MovImm
+    /// S2R. 0x21 threadIdx.x, 0x25 blockIdx.x, 0x26 blockIdx.y
+    Special
+    AddImm
+    /// IADD32I d.CC
+    AddImmCarry
+    Add
+    AddCarry
+    /// IADD.X
+    AddHigh
+    /// ISUB, a - b
+    Sub
+    AddBankCarry
+    AddBankHigh
+    /// IMUL32I, the low 32 bits
+    MulImm
+    ShlImm
+    /// SHR.U32
+    ShrImm
+    /// SHF.R: the low word of (c : a) >> b
+    ShrReg
+    /// SHF.R.W with a literal below 32: the low word of (c : a) >> imm
+    ShrPair
+    AndImm
+    Or
+    Xor
+    /// PRMT: byte i of d is byte (imm >> 4i & 7) of c : a
+    Bytes
+    /// FFMA, a * b + c rounded once. Subnormal operands count.
+    Fma
+    /// a * b - c
+    FmaSub
+    FAdd
+    FSub
+    FMul
+    FMulImm
+    /// F2F.F64.F32 and F2F.F32.F64, the second with one rounding to the nearest
+    Widen
+    Narrow
+    /// FP64 in pairs of registers, the lower word in the even one: a + b, a - b, a * b
+    DAdd
+    DSub
+    DMul
+    /// ICMP.NE: c != 0 ? a : b
+    Pick
+    /// ISETP p = a != b, and the two without a sign: a > b, a >= b
+    TestNe
+    TestGt
+    TestGe
+    /// LD.E and ST.E, 32, 64 or 128 bits at a 64-bit address in a pair
+    Load32
+    Load64
+    Load128
+    Store32
+    Store128
+    /// SHFL.BFLY: a of the lane with number lane ^ imm
+    Swap
+    /// SHFL.IDX with 0x1c1f: a of lane b & 3 of the same four
+    Quad
+    /// SHFL.IDX with 0x1f: a of lane b & 31
+    Fetch
+    /// The same with the number of the lane as a literal
+    Take
+    /// MOV RZ, RZ. Takes a place and does nothing.
+    Idle
+    Branch
+    Exit
+}
+
+/// `d` is the destination, for a store the value. `p` is the predicate that a test writes. `when` and `unless` are the guard.
+@derive(Copy, Eq)
+priv struct Inst {
+    op: Op
+    d: u64 = 0xffff
+    a: u64 = 0xffff
+    b: u64 = 0xffff
+    c: u64 = 0xffff
+    imm: u64 = 0
+    p: u64 = 7
+    when: u64 = 7
+    unless: bool = false
+}
+
+/// What the literal of a form may be. All but `Bank` and `Scale` sit at bit 23 as they are.
+@derive(Copy, Eq)
+priv enum Literal { Absent, Word, Shift, Selector, Special, Lane, AnyLane, Bank, Memory, Distance }
+
+/// How many registers each position names, and every bit that is not an operand.
+@derive(Copy)
+priv struct Form {
+    base: u64
+    d: u64 = 0
+    a: u64 = 0
+    b: u64 = 0
+    c: u64 = 0
+    literal: Literal = .Absent
+    writes_carry: bool = false
+    reads_carry: bool = false
+}
+
+priv fn form(op: Op) -> Form {
+    match op {
+        .MovBank => Form { base: 0x64c03c0000000002, d: 1, literal: .Bank },
+        .MovReg => Form { base: 0xe4c03c0000000002, d: 1, b: 1 },
+        .MovImm => Form { base: 0x740000000003c002, d: 1, literal: .Word },
+        .Special => Form { base: 0x8640000000000002, d: 1, literal: .Special },
+        .AddImm => Form { base: 0x4000000000000001, d: 1, a: 1, literal: .Word },
+        .AddImmCarry => Form { base: 0x4080000000000001, d: 1, a: 1, literal: .Word, writes_carry: true },
+        .Add => Form { base: 0xe080000000000002, d: 1, a: 1, b: 1 },
+        .AddCarry => Form { base: 0xe084000000000002, d: 1, a: 1, b: 1, writes_carry: true },
+        .AddHigh => Form { base: 0xe080400000000002, d: 1, a: 1, b: 1, reads_carry: true },
+        .Sub => Form { base: 0xe088000000000002, d: 1, a: 1, b: 1 },
+        .AddBankCarry => Form { base: 0x6084000000000002, d: 1, a: 1, literal: .Bank, writes_carry: true },
+        .AddBankHigh => Form { base: 0x6080400000000002, d: 1, a: 1, literal: .Bank, reads_carry: true },
+        .MulImm => Form { base: 0x2e00000000000002, d: 1, a: 1, literal: .Word },
+        .ShlImm => Form { base: 0xc240000000000001, d: 1, a: 1, literal: .Shift },
+        .ShrImm => Form { base: 0xc140000000000001, d: 1, a: 1, literal: .Shift },
+        .ShrReg => Form { base: 0xe7c0000000000002, d: 1, a: 1, b: 1, c: 1 },
+        .ShrPair => Form { base: 0xc7e0000000000001, d: 1, a: 1, c: 1, literal: .Shift },
+        .AndImm => Form { base: 0x2000000000000000, d: 1, a: 1, literal: .Word },
+        .Or => Form { base: 0xe200100000000002, d: 1, a: 1, b: 1 },
+        .Xor => Form { base: 0xe200200000000002, d: 1, a: 1, b: 1 },
+        .Bytes => Form { base: 0xb600000000000001, d: 1, a: 1, c: 1, literal: .Selector },
+        .Fma => Form { base: 0xcc00000000000002, d: 1, a: 1, b: 1, c: 1 },
+        .FmaSub => Form { base: 0xcc10000000000002, d: 1, a: 1, b: 1, c: 1 },
+        .FAdd => Form { base: 0xe2c0000000000002, d: 1, a: 1, b: 1 },
+        .FSub => Form { base: 0xe2c1000000000002, d: 1, a: 1, b: 1 },
+        .FMul => Form { base: 0xe340000000000002, d: 1, a: 1, b: 1 },
+        .FMulImm => Form { base: 0x2000000000000002, d: 1, a: 1, literal: .Word },
+        .Widen => Form { base: 0xe540000000002c02, d: 2, b: 1 },
+        .Narrow => Form { base: 0xe540000000003802, d: 1, b: 2 },
+        .DAdd => Form { base: 0xe380000000000002, d: 2, a: 2, b: 2 },
+        .DSub => Form { base: 0xe381000000000002, d: 2, a: 2, b: 2 },
+        .DMul => Form { base: 0xe400000000000002, d: 2, a: 2, b: 2 },
+        .Pick => Form { base: 0xda58000000000002, d: 1, a: 1, b: 1, c: 1 },
+        .TestNe => Form { base: 0xdb581c000000001e, a: 1, b: 1 },
+        .TestGt => Form { base: 0xdb401c000000001e, a: 1, b: 1 },
+        .TestGe => Form { base: 0xdb601c000000001e, a: 1, b: 1 },
+        .Load32 => Form { base: 0xc480000000000000, d: 1, a: 2, literal: .Memory },
+        .Load64 => Form { base: 0xc580000000000000, d: 2, a: 2, literal: .Memory },
+        .Load128 => Form { base: 0xc680000000000000, d: 4, a: 2, literal: .Memory },
+        .Store32 => Form { base: 0xe480000000000000, d: 1, a: 2, literal: .Memory },
+        .Store128 => Form { base: 0xe680000000000000, d: 4, a: 2, literal: .Memory },
+        .Swap => Form { base: 0x78b803e780000002, d: 1, a: 1, literal: .Lane },
+        .Quad => Form { base: 0x78bb83e100000002, d: 1, a: 1, b: 1 },
+        .Fetch => Form { base: 0x78b803e100000002, d: 1, a: 1, b: 1 },
+        .Take => Form { base: 0x78b803e180000002, d: 1, a: 1, literal: .AnyLane },
+        .Idle => Form { base: 0xe4c03c007f8003fe },
+        .Branch => Form { base: 0x120000000000003c, literal: .Distance },
+        .Exit => Form { base: 0x180000000000003c },
+    }
+}
+
+priv fn is_test(op: Op) -> bool { op is .TestNe | .TestGt | .TestGe }
+priv fn is_load(op: Op) -> bool { op is .Load32 | .Load64 | .Load128 }
+priv fn is_store(op: Op) -> bool { op is .Store32 | .Store128 }
+priv fn is_exchange(op: Op) -> bool { op is .Swap | .Quad | .Fetch | .Take }
+priv fn is_wide(op: Op) -> bool { op is .DAdd | .DSub | .DMul }
+priv fn is_conversion(op: Op) -> bool { op is .Widen | .Narrow }
+
+/// The request or the program is outside what this compiler covers. Nothing was emitted.
+@derive(Copy, Eq, std.Show)
+pub enum Refused {
+    /// No kernel of this name.
+    Name
+    /// The same kernel twice in one image, or none at all.
+    Selection
+    /// A register, literal, guard or predicate that its form cannot hold.
+    Operand { at: u64 }
+    /// More values at once than registers.
+    Registers
+    /// A dependency that no wait can cover.
+    Wait { at: u64 }
+    /// Inputs of the CPU reference with a wrong length or shape.
+    Input
+}
+
+/// A group of registers has to start at a multiple of its length and may not reach RZ. RZ alone may be read.
+priv fn holds(reg: u64, count: u64, written: bool) -> bool {
+    if count == 0 { return reg == NONE }
+    if reg == ZERO { return count == 1 && !written }
+    reg % count == 0 && reg + count <= ZERO
+}
+
+priv fn literal_fits(kind: Literal, v: u64) -> bool {
+    match kind {
+        .Absent => v == 0,
+        .Word => v <= 0xffffffff,
+        .Shift => v < 32,
+        .Selector => v & 0x7777 == v,
+        .Special => v == 0x21 || v == 0x25 || v == 0x26,
+        .Lane => v == 1 || v == 2 || v == 4 || v == 8 || v == 16,
+        .AnyLane => v < 32,
+        .Bank => v % 4 == 0 && v < 0x200,
+        // Larger offsets are in no listing.
+        .Memory => v % 4 == 0 && v <= 0x180,
+        .Distance => v <= 0xffffff,
+    }
+}
+
+/// One instruction word. Refuses whatever does not fit its field, so no operand reaches a neighbouring one.
+priv fn pack(i: Inst) -> u64 fails { Refused } {
+    let f = form(i.op)
+    let bad = !holds(i.d, f.d, !is_store(i.op)) || !holds(i.a, f.a, false) || !holds(i.b, f.b, false) || !holds(i.c, f.c, false)
+        || !literal_fits(f.literal, i.imm) || i.when > ALWAYS || (i.unless && i.when == ALWAYS)
+        || i.p > ALWAYS || (is_test(i.op) == (i.p == ALWAYS))
+    if bad { fail .Operand { at: 0 } }
+    let guard = i.when | (if i.unless { 8 } else { 0 })
+    let w = f.base | (guard << 18)
+    if f.d > 0 { w |= i.d << 2 }
+    if f.a > 0 { w |= i.a << 10 }
+    if f.b > 0 { w |= i.b << 23 }
+    if f.c > 0 { w |= i.c << 42 }
+    if is_test(i.op) { w |= i.p << 5 }
+    w | ((if f.literal == .Bank { i.imm / 4 } else { i.imm }) << 23)
+}
+
+/// Predicates and the carry flag as places behind the registers, for everything that follows values.
+priv const FLAGS: u64 = 0x8000
+priv const CARRY: u64 = 0x8008
+/// The unit of the conversions, which each of them takes. See CONVERSIONS_APART.
+priv const CONVERTER: u64 = 0x8009
+
+@derive(Eq)
+priv struct Touched { reads: Vec<u64>, writes: Vec<u64> }
+
+priv fn touches(i: Inst) -> Touched {
+    let f = form(i.op)
+    let reads: Vec<u64> = []
+    let writes: Vec<u64> = []
+    for k in 0..f.d { if is_store(i.op) { reads.push(i.d + k) } else { writes.push(i.d + k) } }
+    for (reg, count) in [(i.a, f.a), (i.b, f.b), (i.c, f.c)] {
+        for k in 0..count { if reg != ZERO { reads.push(reg + k) } }
+    }
+    if i.when != ALWAYS { reads.push(FLAGS + i.when) }
+    if f.reads_carry { reads.push(CARRY) }
+    if is_test(i.op) { writes.push(FLAGS + i.p) }
+    if f.writes_carry { writes.push(CARRY) }
+    if is_conversion(i.op) { writes.push(CONVERTER) }
+    Touched { reads, writes }
+}

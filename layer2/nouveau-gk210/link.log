@@ -1,0 +1,16 @@
+linux.tar.gz: OK
+7aee38a0da3f29c704d2e6a86cc956e6ff383721906b993ecf11fdae7384c2bb  gk210-bringup.patch
+CONFIG_DRM_NOUVEAU=m
+CONFIG_DRM_TTM=m
+CONFIG_DRM_EXEC=m
+CONFIG_DRM_GPUVM=m
+CONFIG_DRM_SCHED=m
+8007e8793ba03d5234bf8ac5c07364628332d313c012bdb0c4fc7e612d1eb3e4  .config
+Linking the test kernel and modules with strict modpost
+000000000001dbb0 r nvf2_chipset
+resolved imports: 539
+7.4.0-rc7 preempt 
+firmware_class,i2c-algo-bit,wmi,video,ttm,drm_ttm_helper,drm_gpuvm,drm_exec,gpu-sched,drm_display_helper,backlight,button
+c50a18fa6ccefa07a7431f5ba6744ecf60f80abfc68099a48fb7f532a4a1098e  drivers/gpu/drm/nouveau/nouveau.ko
+db41b942d8f33e7eb6ef4e75ef7b1354cf16b8a1fb3a538a3160c1acd049818d  vmlinux
+PASS linked GK210 nouveau against the test kernel, no module loaded

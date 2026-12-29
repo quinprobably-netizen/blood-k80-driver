@@ -1,0 +1,166 @@
+/// The kernel's files, by way of the reader in shim.c. Every question has a deadline and a name. The name goes into the lease page before
+/// the question is put, so that whoever finds a stale lease can say what hangs.
+namespace supervisor
+
+pub extern service Shim {
+    fn begin(root: [u8], follow_input: i32) -> i32 = "k80_sup_begin"
+    fn lease_open(fd: i32) -> i32 = "k80_sup_lease_open"
+    fn lease_renew(began_ns: u64, pace: u32, limit_ns: u64) -> i32 = "k80_sup_lease_renew"
+    fn phase(name: [u8]) = "k80_sup_phase"
+    fn now() -> u64 = "k80_sup_now"
+    fn slept() -> i64 = "k80_sup_slept"
+    fn ask(op: u32, slot: u32, kind: u32, path: [u8], mut answer: [u8], until_ns: u64) -> i64 = "k80_sup_ask"
+    fn ended() -> i32 = "k80_sup_ended"
+    fn wait(until_ns: u64) -> i32 = "k80_sup_wait"
+    fn dismiss() -> i32 = "k80_sup_dismiss"
+    fn die(signal: i32) = "k80_sup_die"
+}
+
+/// Why this program ends.
+@derive(Eq, Show)
+pub enum Stop {
+    /// Standard input ended or said something, or a signal came. `code` is what `Shim.ended` answers.
+    Asked { code: i32 }
+    /// Arguments, a policy or a lease page that this program can't work with.
+    Unusable { why: str }
+    /// Sources that are missing, aren't the kernel's or have a form this program doesn't know. No lease was given.
+    Lacking { what: Vec<str> }
+    /// A person has to look.
+    Breach { why: str }
+}
+
+/// A source that gives no answer, or none that this program knows, though the reader is well. `why` begins with its name. In a search
+/// and in the first look that is something to list, and later it is a breach.
+@derive(Eq, Show)
+pub struct Refused { pub why: str }
+
+const OPEN: u32 = 1
+const READ: u32 = 2
+const LINK: u32 = 3
+const LIST: u32 = 4
+const RECORD: u32 = 5
+const USABLE: u32 = 6
+const SETTLE: u32 = 7
+
+const FOLDER: u32 = 1
+const SYSFS: u32 = 2
+const PROCFS: u32 = 3
+
+/// Folders and files that are open from the start.
+const SYS: u32 = 0
+const PROC: u32 = 1
+const LOG: u32 = 2
+
+const LATE: i64 = -5001
+const GONE: i64 = -5002
+const EAGAIN: i64 = -11
+
+/// The most that shim.c answers.
+const ANSWER_BYTES: u64 = 16384
+
+const KERNEL_LOG: str = "the kernel's log"
+
+pub struct Files {
+    /// CLOCK_MONOTONIC by which every answer has to be here.
+    until_ns: u64
+    answer: Vec<u8>
+}
+
+pub fn Files.new(until_ns: u64) -> Files {
+    let answer: Vec<u8> = []
+    for _i in 0..ANSWER_BYTES { answer.push(0) }
+    Files { until_ns, answer }
+}
+
+/// Bytes or a slot, or below zero an errno or what shim.c has instead of one.
+priv fn Files.ask(mut f: Files, name: str, op: u32, slot: u32, kind: u32, path: str) -> i64 needs { Shim } fails { Stop } {
+    Shim.phase(std.bytes.of_str(name))
+    let got = Shim.ask(op, slot, kind, std.bytes.of_str(path), mut f.answer, f.until_ns)
+    // These two outrank a wish to end. A read that never comes back is worth knowing.
+    if got == LATE { fail Stop.Breach { why: "$name didn't come back in time" } }
+    if got == GONE { fail Stop.Breach { why: "the reader ended at $name" } }
+    let code = Shim.ended()
+    if code != 0 { fail Stop.Asked { code } }
+    got
+}
+
+priv fn accept(name: str, got: i64) -> u64 fails { Refused } {
+    if got < 0 { fail Refused { why: "$name: ${errno_text(got)}" } }
+    got.to_u64()
+}
+
+priv fn errno_text(code: i64) -> str {
+    match 0 - code {
+        1 | 13 => "it can't be read without more rights"
+        2 => "it isn't there"
+        5 => "the driver answers with an I/O error"
+        18 => "it lies on another file system"
+        19 => "its device is gone"
+        20 => "it isn't a folder"
+        27 => "it is longer than anything known"
+        32 => "records were overwritten before they were read"
+        40 => "a link is in the way"
+        61 => "the driver has no data"
+        95 => "the driver doesn't support it"
+        110 => "the driver gave up waiting"
+        5004 => "it isn't the kernel's own file"
+        5005 => "it isn't in a synthetic tree"
+        n => "error $n"
+    }
+}
+
+/// Whether one of those that are open from the start can be used.
+pub fn Files.check(mut f: Files, name: str, base: u32) needs { Shim } fails { Stop, Refused } {
+    let got = f.ask(name, USABLE, base, 0, "")?
+    let _nothing = accept(name, got)?
+}
+
+/// The reader opens nothing after this, so it needs no more rights than anybody has. Those of the supervisor went before.
+pub fn Files.settle(mut f: Files) needs { Shim } fails { Stop, Refused } {
+    let name = "the reader's rights"
+    let got = f.ask(name, SETTLE, SYS, 0, "")?
+    let _nothing = accept(name, got)?
+}
+
+/// The slot of an open folder or file.
+pub fn Files.open(mut f: Files, name: str, base: u32, kind: u32, path: str) -> u32 needs { Shim } fails { Stop, Refused } {
+    let got = f.ask(name, OPEN, base, kind, path)?
+    accept(name, got)?.to_u32()
+}
+
+/// What the kernel answers now, from byte `from` on. At most `most` bytes, or all of them for 0.
+pub fn Files.bytes(mut f: Files, name: str, slot: u32, from: u32, most: u32) -> Vec<u8> needs { Shim } fails { Stop, Refused } {
+    let got = f.ask(name, READ, slot, from << 16 | most, "")?
+    let n = accept(name, got)?
+    f.answer.slice(0, n)
+}
+
+pub fn Files.text(mut f: Files, name: str, slot: u32) -> str needs { Shim } fails { Stop, Refused } {
+    let got = f.ask(name, READ, slot, 0, "")?
+    f.answered(name, got)?
+}
+
+priv fn Files.answered(f: Files, name: str, got: i64) -> str fails { Refused } {
+    let n = accept(name, got)?
+    std.text.from_utf8_slice(f.answer[..n]) catch { std.Malformed { .. } => fail Refused { why: "$name: it isn't text" } }
+}
+
+/// Where a link in an open folder leads.
+pub fn Files.link(mut f: Files, name: str, folder: u32, leaf: str) -> str needs { Shim } fails { Stop, Refused } {
+    let got = f.ask(name, LINK, folder, 0, leaf)?
+    f.answered(name, got)?
+}
+
+pub fn Files.names(mut f: Files, name: str, folder: u32, path: str) -> Vec<str> needs { Shim } fails { Stop, Refused } {
+    let got = f.ask(name, LIST, folder, 0, path)?
+    let text = f.answered(name, got)?
+    if text == "" { return [] }
+    full_lines(text) catch { Odd { what } => fail Refused { why: "$name: $what" } }
+}
+
+/// The next record of the kernel's log, or none for now.
+pub fn Files.record(mut f: Files) -> Option<str> needs { Shim } fails { Stop, Refused } {
+    let got = f.ask(KERNEL_LOG, RECORD, LOG, 0, "")?
+    if got == EAGAIN { return .None }
+    .Some(f.answered(KERNEL_LOG, got)?)
+}

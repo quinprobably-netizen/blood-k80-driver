@@ -1,0 +1,459 @@
+namespace resident
+
+// Weights that share blocks. The helpers and everything about whole buffers are in bank_tests.blood.
+
+priv fn pooled(mut b: Bank, role: u64, data: [u8]) -> buffers.Mapping needs { queue.Kernel } fails { Error } {
+    let load = b.begin_weight(role, data.len())?
+    b.append(load, data)?
+    b.commit(load)?
+}
+
+/// Where a weight starts in its buffer. The bank tells nobody, because only the driver counts from there.
+priv fn start(b: Bank, w: buffers.Mapping) -> u64 { w.at - b.held[(w.buffer.name & 0xffffffff) - 1].mapping.at }
+
+/// The pages of this weight hold these bytes, then zeros.
+priv fn keeps(b: Bank, d: queue.Nouveau, w: buffers.Mapping, want: [u8]) -> bool needs { queue.Kernel } fails { queue.Trouble } {
+    let got = d.read(w.buffer, start(b, w), w.buffer.bytes)?
+    if got.view_of()[..want.len()] != want { return false }
+    for i in want.len()..got.len() { if got[i] != 0 { return false } }
+    true
+}
+
+priv fn made(b: Bank) -> u64 { b.held.len() }
+
+test "weights of one role and size share a buffer, roles never do" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 7)
+        // Length of each role's weights, and what that is in pages.
+        let sizes = [(0x4800u64, 0x5000u64), (512, 0x1000), (384, 0x1000), (16, 0x1000), (0x1000, 0x1000)]
+        for role in 0..ROLES { for _ in 0..3 { b.expect_weight(role, sizes[role].0)? } }
+        // Another length with as many pages belongs to the same.
+        b.expect_weight(1, 0x1000)?
+        assert made(b) == 0
+        let all: Vec<Vec<buffers.Mapping>> = [[] for _ in 0..ROLES]
+        for round in 0..3 {
+            for role in 0..ROLES { all[role].push(pooled(mut b, role, bytes(sizes[role].0, 10 * role + round))?) }
+        }
+        all[1].push(pooled(mut b, 1, bytes(0x1000, 99))?)
+        assert made(b) == 5 && left(m) == (5, 5) && b.used() == 3 * 0x5000 + 13 * 0x1000
+        assert count(m, "drm_nouveau_gem_new") == 5 && count(m, "drm_nouveau_vm_bind") == 5
+        for role in 0..ROLES {
+            for i in 0..all[role].len() {
+                let w = all[role][i]
+                let first = all[role][0]
+                // The kernel's own buffer under the weight's own address and length.
+                assert w.at == first.at + i * sizes[role].1 && w.buffer == queue.Buffer { bytes: sizes[role].1, ..b.held[role].mapping.buffer }
+                assert first.at == b.held[role].mapping.at && first.at % 0x20000 == 0 && w.buffer.name == (7 << 32 | role + 1)
+                let want = if i == 3 { bytes(0x1000, 99) } else { bytes(sizes[role].0, 10 * role + i) }
+                assert keeps(b, d, w, want)?
+                b.verify(w)?
+            }
+        }
+        // What execute.run asks of the slots of one launch, for any choice of weights.
+        for i in 0..3 {
+            let slots = [all[role][(i * role) % 3] for role in 0..ROLES]
+            b.ready(slots)?
+            for x in 0..ROLES {
+                assert slots[x].at % queue.PAGE == 0 && slots[x].buffer.bytes % queue.PAGE == 0
+                for y in 0..x {
+                    let (p, q) = (slots[x], slots[y])
+                    assert p.buffer.handle != q.buffer.handle && p.buffer.name != q.buffer.name && p.buffer.window != q.buffer.window
+                    assert p.at + p.buffer.bytes <= q.at || q.at + q.buffer.bytes <= p.at
+                }
+            }
+        }
+        let before = calls(m)
+        b.close()?
+        // Each is asked about, unmapped and closed once, however many weights are in it.
+        assert calls(m) == before + 15 && count(m, "drm_nouveau_gem_cpu_prep") == 5 && count(m, "drm_nouveau_vm_bind") == 10 && count(m, "drm_gem_close") == 5
+        assert b.used() == 0 && left(m) == (0, 0) && calm(m)
+        assert (try b.begin_weight(0, 1)) is .Err(Error.Ended(.Closed)) && (try b.expect_weight(0, 1)) is .Err(Error.Ended(.Closed))
+        assert (try b.ready([all[0][0]])) is .Err(Error.Ended(.Closed)) && calls(m) == before + 15
+    }
+}
+
+// The reason for `expect_weight`: whatever comes in which order, the bank never has more than all announced weights would have in
+// buffers of their own, and at the end it has exactly that. `begin_weight` alone decides it, so nothing has to be written.
+test "announced weights waste nothing in any order" {
+    for seed in 0..6 {
+        let m = mock()
+        defer done(move m)
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let sizes: Vec<(u64, u64)> = []
+            for i in 0..90 {
+                sizes.push((0, 0x48000))
+                sizes.push((1, if i % 3 == 0 { 512 } else { 0x1800 }))
+                sizes.push((4, 0x3000 * (i % 7 + 1) - 5))
+            }
+            for _ in 0..3 { sizes.push((0, 0x700000)) }
+            sizes.push((0, BLOCK + 1))
+            let whole: u64 = 0
+            for (_, size) in sizes { whole += (size + 0xfff) / 0x1000 * 0x1000 }
+            // Not one page to spare.
+            let b = Bank.new(d, whole, 1)
+            for (role, size) in sizes { b.expect_weight(role, size)? }
+            if seed == 1 { sizes.reverse() }
+            if seed > 1 {
+                let r = std.rand.seeded(seed)
+                r.shuffle(mut sizes.items.slice_mut(0, sizes.len()))
+            }
+            for (role, size) in sizes {
+                let _ = b.begin_weight(role, size)?
+                assert b.used() <= whole
+            }
+            assert b.used() == whole && left(m).0 == made(b)
+            // 25,920 KiB of streams in two, nine small sizes in one each, the three of 7 MiB in two, and the largest alone.
+            assert made(b) == 2 + 2 + 7 + 2 + 1
+            for h in b.held { assert h.mapping.buffer.bytes <= BLOCK || h.parts.len() == 1 }
+            assert (try b.begin_weight(3, 1)) is .Err(Error.Budget { need: 0x1000, left: 0 })
+            b.close()?
+            assert b.used() == 0 && left(m) == (0, 0)
+        }
+    }
+}
+
+test "blocks that nobody announced" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 1)
+        // As many again as there were, up to a block.
+        let rooms: Vec<u64> = []
+        for _ in 0..200 {
+            let _ = b.begin_weight(0, 0x80000)?
+            if made(b) > rooms.len() { rooms.push(b.held[rooms.len()].mapping.buffer.bytes / 0x80000) }
+        }
+        assert rooms == [1, 1, 2, 4, 8, 16, 32, 32, 32, 32, 32, 32]
+        // More came than were announced: the same from there on.
+        let more: Vec<u64> = []
+        for _ in 0..5 { b.expect_weight(2, 100)? }
+        for _ in 0..11 {
+            let _ = b.begin_weight(2, 100)?
+            if made(b) > rooms.len() + more.len() { more.push(b.held[rooms.len() + more.len()].mapping.buffer.bytes / 0x1000) }
+        }
+        assert more == [5, 5, 10]
+        // One that is larger than a block has a buffer to itself, and so has the next.
+        let before = made(b)
+        for _ in 0..2 { let _ = b.begin_weight(0, BLOCK + 0x1000)? }
+        assert made(b) == before + 2 && b.held[before].mapping.buffer.bytes == BLOCK + 0x1000
+        b.close()?
+        assert left(m) == (0, 0)
+    }
+}
+
+test "only a whole weight is one" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 1)
+        for _ in 0..5 { b.expect_weight(0, 0x3000)? }
+        let one = pooled(mut b, 0, bytes(0x3000, 1))?
+        let two = pooled(mut b, 0, bytes(0x2001, 2))?
+        let three = b.begin_weight(0, 0x3000)?
+        let all = b.held[0].mapping
+        assert made(b) == 1 && all.buffer.bytes == 0xf000
+        let before = calls(m)
+        let odd: Vec<buffers.Mapping> = [
+            // The block, two weights as one, half of one, one and a half, one page further, below the block, behind it.
+            all, buffers.Mapping { buffer: queue.Buffer { bytes: 0x6000, ..one.buffer }, ..one }
+            buffers.Mapping { buffer: queue.Buffer { bytes: 0x1000, ..one.buffer }, ..one }
+            buffers.Mapping { buffer: queue.Buffer { bytes: 0x2000, ..one.buffer }, at: one.at + 0x1000 }
+            buffers.Mapping { at: one.at + 0x1000, ..one }, buffers.Mapping { at: one.at + 1, ..one }
+            buffers.Mapping { at: one.at - 0x3000, ..one }, buffers.Mapping { at: 0, ..one }, buffers.Mapping { at: std.u64.MAX, ..one }
+            // The place of the fourth and of a sixth. Nobody has asked for either.
+            buffers.Mapping { at: one.at + 0x9000, ..one }, buffers.Mapping { at: one.at + 0xf000, ..one }
+            // Another buffer of the kernel under the same address.
+            buffers.Mapping { buffer: queue.Buffer { handle: one.buffer.handle + 1, ..one.buffer }, ..one }
+            buffers.Mapping { buffer: queue.Buffer { window: one.buffer.window + 0x1000, ..one.buffer }, ..one }
+            buffers.Mapping { buffer: queue.Buffer { name: one.buffer.name + 1, ..one.buffer }, ..one }
+            buffers.Mapping { buffer: queue.Buffer { place: .Video, ..one.buffer }, ..one }
+        ]
+        for x in odd {
+            assert (try b.ready([x])) is .Err(Error.Foreign) && (try b.verify(x)) is .Err(Error.Foreign) && (try b.upload(x, [1])) is .Err(Error.Foreign)
+            assert (try b.ready([one, two, x])) is .Err(Error.Foreign)
+        }
+        // The address of the third can be guessed. It does not help before `commit`.
+        let guess = buffers.Mapping { at: one.at + 0x6000, ..one }
+        assert (try b.ready([one, guess])) is .Err(Error.WrongState(.Loading)) && (try b.upload(guess, [1])) is .Err(Error.WrongState(.Loading))
+        assert (try b.upload(one, [1])) is .Err(Error.WrongState(.Sealed)) && calls(m) == before
+        b.ready([one, two])?
+        b.append(three, bytes(0x3000, 3))?
+        assert b.commit(three)? == guess
+        b.ready([one, two, guess])?
+        assert keeps(b, d, one, bytes(0x3000, 1))? && keeps(b, d, two, bytes(0x2001, 2))? && keeps(b, d, guess, bytes(0x3000, 3))?
+        b.close()?
+        assert left(m) == (0, 0)
+    }
+}
+
+test "loads side by side in one block" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 1)
+        let other = Bank.new(d, PLENTY, 2)
+        // Longer than a chunk and no multiple of a page, so each is written and read in pieces with zeros behind.
+        let size = CHUNK + 5000
+        for _ in 0..4 { b.expect_weight(0, size)? }
+        let loads = [b.begin_weight(0, size)? for _ in 0..4]
+        let theirs = other.begin_weight(0, size)?
+        assert made(b) == 1 && b.used() == 4 * (CHUNK + 0x2000)
+        // All but the third get their parts by turns. It gets one, and nobody comes back for it.
+        b.append(loads[2], bytes(7000, 9))?
+        for (from, to) in [(0u64, 1u64), (1, 4097), (4097, CHUNK + 4096), (CHUNK + 4096, size)] {
+            for i in [3u64, 0, 1] {
+                assert (try b.commit(loads[i])) is .Err(Error.Unfinished { written, total }) && written == from && total == size
+                b.append(loads[i], bytes(size, i).view_of()[from..to])?
+            }
+        }
+        assert (try b.append(loads[0], [1])) is .Err(Error.TooLong { bytes: 1, left: 0 })
+        assert (try b.append(loads[2], bytes(size - 6999, 9))) is .Err(Error.TooLong { .. })
+        assert (try b.append(theirs, [1])) is .Err(Error.Foreign) && (try b.commit(theirs)) is .Err(Error.Foreign)
+        // A load of a bank with the same generation, which the caller must not make. There is no such part here.
+        assert (try b.commit(Load { part: 4, ..loads[0] })) is .Err(Error.Foreign)
+        let whole: Vec<buffers.Mapping> = []
+        for i in [1u64, 3, 0] {
+            let w = b.commit(loads[i])?
+            whole.push(w)
+            assert w.at == b.held[0].mapping.at + i * (CHUNK + 0x2000) && w.buffer.bytes == CHUNK + 0x2000 && keeps(b, d, w, bytes(size, i))?
+            b.ready([w])?
+            assert (try b.commit(loads[i])) is .Err(Error.WrongState(.Sealed)) && (try b.append(loads[i], [])) is .Err(Error.WrongState(.Sealed))
+        }
+        for w in whole { b.verify(w)? }
+        assert (try b.commit(loads[2])) is .Err(Error.Unfinished { written: 7000, .. })
+        b.close()?
+        other.close()?
+        assert left(m) == (0, 0) && b.used() == 0
+    }
+}
+
+test "weights that no launch could read" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 1)
+        let before = calls(m)
+        for role in [ROLES, 6, std.u64.MAX] {
+            assert (try b.begin_weight(role, 100)) is .Err(Error.Role(r)) && r == role && (try b.expect_weight(role, 100)) is .Err(Error.Role(_))
+        }
+        for size in [0u64, queue.KERNEL_AT + 1, std.u64.MAX, std.u64.MAX - 0xfff] {
+            assert (try b.begin_weight(0, size)) is .Err(Error.Size(s)) && s == size && (try b.expect_weight(0, size)) is .Err(Error.Size(_))
+        }
+        // Announcing takes nothing, however much it is.
+        for _ in 0..3 { b.expect_weight(0, queue.KERNEL_AT)? }
+        // A small one, because without the budget the mock would really make it.
+        let small = Bank.new(d, 0x1000, 2)
+        assert (try small.begin_weight(0, 0x1001)) is .Err(Error.Budget { need: 0x2000, left: 0x1000 })
+        assert calls(m) == before && b.used() == 0 && made(b) == 0
+        let odd = Bank.new(d, PLENTY, 0x100000000)
+        assert (try odd.begin_weight(0, 1)) is .Err(Error.NoNames) && calls(m) == before
+        b.close()?
+    }
+}
+
+test "a budget for less than a block" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, 0x5000, 1)
+        for _ in 0..8 { b.expect_weight(1, 0x1000)? }
+        let first = calls(m)
+        // Eight pages are too many. Each alone is not, and the kernel hears nothing of the eight.
+        let one = pooled(mut b, 1, bytes(0x1000, 1))?
+        assert made(b) == 1 && b.used() == 0x1000 && calls(m) == first + 4
+        let _ = b.begin_weight(2, 0x2000)?
+        let two = pooled(mut b, 1, bytes(0x1000, 2))?
+        let before = calls(m)
+        assert (try b.begin_weight(0, 0x1001)) is .Err(Error.Budget { need: 0x2000, left: 0x1000 }) && calls(m) == before
+        // Refused, and nothing of it is left. The others are as they were, and what fits still comes.
+        b.ready([one, two])?
+        let three = pooled(mut b, 1, bytes(0x1000, 3))?
+        assert (try b.begin_weight(1, 1)) is .Err(Error.Budget { need: 0x1000, left: 0 }) && b.used() == 0x5000
+        assert keeps(b, d, one, bytes(0x1000, 1))? && keeps(b, d, two, bytes(0x1000, 2))? && keeps(b, d, three, bytes(0x1000, 3))?
+        b.close()?
+        assert left(m) == (0, 0) && b.used() == 0
+    }
+    // The kernel makes the block larger. Within the budget the room is used. Beyond it the block goes back, and one comes alone.
+    for (budget, blocks, used) in [(0x8000u64, 1u64, 0x6000u64), (0x5000, 2, 0x1000)] {
+        let m = mock()
+        defer done(move m)
+        m.with { mut k => k.grow = .Some((0, 0x2000)) }
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let b = Bank.new(d, budget, 1)
+            for _ in 0..4 { b.expect_weight(3, 9)? }
+            let one = pooled(mut b, 3, bytes(9, 1))?
+            assert made(b) == blocks && b.used() == used && left(m) == (1, 1)
+            if blocks == 1 {
+                let more = [pooled(mut b, 3, bytes(9, i))? for i in 2..7]
+                assert made(b) == 1 && more[4].at == one.at + 0x5000
+                b.ready(more)?
+            }
+            b.ready([one])?
+            b.close()?
+            assert left(m) == (0, 0) && b.used() == 0
+        }
+    }
+}
+
+// `commit` answers for its own weight. A byte that changed in a neighbour shows when that one is looked at.
+test "bytes that changed in a block" {
+    for (page, place, own) in [(1u64, 0u64, true), (1, 2999, true), (1, 3000, true), (1, 4095, true), (0, 4095, false), (2, 0, false)] {
+        let m = mock()
+        defer done(move m)
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let b = Bank.new(d, PLENTY, 1)
+            for _ in 0..3 { b.expect_weight(0, 3000)? }
+            let before = pooled(mut b, 0, bytes(3000, 1))?
+            let load = b.begin_weight(0, 3000)?
+            let after = pooled(mut b, 0, bytes(3000, 3))?
+            let at = page * 0x1000 + place
+            if place < 3000 {
+                b.append(load, bytes(3000, 2))?
+                d.write(before.buffer, at, [d.read(before.buffer, at, 1)?[0] ^ 0x40])?
+                let got = try b.commit(load)
+                assert got.is_err() == own
+                if own { assert got is .Err(Error.Mismatch) && (try b.ready([before])) is .Err(Error.Ended(.Failed)) }
+            } else {
+                // The padding is written by `commit` itself, so this one can only change behind it.
+                b.append(load, bytes(3000, 2))?
+                let w = b.commit(load)?
+                b.verify(w)?
+                d.write(before.buffer, at, [0x40])?
+                assert (try b.verify(w)).is_err() == own
+            }
+            if !own {
+                b.ready([before, after])?
+                let (hurt, fine) = if page == 0 { (before, after) } else { (after, before) }
+                b.verify(fine)?
+                assert (try b.verify(hurt)) is .Err(Error.Mismatch) && (try b.begin_weight(0, 1)) is .Err(Error.Ended(.Failed))
+            }
+            b.close()?
+            assert left(m) == (0, 0) && b.used() == 0
+        }
+    }
+}
+
+/// Three weights in two blocks, one of them in parts, and a look at the first.
+priv fn pooled_scenario(mut b: Bank) -> Went needs { queue.Kernel } {
+    let went = Went { weights: [], error: .None }
+    let got = try {
+        for _ in 0..2 { b.expect_weight(0, 5000)? }
+        let load = b.begin_weight(0, 5000)?
+        b.append(load, bytes(5000, 1).view_of()[..4000])?
+        went.weights.push(pooled(mut b, 2, bytes(300, 2))?)
+        b.append(load, bytes(5000, 1).view_of()[4000..])?
+        went.weights.push(b.commit(load)?)
+        went.weights.push(pooled(mut b, 0, bytes(5000, 3))?)
+        b.verify(went.weights[1])?
+    }
+    if got is .Err(why) { went.error = .Some(why) }
+    went
+}
+
+test "a fault in every call of a pooled load" {
+    let clean = mock()
+    defer done(move clean)
+    let from: u64 = 0
+    let to: u64 = 0
+    provide { queue.Kernel.Pretended(clean) } {
+        let d = started()?
+        from = calls(clean)
+        let b = Bank.new(d, PLENTY, 1)
+        assert pooled_scenario(mut b).error.is_none() && made(b) == 2
+        b.close()?
+        to = calls(clean)
+    }
+    // Two blocks made and mapped, four parts and three runs of zeros, four looks. Then each block asked about, unmapped and closed.
+    assert to - from == 2 * 2 + 4 + 3 + 4 + 2 * 3
+    let all_back: u64 = 0
+    let silent: u64 = 0
+    for how in [queue.How.Refuse(EIO), .Refuse(12), .Lie(EIO), .Vanish, .Mute, .Delay(3), .Slow(2), .Hollow] {
+        for at in from..to {
+            let m = mock()
+            defer done(move m)
+            m.with { mut k => k.faults.push(queue.Fault { at, how }) }
+            provide { queue.Kernel.Pretended(m) } {
+                let d = started()?
+                let b = Bank.new(d, PLENTY, 1)
+                let went = pooled_scenario(mut b)
+                let usable = (try b.ready(went.weights)).is_ok()
+                assert usable == went.error.is_none()
+                let quick = how is .Vanish | .Mute | .Delay(_)
+                if usable {
+                    let before = calls(m)
+                    m.with { mut k => for f in mut k.faults { if f.at >= before { f.at += 3 } } }
+                    assert keeps(b, d, went.weights[0], bytes(300, 2))? && keeps(b, d, went.weights[1], bytes(5000, 1))? && keeps(b, d, went.weights[2], bytes(5000, 3))?
+                }
+                let ended = try b.close()
+                let last = calls(m)
+                if quick {
+                    silent += 1
+                    assert last == at + (if usable { 4 } else { 1 }) && ended.is_err()
+                } else if ended.is_ok() {
+                    all_back += 1
+                    assert b.used() == 0
+                    if !(how is .Hollow) { assert left(m).1 == 0 }
+                } else { assert b.used() > 0 }
+                // A block is never closed or unmapped twice, not even if closing it went wrong.
+                assert count(m, "drm_gem_close") <= made(b) && count(m, "drm_nouveau_vm_bind") <= 2 * made(b)
+                assert (try b.close()) is .Err(Error.Ended(_)) && calls(m) == last && calm(m)
+            }
+        }
+    }
+    assert silent == 3 * (to - from) && all_back > 0
+}
+
+test "a block that is in use" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 1)
+        let words = b.allocate(100, .System)?
+        let out = b.allocate(100, .System)?
+        for _ in 0..3 { b.expect_weight(0, 6000)? }
+        let one = pooled(mut b, 0, bytes(6000, 1))?
+        m.with { mut k => k.pace = 20 }
+        fence(d, words, out.at)?
+        assert !d.idle(one.buffer)?
+        // The next weight goes beside the first while the work runs. No address of it is known, so there is nothing to wait for.
+        let two = pooled(mut b, 0, bytes(6000, 2))?
+        assert !d.idle(one.buffer)? && two.buffer.handle == one.buffer.handle && two.at == one.at + 0x2000
+        b.ready([two])?
+        assert keeps(b, d, one, bytes(6000, 1))?
+        // `close` waits, once for the block.
+        let before = count(m, "drm_gem_close")
+        b.close()?
+        assert count(m, "drm_gem_close") == before + 3 && left(m) == (0, 0) && calm(m)
+    }
+    // If it takes too long, or somebody has doubts, the block stays with all that is in it.
+    for doubt in [false, true] {
+        let m = mock()
+        defer done(move m)
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let b = Bank.new(d, PLENTY, 1)
+            b.patience = 5
+            let words = b.allocate(100, .System)?
+            for _ in 0..2 { b.expect_weight(0, 6000)? }
+            let one = pooled(mut b, 0, bytes(6000, 1))?
+            m.with { mut k => k.pace = 1000 }
+            fence(d, words, words.at + 64)?
+            if doubt { b.poison() } else { assert (try b.close()) is .Err(Error.Busy) }
+            let before = calls(m)
+            assert (try b.close()) is .Err(Error.Ended(.Kept)) && (try b.begin_weight(0, 6000)) is .Err(Error.Ended(.Kept))
+            assert (try b.ready([one])) is .Err(Error.Ended(.Kept)) && calls(m) == before && left(m) == (2, 2) && b.used() == 0x5000 && calm(m)
+        }
+    }
+}

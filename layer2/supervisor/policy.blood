@@ -1,0 +1,54 @@
+/// What a person decided beforehand: the limits, this card's history and the build of nouveau whose sources they have seen proved.
+///
+/// A policy can only tighten. It can't stand in for a source, and nothing in it makes a synthetic tree a live one.
+namespace supervisor
+
+const POLICY_SCHEMA: str = "k80-supervisor-policy/1"
+const POLICY_MAX_BYTES: u64 = 65_536
+const KNOWN_LOG_MAX: u64 = 64
+/// Two looks. With less the second one would always be too late.
+const STALE_MS_MIN: u64 = 200
+
+@std.Json(deny_unknown_fields)
+@derive(Eq, Show, std.Json)
+pub struct Policy {
+    pub schema: str
+    /// Of the module as it is loaded, from its notes in sysfs. 40 hex digits.
+    pub nouveau_build_id: str
+    /// Warnings and errors about the watched devices that were in the log before the watch and that a person accepted, letter for letter.
+    /// Each counts for one record.
+    pub known_log: Vec<str>
+    pub guard: hwmon.GuardConfig
+}
+
+priv fn demand(ok: bool, why: str) fails { Stop } {
+    if !ok { fail Stop.Unusable { why: why.clone() } }
+}
+
+/// The digest is of the bytes that are parsed, so nobody can change the file in between.
+pub fn read_policy(path: str, digest: Option<str>) -> Policy needs { std.sys.Fs } fails { Stop } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, POLICY_MAX_BYTES) catch {
+        std.sys.IoError { .. } => fail Stop.Unusable { why: "the policy '${shown(path)}' can't be read as a regular file of at most $POLICY_MAX_BYTES bytes" }
+    }
+    if digest is .Some(want) {
+        let have = std.enc.hex_str(std.crypto.sha256(bytes))
+        demand(have == want, "the policy has the SHA-256 $have, not ${shown(want)}")?
+    }
+    let text = bytes.to_str() catch { std.Malformed { .. } => fail Stop.Unusable { why: "the policy isn't text" } }
+    parse_policy(text)?
+}
+
+pub fn parse_policy(text: str) -> Policy fails { Stop } {
+    let p = std.json.decode<Policy>(text) catch { bad => fail Stop.Unusable { why: "the policy: ${bad.format()}" } }
+    demand(p.schema == POLICY_SCHEMA, "the policy's schema is '${shown(p.schema)}', not '$POLICY_SCHEMA'")?
+    demand(p.nouveau_build_id.len() == 40 && lower_hex(p.nouveau_build_id), "the policy's nouveau_build_id isn't 40 hex digits")?
+    demand(p.known_log.len() <= KNOWN_LOG_MAX, "the policy accepts more than $KNOWN_LOG_MAX records of the log")?
+    for entry in p.known_log {
+        demand(!always_wrong(Record { facility: 0, level: 0, number: 0, text: entry.clone(), device: .None }), "nobody can accept '${shown(entry)}'")?
+    }
+    hwmon.check_config(p.guard) catch { hwmon.InputError { detail } => fail Stop.Unusable { why: "the policy's guard, $detail" } }
+    demand(p.guard.stale_ms >= STALE_MS_MIN, "the policy's guard has a stale_ms of ${p.guard.stale_ms}, at least $STALE_MS_MIN are needed")?
+    demand(p.guard.require_ecc, "the policy's guard doesn't need ECC")?
+    demand(p.guard.require_enforced_cap, "the policy's guard doesn't need an enforced power cap")?
+    p
+}

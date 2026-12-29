@@ -1,0 +1,5 @@
+Package {
+    name: "cubin_emit"
+    entry: "cubin_emit.main"
+    deps: [Dep { name: "sm37", caps: [] }]
+}

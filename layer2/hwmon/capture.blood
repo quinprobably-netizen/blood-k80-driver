@@ -1,0 +1,126 @@
+/// The two capture streams: `trace.jsonl` with the times of the sysfs snapshots, and an optional file
+/// with memory-error counters. One JSON object a line: a header, the records, and a trailer that says
+/// when the capture ended and how many records it has. A stream that was cut off has no trailer.
+namespace hwmon
+
+const TRACE_SCHEMA: str = "k80-hwmon-trace/1"
+const ECC_SCHEMA: str = "k80-ecc-capture/1"
+const STREAM_MAX_BYTES: u64 = 67_108_864
+
+@std.Json(deny_unknown_fields)
+@derive(Eq, Show, std.Json)
+pub struct TraceHeader {
+    pub schema: str
+    /// `/proc/sys/kernel/random/boot_id` of the machine. Both clocks and volatile counters start over with it.
+    pub boot_id: str
+    /// PCI addresses, lower one first. The per-die limits follow this order.
+    pub die0: str
+    pub die1: str
+}
+
+@std.Json(deny_unknown_fields)
+@derive(Eq, Show, std.Json)
+pub struct EccHeader {
+    pub schema: str
+    pub boot_id: str
+    pub die0: str
+    pub die1: str
+    /// What read the counters, in the capturer's words. Nothing here can check it.
+    pub source: str
+}
+
+/// Sample `seq` is the snapshot in `samples/` with that number, six digits wide.
+@std.Json(deny_unknown_fields)
+@derive(Copy, Eq, Show, std.Json)
+pub struct SampleLine {
+    pub seq: u64
+    pub began_ns: u64
+    pub ended_ns: u64
+}
+
+@std.Json(deny_unknown_fields)
+@derive(Copy, Eq, Show, std.Json)
+pub struct Trailer {
+    pub end_ns: u64
+    pub records: u64
+}
+
+pub struct Stream {
+    which: str
+    /// Why the guard trips if this stream turns out broken.
+    broken: TripReason
+    lines: Vec<str>
+    next: u64
+}
+
+/// Splits off the header, which has to be there: without it nobody can tell what the file is.
+priv fn open_stream(which: str, broken: TripReason, path: str) -> Stream needs { std.sys.Fs } fails { InputError } {
+    let lines = read_input(which, path, STREAM_MAX_BYTES)?.split("\n")
+    // A complete file ends in a newline, so the last piece is empty. Whatever else is there was cut off:
+    // it stays, and the empty line after it is no trailer.
+    if lines[lines.len() - 1] == "" { lines.truncate(lines.len() - 1) } else { lines.push("") }
+    demand(lines.len() > 0, "$which: '$path' is empty")?
+    Stream { which: which.clone(), broken, lines, next: 1 }
+}
+
+pub fn Stream.header<T: std.Json>(s: Stream) -> T fails { InputError } {
+    std.json.decode<T>(s.lines[0]) catch {
+        bad => fail InputError { detail: "${s.which} line 1: ${bad.format()}" }
+    }
+}
+
+/// The next record, or `.None` at the last line.
+pub fn Stream.record<T: std.Json>(mut s: Stream) -> Option<T> fails { Fault } {
+    if s.next + 1 >= s.lines.len() { return .None }
+    let at = s.next
+    s.next += 1
+    .Some(std.json.decode<T>(s.lines[at]) catch {
+        bad => fail s.fault(at, bad.format())
+    })
+}
+
+/// Checks the last line against the number of records and answers when the capture ended.
+pub fn Stream.end(s: Stream) -> u64 fails { Fault } {
+    let at = s.lines.len() - 1
+    if at == 0 { fail s.fault(0, "nothing follows the header") }
+    let t = std.json.decode<Trailer>(s.lines[at]) catch {
+        bad => fail s.fault(at, "no trailer, so the capture was cut off: ${bad.format()}")
+    }
+    if t.records != at - 1 { fail s.fault(at, "${at - 1} records, the trailer says ${t.records}") }
+    t.end_ns
+}
+
+pub fn Stream.fault(s: Stream, line: u64, detail: str) -> Fault {
+    Fault { reason: s.broken, detail: "${s.which} line ${line + 1}: $detail" }
+}
+
+/// The PCI address a die's path ends in, such as `0000:03:00.0`.
+priv fn die_address(which: str, path: str) -> str fails { InputError } {
+    demand(path.len() > 0 && !path.starts_with("/"), "$which: '$path' must be relative, the same path in every snapshot")?
+    let parts = path.split("/")
+    let last = parts[parts.len() - 1]
+    demand(is_pci_address(last), "$which: '$path' must end in a PCI address like 0000:03:00.0")?
+    last.clone()
+}
+
+priv fn is_pci_address(s: str) -> bool {
+    if s.len() != 12 || s.byte(4) != ':' || s.byte(7) != ':' || s.byte(10) != '.' { return false }
+    for i in [0u64, 1, 2, 3, 5, 6, 8, 9, 11] {
+        if !is_lower_hex(s.byte(i)) { return false }
+    }
+    // A device has 32 slots of 8 functions.
+    s.byte(8) <= '1' && s.byte(11) <= '7'
+}
+
+priv fn is_lower_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }
+
+/// The form of `/proc/sys/kernel/random/boot_id`.
+priv fn is_boot_id(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..s.len() {
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash && s.byte(i) != '-' { return false }
+        if !dash && !is_lower_hex(s.byte(i)) { return false }
+    }
+    true
+}

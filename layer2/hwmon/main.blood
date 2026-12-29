@@ -1,0 +1,222 @@
+/// CLI for the NVML-independent K80 Linux hwmon sensor reader and the offline guard over its captures.
+///
+///   hwmon read [--root MOCK_ROOT] [--pretty] DIE0_DIR DIE1_DIR
+///   hwmon latch-init FILE
+///   hwmon replay --root CAPTURE --config FILE --latch FILE [--ecc FILE] [--steps] [--pretty] DIE0 DIE1
+///
+/// Never defaults to host `/sys`, never scans outside the explicit directories,
+/// never authorizes telemetry, and never writes a lease. The latch is the only file it writes.
+///
+/// Exit status:
+///   0  `read`: both dies validated and read; JSON report printed on stdout
+///      `replay`: nothing tripped, which is no permission; JSON report on stdout
+///   1  fail-closed validation, parsing, or I/O error (diagnostic on stderr)
+///   2  CLI usage error (usage message on stderr)
+///   3  `replay`: tripped now or earlier; JSON report on stdout, the cause on stderr
+namespace hwmon
+
+const USAGE: str = """
+    usage: hwmon read [--root MOCK_ROOT] [--pretty] DIE0_DIR DIE1_DIR
+           hwmon latch-init FILE
+           hwmon replay --root CAPTURE --config FILE --latch FILE [--ecc FILE] [--steps] [--pretty] DIE0 DIE1
+    """
+
+@derive(Eq, Show)
+pub struct UsageError {
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct CliRequest {
+    pub mock_root: Option<str>
+    pub pretty: bool
+    pub die0_dir: str
+    pub die1_dir: str
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run(std.os.args().view_of()) }
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() > 0 && args[0] == "replay" { return run_replay(args) }
+    if args.len() > 0 && args[0] == "latch-init" { return run_latch_init(args) }
+    let parsed = try parse_cli(args)
+    let req = match parsed {
+        .Ok(r) => r
+        .Err(u) => return usage(u)
+    }
+    let read_res = match req.mock_root {
+        .Some(root) => try read_board_under(root, req.die0_dir, req.die1_dir)
+        .None => try read_board(req.die0_dir, req.die1_dir)
+    }
+    let report = match read_res {
+        .Ok(r) => r
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.describe()}")
+            return 1
+        }
+    }
+    if print_json(std.json.encode(report), req.pretty) { 0 } else { 1 }
+}
+
+priv fn usage(u: UsageError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage error: ${u.detail}")
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}
+
+/// False, with a diagnostic, if stdout didn't take the whole report.
+priv fn print_json(encoded: str, pretty: bool) -> bool needs { std.sys.Stdio } {
+    let out = if pretty {
+        std.json.format_pretty(encoded) catch {
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("error: internal JSON formatting failure")
+                return false
+            }
+        }
+    } else {
+        encoded.clone()
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("$out\n")) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to write report to stdout")
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_latch_init(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 2 || args[1].starts_with("-") || args[1] == "" {
+        return usage(UsageError { detail: "latch-init takes one file" })
+    }
+    init_latch(args[1]) catch {
+        InputError { detail } => {
+            std.sys.Stdio.eprintln("error: $detail")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn run_replay(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let parsed = try parse_replay(args)
+    let req = match parsed {
+        .Ok(r) => r
+        .Err(u) => return usage(u)
+    }
+    let report = replay(req) catch {
+        InputError { detail } => {
+            std.sys.Stdio.eprintln("error: $detail")
+            return 1
+        }
+    }
+    if report.trip is .Some(t) {
+        std.sys.Stdio.eprintln("${if report.verdict == .Latched { "latched" } else { "tripped" }}: ${t.detail}")
+    }
+    if !report.latch_saved { std.sys.Stdio.eprintln("error: the latch could not be saved and now refuses every replay") }
+    let printed = print_json(std.json.encode(report), req.pretty)
+    // A trip outranks trouble with the output.
+    if report.verdict != .NoTrip { return 3 }
+    if printed && report.latch_saved { 0 } else { 1 }
+}
+
+pub fn parse_cli(args: [str]) -> CliRequest fails { UsageError } {
+    if args.len() == 0 {
+        fail UsageError { detail: "missing subcommand" }
+    }
+    if args[0] != "read" {
+        fail UsageError { detail: "unknown subcommand '${args[0]}'" }
+    }
+    let mock_root: Option<str> = .None
+    let pretty = false
+    let positionals: Vec<str> = []
+    let i: u64 = 1
+    let end_of_flags = false
+    while i < args.len() {
+        let arg = args[i]
+        if !end_of_flags && arg == "--" {
+            end_of_flags = true
+            i += 1
+        } else if !end_of_flags && arg == "--root" {
+            if mock_root is .Some(_) {
+                fail UsageError { detail: "--root specified more than once" }
+            }
+            if i + 1 >= args.len() {
+                fail UsageError { detail: "--root requires a directory argument" }
+            }
+            mock_root = .Some(args[i + 1].clone())
+            i += 2
+        } else if !end_of_flags && arg == "--pretty" {
+            if pretty {
+                fail UsageError { detail: "--pretty specified more than once" }
+            }
+            pretty = true
+            i += 1
+        } else if !end_of_flags && arg.starts_with("-") {
+            fail UsageError { detail: "unknown option '$arg'" }
+        } else {
+            positionals.push(arg.clone())
+            i += 1
+        }
+    }
+    if positionals.len() != 2 {
+        fail UsageError { detail: "expected exactly 2 explicit PCI device directories, got ${positionals.len()}" }
+    }
+    CliRequest {
+        mock_root
+        pretty
+        die0_dir: positionals[0].clone()
+        die1_dir: positionals[1].clone()
+    }
+}
+
+pub fn parse_replay(args: [str]) -> ReplayRequest fails { UsageError } {
+    let root: Option<str> = .None
+    let config: Option<str> = .None
+    let latch: Option<str> = .None
+    let ecc: Option<str> = .None
+    let steps = false
+    let pretty = false
+    let dies: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "--root" => root = option_value(args, mut i, root)?
+            "--config" => config = option_value(args, mut i, config)?
+            "--latch" => latch = option_value(args, mut i, latch)?
+            "--ecc" => ecc = option_value(args, mut i, ecc)?
+            "--steps" => steps = switch(arg, steps)?
+            "--pretty" => pretty = switch(arg, pretty)?
+            _ => {
+                if arg.starts_with("-") { fail UsageError { detail: "unknown option '$arg'" } }
+                dies.push(arg.clone())
+            }
+        }
+        i += 1
+    }
+    if dies.len() != 2 { fail UsageError { detail: "expected exactly 2 PCI device paths, got ${dies.len()}" } }
+    let .Some(root_dir) = root else { fail UsageError { detail: "replay needs --root" } }
+    let .Some(config_file) = config else { fail UsageError { detail: "replay needs --config" } }
+    let .Some(latch_file) = latch else { fail UsageError { detail: "replay needs --latch" } }
+    ReplayRequest {
+        root: root_dir, config: config_file, latch: latch_file, ecc, steps, pretty,
+        die0: dies[0].clone(), die1: dies[1].clone()
+    }
+}
+
+/// The argument after option `i`, and moves `i` to it.
+priv fn option_value(args: [str], mut i: u64, was: Option<str>) -> Option<str> fails { UsageError } {
+    let name = args[i]
+    if was is .Some(_) { fail UsageError { detail: "$name specified more than once" } }
+    i += 1
+    if i >= args.len() || args[i] == "" { fail UsageError { detail: "$name requires an argument" } }
+    .Some(args[i].clone())
+}
+
+priv fn switch(name: str, was: bool) -> bool fails { UsageError } {
+    if was { fail UsageError { detail: "$name specified more than once" } }
+    true
+}

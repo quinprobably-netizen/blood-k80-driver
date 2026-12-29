@@ -1,0 +1,49 @@
+namespace qmodel
+
+// Which bytes of a die's bank belong to which matrix. A model may be larger than the bank, so the bank is a ring: a new
+// half goes behind the last one, and the oldest halves that are in its way are forgotten. Only offsets are decided here.
+
+/// A half that was put down. The serial number tells it from an earlier or later stay of the same matrix.
+@derive(Copy, Eq, Show)
+struct Stay { matrix: u64, serial: u64, begin: u64, end: u64 }
+
+struct Ring {
+    priv first: u64
+    priv end: u64
+    priv next: u64
+    /// In the order in which they came. Those before `head` are gone.
+    priv stays: Vec<Stay>
+    priv head: u64
+}
+
+fn Ring.new(first: u64, bytes: u64) -> Ring {
+    Ring { first, end: first + bytes, next: first, stays: [], head: 0 }
+}
+
+fn Ring.room(r: Ring) -> u64 { r.end - r.first }
+
+/// Takes `bytes` for a matrix. Returns where they start. Whatever had to go is added to `gone`. Nothing changes if the ring
+/// is too small for it.
+fn Ring.take(mut r: Ring, matrix: u64, serial: u64, bytes: u64, mut gone: Vec<Stay>) -> Option<u64> {
+    if bytes == 0 || bytes > r.room() { return .None }
+    if bytes > r.end - r.next {
+        // The rest of the last lap lies behind here. It is older than everything in front.
+        while r.head < r.stays.len() && r.stays[r.head].begin >= r.next { r.drop_oldest(mut gone) }
+        r.next = r.first
+    }
+    let begin = r.next
+    let end = begin + bytes
+    while r.head < r.stays.len() && r.stays[r.head].begin < end && r.stays[r.head].end > begin { r.drop_oldest(mut gone) }
+    r.stays.push(Stay { matrix, serial, begin, end })
+    r.next = end
+    .Some(begin)
+}
+
+priv fn Ring.drop_oldest(mut r: Ring, mut gone: Vec<Stay>) {
+    gone.push(r.stays[r.head])
+    r.head += 1
+    if r.head > 64 && 2 * r.head > r.stays.len() {
+        r.stays = r.stays.slice(r.head, r.stays.len())
+        r.head = 0
+    }
+}

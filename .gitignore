@@ -1,0 +1,15 @@
+# Private builds, local compiler state and staged worker packages
+.blood/
+__pycache__/
+*.py[cod]
+dist/
+*.o
+*.so
+*.so.*
+*.cubin
+*.bin
+*.safetensors
+*.trace
+*.core
+.env
+.env.*

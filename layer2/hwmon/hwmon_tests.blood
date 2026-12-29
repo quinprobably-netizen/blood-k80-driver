@@ -1,0 +1,486 @@
+/// Unit and adverse fixture tests for the NVML-independent K80 hwmon sensor reader.
+namespace hwmon
+
+// --- Helpers for constructing virtual (`MemFs`) and on-disk (`TempDir`) sysfs trees
+
+priv fn make_die(dir: str, chip: str, vendor: str, device: str, driver: str, temp: Option<str>, power: Option<str>)
+needs { std.sys.Fs } fails { std.sys.IoError } {
+    let chip_dir = "$dir/hwmon/$chip"
+    std.sys.Fs.make_dir_all(chip_dir)?
+    std.sys.Fs.write("$dir/vendor", std.bytes.of_str(vendor))?
+    std.sys.Fs.write("$dir/device", std.bytes.of_str(device))?
+    std.sys.Fs.write("$chip_dir/name", std.bytes.of_str(driver))?
+    if temp is .Some(t) {
+        std.sys.Fs.write("$chip_dir/temp1_input", std.bytes.of_str(t))?
+    }
+    if power is .Some(p) {
+        std.sys.Fs.write("$chip_dir/power1_input", std.bytes.of_str(p))?
+    }
+}
+
+priv fn make_valid_board(root: str, p0: Option<str>, p1: Option<str>) -> (str, str)
+needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d0 = "$root/0000:03:00.0"
+    let d1 = "$root/0000:04:00.0"
+    make_die(d0, "hwmon0", "0x10de\n", "0x102d\n", "nouveau\n", .Some("45000\n"), p0)?
+    make_die(d1, "hwmon1", "0x10de\n", "0x102d\n", "nouveau\n", .Some("48500\n"), p1)?
+    (d0, d1)
+}
+
+// --- Strict parser unit tests
+
+test "parse_pci_id strict Linux hex format" {
+    assert (parse_pci_id("0x10de\n")?) == 0x10de
+    assert (parse_pci_id("0x102d\n")?) == 0x102d
+    assert (parse_pci_id("0x0000\n")?) == 0x0000
+    assert (parse_pci_id("0xffff\n")?) == 0xffff
+
+    assert (try parse_pci_id("")) is .Err(.Empty)
+    assert (try parse_pci_id("\n")) is .Err(.Empty)
+    assert (try parse_pci_id("0x10de")) is .Err(.MissingNewline)
+    assert (try parse_pci_id("0x10de\r\n")) is .Err(.Malformed { .. })
+    assert (try parse_pci_id("0x10de\n\n")) is .Err(.Malformed { .. })
+    assert (try parse_pci_id(" 0x10de\n")) is .Err(.Malformed { .. })
+    assert (try parse_pci_id("0x10de \n")) is .Err(.Malformed { .. })
+    assert (try parse_pci_id("0X10de\n")) is .Err(.Malformed { .. })
+    assert (try parse_pci_id("0x10DE\n")) is .Err(.Malformed { .. })
+    assert (try parse_pci_id("10de\n")) is .Err(.Malformed { .. })
+    assert (try parse_pci_id("0x10d\n")) is .Err(.Malformed { .. })
+    assert (try parse_pci_id("0x010de\n")) is .Err(.Malformed { .. })
+    assert (try parse_pci_id("0x10dg\n")) is .Err(.Malformed { .. })
+}
+
+test "parse_hwmon_name and chip_id strict Linux format" {
+    assert (parse_hwmon_name("nouveau\n")?) == "nouveau"
+    assert (parse_hwmon_name("k10temp\n")?) == "k10temp"
+    assert (try parse_hwmon_name("")) is .Err(.Empty)
+    assert (try parse_hwmon_name("nouveau")) is .Err(.MissingNewline)
+    assert (try parse_hwmon_name("nouveau \n")) is .Err(.Malformed { .. })
+    assert (try parse_hwmon_name(" nouveau\n")) is .Err(.Malformed { .. })
+    assert (try parse_hwmon_name("nouveau\r\n")) is .Err(.Malformed { .. })
+    assert (try parse_hwmon_name("nouveau-gpu\n")) is .Err(.Malformed { .. })
+    assert (try parse_hwmon_name("nouveau*\n")) is .Err(.Malformed { .. })
+
+    assert (parse_hwmon_chip_id("hwmon0")?) == 0
+    assert (parse_hwmon_chip_id("hwmon1")?) == 1
+    assert (parse_hwmon_chip_id("hwmon42")?) == 42
+    assert (parse_hwmon_chip_id("hwmon2147483647")?) == 2_147_483_647
+    assert (try parse_hwmon_chip_id("")) is .Err(.Malformed { .. })
+    assert (try parse_hwmon_chip_id("hwmon")) is .Err(.Malformed { .. })
+    assert (try parse_hwmon_chip_id("hwmon00")) is .Err(.Malformed { .. })
+    assert (try parse_hwmon_chip_id("hwmon01")) is .Err(.Malformed { .. })
+    assert (try parse_hwmon_chip_id("hwmon-1")) is .Err(.Malformed { .. })
+    assert (try parse_hwmon_chip_id("hwmon+1")) is .Err(.Malformed { .. })
+    assert (try parse_hwmon_chip_id("hwmon1a")) is .Err(.Malformed { .. })
+    assert (try parse_hwmon_chip_id("hwmon2147483648")) is .Err(.Malformed { .. })
+    assert (try parse_hwmon_chip_id("sensor0")) is .Err(.Malformed { .. })
+}
+
+test "parse_temp_millicelsius strict Linux integer and bounds" {
+    assert (parse_temp_millicelsius("1000\n")?) == 1_000
+    assert (parse_temp_millicelsius("45000\n")?) == 45_000
+    assert (parse_temp_millicelsius("45500\n")?) == 45_500
+    assert (parse_temp_millicelsius("150000\n")?) == 150_000
+
+    assert (try parse_temp_millicelsius("")) is .Err(.Empty)
+    assert (try parse_temp_millicelsius("\n")) is .Err(.Empty)
+    assert (try parse_temp_millicelsius("45000")) is .Err(.MissingNewline)
+    assert (try parse_temp_millicelsius("45000\r\n")) is .Err(.Malformed { .. })
+    assert (try parse_temp_millicelsius("45000\n\n")) is .Err(.Malformed { .. })
+    assert (try parse_temp_millicelsius(" 45000\n")) is .Err(.Malformed { .. })
+    assert (try parse_temp_millicelsius("45000 \n")) is .Err(.Malformed { .. })
+    assert (try parse_temp_millicelsius("+45000\n")) is .Err(.Malformed { .. })
+    assert (try parse_temp_millicelsius("045000\n")) is .Err(.Malformed { .. })
+    assert (try parse_temp_millicelsius("-0\n")) is .Err(.Malformed { .. })
+    assert (try parse_temp_millicelsius("45.0\n")) is .Err(.Malformed { .. })
+    assert (try parse_temp_millicelsius("0xafc8\n")) is .Err(.Malformed { .. })
+    assert (try parse_temp_millicelsius("99999999999999999999999\n")) is .Err(.Malformed { .. })
+
+    assert (try parse_temp_millicelsius("0\n")) is .Err(.OutOfRange { value: 0, .. })
+    assert (try parse_temp_millicelsius("-1\n")) is .Err(.OutOfRange { value: -1, .. })
+    assert (try parse_temp_millicelsius("-19\n")) is .Err(.OutOfRange { value: -19, .. })
+    assert (try parse_temp_millicelsius("-22\n")) is .Err(.OutOfRange { value: -22, .. })
+    assert (try parse_temp_millicelsius("45\n")) is .Err(.OutOfRange { value: 45, .. })
+    assert (try parse_temp_millicelsius("999\n")) is .Err(.OutOfRange { value: 999, .. })
+    assert (try parse_temp_millicelsius("150001\n")) is .Err(.OutOfRange { value: 150_001, .. })
+    assert (try parse_temp_millicelsius("255000\n")) is .Err(.OutOfRange { value: 255_000, .. })
+    assert (try parse_temp_millicelsius("45000000\n")) is .Err(.OutOfRange { value: 45_000_000, .. })
+}
+
+test "parse_power_microwatts strict Linux integer and bounds" {
+    assert (parse_power_microwatts("1000000\n")?) == 1_000_000
+    assert (parse_power_microwatts("35250000\n")?) == 35_250_000
+    assert (parse_power_microwatts("300000000\n")?) == 300_000_000
+
+    assert (try parse_power_microwatts("")) is .Err(.Empty)
+    assert (try parse_power_microwatts("35000000")) is .Err(.MissingNewline)
+    assert (try parse_power_microwatts("+35000000\n")) is .Err(.Malformed { .. })
+    assert (try parse_power_microwatts("035000000\n")) is .Err(.Malformed { .. })
+    assert (try parse_power_microwatts("35000000 \n")) is .Err(.Malformed { .. })
+    assert (try parse_power_microwatts("35000000.0\n")) is .Err(.Malformed { .. })
+    assert (try parse_power_microwatts("99999999999999999999999\n")) is .Err(.Malformed { .. })
+
+    assert (try parse_power_microwatts("0\n")) is .Err(.OutOfRange { value: 0, .. })
+    assert (try parse_power_microwatts("-19\n")) is .Err(.OutOfRange { value: -19, .. })
+    assert (try parse_power_microwatts("-22\n")) is .Err(.OutOfRange { value: -22, .. })
+    assert (try parse_power_microwatts("75\n")) is .Err(.OutOfRange { value: 75, .. })
+    assert (try parse_power_microwatts("75000\n")) is .Err(.OutOfRange { value: 75_000, .. })
+    assert (try parse_power_microwatts("999999\n")) is .Err(.OutOfRange { value: 999_999, .. })
+    assert (try parse_power_microwatts("300000001\n")) is .Err(.OutOfRange { value: 300_000_001, .. })
+    assert (try parse_power_microwatts("50000000000\n")) is .Err(.OutOfRange { value: 50_000_000_000, .. })
+}
+
+// --- Happy-path board reads (power supported, unsupported, asymmetric, hot die)
+
+test "read_board with power supported on both dies and realistic extra sysfs files" {
+    provide { std.sys.MemFs } {
+        let (d0, d1) = make_valid_board("/mock/pci", .Some("34500000\n"), .Some("38250000\n"))?
+        // Extra attributes a real Linux nouveau hwmon capture contains should be ignored cleanly.
+        std.sys.Fs.write("$d0/hwmon/hwmon0/update_interval", std.bytes.of_str("1000\n"))?
+        std.sys.Fs.write("$d0/hwmon/hwmon0/temp1_max", std.bytes.of_str("95000\n"))?
+        std.sys.Fs.write("$d0/hwmon/hwmon0/power1_crit", std.bytes.of_str("149000000\n"))?
+        // Unrelated broken sibling under /mock/pci must never be scanned.
+        std.sys.Fs.make_dir_all("/mock/pci/0000:05:00.0/hwmon/hwmon9")?
+        std.sys.Fs.write("/mock/pci/0000:05:00.0/vendor", std.bytes.of_str("CORRUPT"))?
+
+        let report = read_board_under("/mock/pci", "0000:03:00.0", "0000:04:00.0")?
+        assert report.die0.pci_dir == d0
+        assert report.die1.pci_dir == d1
+        assert report.die0.vendor_id == 0x10de
+        assert report.die0.device_id == 0x102d
+        assert report.die0.hwmon_chip == "hwmon0"
+        assert report.die1.hwmon_chip == "hwmon1"
+        assert report.die0.driver_name == "nouveau"
+        assert report.die0.temp_millicelsius == 45_000
+        assert report.die1.temp_millicelsius == 48_500
+        assert report.die0.power_microwatts == .Some(34_500_000)
+        assert report.die1.power_microwatts == .Some(38_250_000)
+        assert report.combined_power_microwatts == .Some(72_750_000)
+
+        let caps = report.capabilities
+        assert caps.temperature
+        assert caps.power_usage == .BothDies
+        assert !caps.power_cap_enforcement
+        assert !caps.ecc_counters
+        assert !caps.retired_pages
+        assert !caps.clock_telemetry
+        assert !caps.throttle_reasons
+        assert !caps.compute_process_isolation
+        assert !caps.telemetry_authorized
+        assert !caps.missing_nvml_capabilities.contains("power_usage")
+        assert caps.missing_nvml_capabilities.contains("power_cap_enforcement")
+        assert caps.missing_nvml_capabilities.contains("ecc_counters")
+        assert caps.missing_nvml_capabilities.contains("retired_pages")
+    }
+}
+
+test "read_board takes power1_cap only from a die that has it" {
+    provide { std.sys.MemFs } {
+        let (d0, d1) = make_valid_board("/mock/cap", .Some("34500000\n"), .Some("38250000\n"))?
+        std.sys.Fs.write("$d0/hwmon/hwmon0/power1_cap", std.bytes.of_str("97000000\n"))?
+        let half = read_board(d0, d1)?
+        assert half.die0.power_cap_microwatts == .Some(97_000_000) && half.die1.power_cap_microwatts is .None
+        assert !half.capabilities.power_cap_enforcement
+        std.sys.Fs.write("$d1/hwmon/hwmon1/power1_cap", std.bytes.of_str("111000000\n"))?
+        let both = read_board(d0, d1)?
+        assert both.die1.power_cap_microwatts == .Some(111_000_000) && both.capabilities.power_cap_enforcement
+        assert !both.capabilities.missing_nvml_capabilities.contains("power_cap_enforcement")
+        assert !both.capabilities.telemetry_authorized
+        // One that is there and can't be right fails the read.
+        std.sys.Fs.write("$d1/hwmon/hwmon1/power1_cap", std.bytes.of_str("0\n"))?
+        assert (try read_board(d0, d1)) is .Err(.OutOfRange { which: "die1.power1_cap", .. })
+    }
+}
+
+test "read_board when power1_input is absent does not fake 0" {
+    provide { std.sys.MemFs } {
+        let (d0, d1) = make_valid_board("/mock/nopwr", .None, .None)?
+        let report = read_board(d0, d1)?
+        assert report.die0.power_microwatts is .None
+        assert report.die1.power_microwatts is .None
+        assert report.combined_power_microwatts is .None
+        assert report.capabilities.power_usage == .Unsupported
+        assert !report.capabilities.telemetry_authorized
+        assert report.capabilities.missing_nvml_capabilities.contains("power_usage")
+        assert report.capabilities.missing_nvml_capabilities.contains("ecc_counters")
+        assert report.capabilities.missing_nvml_capabilities.contains("retired_pages")
+        assert report.capabilities.missing_nvml_capabilities.contains("power_cap_enforcement")
+
+        let encoded = std.json.encode(report)
+        assert encoded.contains("\"power_microwatts\":null")
+        assert encoded.contains("\"combined_power_microwatts\":null")
+        assert encoded.contains("\"telemetry_authorized\":false")
+    }
+}
+
+test "read_board with asymmetric power keeps missing die None and combined None" {
+    provide { std.sys.MemFs } {
+        let (d0, d1) = make_valid_board("/mock/asym", .Some("42000000\n"), .None)?
+        let report = read_board(d0, d1)?
+        assert report.die0.power_microwatts == .Some(42_000_000)
+        assert report.die1.power_microwatts is .None
+        assert report.combined_power_microwatts is .None
+        assert report.capabilities.power_usage == .SingleDieOnly
+        assert report.capabilities.missing_nvml_capabilities.contains("power_usage_incomplete_single_die")
+    }
+}
+
+test "read_board reads hot over-limit sensor values without acting as telemetry authorizer" {
+    provide { std.sys.MemFs } {
+        make_die("/mock/hot/d0", "hwmon0", "0x10de\n", "0x102d\n", "nouveau\n", .Some("85000\n"), .Some("145000000\n"))?
+        make_die("/mock/hot/d1", "hwmon1", "0x10de\n", "0x102d\n", "nouveau\n", .Some("92000\n"), .Some("148000000\n"))?
+        let report = read_board("/mock/hot/d0", "/mock/hot/d1")?
+        assert report.die0.temp_millicelsius == 85_000
+        assert report.die1.temp_millicelsius == 92_000
+        assert report.combined_power_microwatts == .Some(293_000_000)
+        assert !report.capabilities.telemetry_authorized
+    }
+}
+
+// --- Adverse fixtures: duplicate devices, root escapes, identity mismatches, chip ambiguity
+
+test "adverse duplicate PCI device dirs and symlink aliases fail closed" {
+    provide { std.sys.MemFs } {
+        let (d0, _d1) = make_valid_board("/mock/dup", .None, .None)?
+        std.sys.Fs.symlink(d0, "/mock/dup/alias_to_d0")?
+
+        assert (try read_board(d0, d0)) is .Err(.DuplicateDevice { .. })
+        assert (try read_board(d0, "/mock/dup/./0000:03:00.0")) is .Err(.DuplicateDevice { .. })
+        assert (try read_board(d0, "/mock/dup/alias_to_d0")) is .Err(.DuplicateDevice { .. })
+
+        // Distinct PCI dirs that claim the exact same Linux global hwmon<N> chip ID fail closed
+        make_die("/mock/dup/clone_die", "hwmon0", "0x10de\n", "0x102d\n", "nouveau\n", .Some("46000\n"), .None)?
+        assert (try read_board(d0, "/mock/dup/clone_die")) is .Err(.DuplicateHwmonChip { .. })
+    }
+}
+
+test "adverse mock root escape and root-as-die fail closed" {
+    provide { std.sys.MemFs } {
+        let (d0, _d1) = make_valid_board("/mock/root", .None, .None)?
+        make_die("/mock/outside/die", "hwmon2", "0x10de\n", "0x102d\n", "nouveau\n", .Some("44000\n"), .None)?
+        std.sys.Fs.symlink("/mock/outside/die", "/mock/root/escape_link")?
+
+        assert (try read_board_under("/mock/root", d0, "/mock/outside/die")) is .Err(.OutsideRoot { .. })
+        // Even a nonexistent path outside mock_root must be rejected lexically before probing outside
+        assert (try read_board_under("/mock/root", d0, "/sys/bus/pci/devices/0000:04:00.0")) is .Err(.OutsideRoot { .. })
+        assert (try read_board_under("/mock/root", "0000:03:00.0", "../outside/die")) is .Err(.OutsideRoot { .. })
+        assert (try read_board_under("/mock/root", "0000:03:00.0", "escape_link")) is .Err(.OutsideRoot { .. })
+        assert (try read_board_under("/mock/root", ".", "0000:04:00.0")) is .Err(.OutsideRoot { .. })
+        assert (try read_board("", "/mock/root/0000:04:00.0")) is .Err(.InvalidPath { .. })
+        assert (try read_board("/mock/root/0000:03:00.0", "")) is .Err(.InvalidPath { .. })
+    }
+}
+
+test "adverse vendor, device, and driver mismatches fail closed" {
+    provide { std.sys.MemFs } {
+        let (d0, d1) = make_valid_board("/mock/id", .None, .None)?
+
+        std.sys.Fs.write("$d0/vendor", std.bytes.of_str("0x1002\n"))?
+        assert (try read_board(d0, d1)) is .Err(.UnexpectedVendor { got: 0x1002, want: 0x10de, .. })
+        std.sys.Fs.write("$d0/vendor", std.bytes.of_str("0x10de\n"))?
+
+        std.sys.Fs.write("$d1/device", std.bytes.of_str("0x1028\n"))?
+        assert (try read_board(d0, d1)) is .Err(.UnexpectedDevice { got: 0x1028, want: 0x102d, .. })
+        std.sys.Fs.write("$d1/device", std.bytes.of_str("0x102d\n"))?
+
+        std.sys.Fs.write("$d1/hwmon/hwmon1/name", std.bytes.of_str("coretemp\n"))?
+        assert (try read_board(d0, d1)) is .Err(.UnexpectedDriver { .. })
+        std.sys.Fs.write("$d1/hwmon/hwmon1/name", std.bytes.of_str("nouveau\n"))?
+
+        // Missing mandatory files fail closed
+        std.sys.Fs.remove("$d0/vendor")?
+        assert (try read_board(d0, d1)) is .Err(.IoFailure { .. })
+        std.sys.Fs.write("$d0/vendor", std.bytes.of_str("0x10de\n"))?
+
+        std.sys.Fs.remove("$d0/device")?
+        assert (try read_board(d0, d1)) is .Err(.IoFailure { .. })
+        std.sys.Fs.write("$d0/device", std.bytes.of_str("0x102d\n"))?
+
+        std.sys.Fs.remove("$d0/hwmon/hwmon0/name")?
+        assert (try read_board(d0, d1)) is .Err(.IoFailure { .. })
+        std.sys.Fs.write("$d0/hwmon/hwmon0/name", std.bytes.of_str("nouveau\n"))?
+
+        std.sys.Fs.remove_tree("$d0/hwmon")?
+        let missing_hwmon = try read_board(d0, d1)
+        match missing_hwmon {
+            .Ok(_) => assert false
+            .Err(err) => {
+                assert err is .IoFailure { .. }
+                assert err.describe().contains("hwmon")
+            }
+        }
+    }
+}
+
+test "adverse missing, ambiguous, or malformed hwmon chip dirs fail closed" {
+    provide { std.sys.MemFs } {
+        let (d0, d1) = make_valid_board("/mock/chips", .None, .None)?
+
+        // Ambiguous: second hwmon chip dir
+        std.sys.Fs.make_dir_all("$d0/hwmon/hwmon9")?
+        std.sys.Fs.write("$d0/hwmon/hwmon9/name", std.bytes.of_str("nouveau\n"))?
+        assert (try read_board(d0, d1)) is .Err(.AmbiguousHwmonChip { count: 2, .. })
+        std.sys.Fs.remove_tree("$d0/hwmon/hwmon9")?
+
+        // Ambiguous: stray file inside hwmon/
+        std.sys.Fs.write("$d0/hwmon/stray", std.bytes.of_str("x"))?
+        assert (try read_board(d0, d1)) is .Err(.AmbiguousHwmonChip { count: 2, .. })
+        std.sys.Fs.remove("$d0/hwmon/stray")?
+
+        // Missing chip dir (empty hwmon/)
+        std.sys.Fs.remove_tree("$d0/hwmon/hwmon0")?
+        assert (try read_board(d0, d1)) is .Err(.NoHwmonChip { .. })
+
+        // Malformed chip dir name (leading zero)
+        std.sys.Fs.make_dir_all("$d0/hwmon/hwmon01")?
+        assert (try read_board(d0, d1)) is .Err(.InvalidHwmonChipName { .. })
+        std.sys.Fs.remove_tree("$d0/hwmon/hwmon01")?
+
+        // Regular file named hwmon0 instead of directory
+        std.sys.Fs.write("$d0/hwmon/hwmon0", std.bytes.of_str("not a dir\n"))?
+        assert (try read_board(d0, d1)) is .Err(.NotDirectory { .. })
+    }
+}
+
+test "adverse missing temp and present-but-bad power fail closed" {
+    provide { std.sys.MemFs } {
+        let (d0, d1) = make_valid_board("/mock/badval", .None, .None)?
+
+        // Missing temp1_input on die 0
+        std.sys.Fs.remove("$d0/hwmon/hwmon0/temp1_input")?
+        assert (try read_board(d0, d1)) is .Err(.IoFailure { .. })
+        std.sys.Fs.write("$d0/hwmon/hwmon0/temp1_input", std.bytes.of_str("45000\n"))?
+
+        // Present power1_input = 0 must fail closed, never pass or degrade to None
+        std.sys.Fs.write("$d1/hwmon/hwmon1/power1_input", std.bytes.of_str("0\n"))?
+        assert (try read_board(d0, d1)) is .Err(.OutOfRange { value: 0, .. })
+
+        // Present power1_input = leaked kernel -EINVAL (-22)
+        std.sys.Fs.write("$d1/hwmon/hwmon1/power1_input", std.bytes.of_str("-22\n"))?
+        assert (try read_board(d0, d1)) is .Err(.OutOfRange { value: -22, .. })
+
+        // Present power1_input in milliwatts instead of microwatts
+        std.sys.Fs.write("$d1/hwmon/hwmon1/power1_input", std.bytes.of_str("95000\n"))?
+        assert (try read_board(d0, d1)) is .Err(.OutOfRange { value: 95_000, .. })
+
+        // Present power1_input empty or garbage
+        std.sys.Fs.write("$d1/hwmon/hwmon1/power1_input", std.bytes.of_str(""))?
+        assert (try read_board(d0, d1)) is .Err(.InvalidFormat { .. })
+
+        // Present power1_input is a directory instead of a regular file
+        std.sys.Fs.remove("$d1/hwmon/hwmon1/power1_input")?
+        std.sys.Fs.make_dir_all("$d1/hwmon/hwmon1/power1_input")?
+        assert (try read_board(d0, d1)) is .Err(.NotRegularFile { .. })
+    }
+}
+
+test "adverse symlinks, non-utf8, and oversized sysfs attributes fail closed" {
+    provide { std.sys.MemFs } {
+        let (d0, d1) = make_valid_board("/mock/sec", .None, .None)?
+
+        // Symlinked temp1_input
+        std.sys.Fs.write("/mock/sec/real_temp", std.bytes.of_str("45000\n"))?
+        std.sys.Fs.remove("$d0/hwmon/hwmon0/temp1_input")?
+        std.sys.Fs.symlink("/mock/sec/real_temp", "$d0/hwmon/hwmon0/temp1_input")?
+        assert (try read_board(d0, d1)) is .Err(.NotRegularFile { .. })
+        std.sys.Fs.remove("$d0/hwmon/hwmon0/temp1_input")?
+        std.sys.Fs.write("$d0/hwmon/hwmon0/temp1_input", std.bytes.of_str("45000\n"))?
+
+        // Symlinked power1_input must fail closed (not degrade to None)
+        std.sys.Fs.write("/mock/sec/real_pwr", std.bytes.of_str("35000000\n"))?
+        std.sys.Fs.symlink("/mock/sec/real_pwr", "$d0/hwmon/hwmon0/power1_input")?
+        assert (try read_board(d0, d1)) is .Err(.NotRegularFile { .. })
+        std.sys.Fs.remove("$d0/hwmon/hwmon0/power1_input")?
+
+        // Symlinked hwmon/ parent dir
+        std.sys.Fs.make_dir_all("/mock/sec/fake_hwmon/hwmon3")?
+        std.sys.Fs.remove_tree("$d0/hwmon")?
+        std.sys.Fs.symlink("/mock/sec/fake_hwmon", "$d0/hwmon")?
+        assert (try read_board(d0, d1)) is .Err(.NotDirectory { .. })
+        std.sys.Fs.remove("$d0/hwmon")?
+        make_die(d0, "hwmon0", "0x10de\n", "0x102d\n", "nouveau\n", .Some("45000\n"), .None)?
+
+        // Symlinked hwmon0 chip dir inside hwmon/
+        std.sys.Fs.remove_tree("$d0/hwmon/hwmon0")?
+        std.sys.Fs.symlink("/mock/sec/fake_hwmon/hwmon3", "$d0/hwmon/hwmon0")?
+        assert (try read_board(d0, d1)) is .Err(.NotDirectory { .. })
+        std.sys.Fs.remove("$d0/hwmon/hwmon0")?
+        make_die(d0, "hwmon0", "0x10de\n", "0x102d\n", "nouveau\n", .Some("45000\n"), .None)?
+
+        // Invalid UTF-8 bytes in temp1_input
+        std.sys.Fs.write("$d0/hwmon/hwmon0/temp1_input", [0xffu8, 0xfeu8, 0x0au8])?
+        assert (try read_board(d0, d1)) is .Err(.NonUtf8 { .. })
+
+        // Oversized (> 4096 bytes) attribute file
+        let big = std.bytes.Bytes.with_capacity(MAX_SYSFS_BYTES + 16)
+        for _i in 0..(MAX_SYSFS_BYTES + 8) {
+            big.push_byte('5')
+        }
+        big.push_byte('\n')
+        std.sys.Fs.write("$d0/hwmon/hwmon0/temp1_input", std.bytes.Bytes.into_vec(move big))?
+        assert (try read_board(d0, d1)) is .Err(.FileTooLarge { .. })
+    }
+}
+
+// --- Real POSIX filesystem test via TempDir (verifies real lstat, O_NOFOLLOW, file_id, symlinks)
+
+priv fn close_tmp_logged(move tmp: std.r#test.TempDir) needs { std.sys.Fs, std.sys.Stdio } {
+    std.r#test.TempDir.close(move tmp) catch {
+        err => std.sys.Stdio.eprintln("tempdir cleanup failed: ${err.path}")
+    }
+}
+
+test "real filesystem fixture and adverse symlink checks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hwmon-test-")?
+        let root = tmp.path().clone()
+        defer close_tmp_logged(move tmp)
+
+        let (d0, d1) = make_valid_board(root, .Some("31000000\n"), .Some("33000000\n"))?
+        let ok = read_board_under(root, "0000:03:00.0", "0000:04:00.0")?
+        assert ok.combined_power_microwatts == .Some(64_000_000)
+
+        // Real POSIX symlink alias of die0 must be rejected as duplicate
+        let link = "$root/0000:03:00.0-link"
+        std.sys.Fs.symlink(d0, link)?
+        assert (try read_board_under(root, "0000:03:00.0", "0000:03:00.0-link")) is .Err(.DuplicateDevice { .. })
+
+        // Real POSIX symlinked vendor attribute must fail closed
+        let real_v = "$root/vendor_target"
+        std.sys.Fs.write(real_v, std.bytes.of_str("0x10de\n"))?
+        std.sys.Fs.remove("$d1/vendor")?
+        std.sys.Fs.symlink(real_v, "$d1/vendor")?
+        assert (try read_board_under(root, "0000:03:00.0", "0000:04:00.0")) is .Err(.NotRegularFile { .. })
+    }
+}
+
+// --- CLI argument parser tests
+
+test "parse_cli validates explicit args and rejects bad usage" {
+    let r1 = parse_cli(["read", "/a/03", "/a/04"])?
+    assert r1.mock_root is .None
+    assert !r1.pretty
+    assert r1.die0_dir == "/a/03"
+    assert r1.die1_dir == "/a/04"
+
+    let r2 = parse_cli(["read", "--root", "/mock", "--pretty", "03", "04"])?
+    assert r2.mock_root == .Some("/mock")
+    assert r2.pretty
+    assert r2.die0_dir == "03"
+    assert r2.die1_dir == "04"
+
+    let r3 = parse_cli(["read", "--", "-d0", "-d1"])?
+    assert r3.die0_dir == "-d0"
+    assert r3.die1_dir == "-d1"
+
+    let empty: Vec<str> = []
+    assert (try parse_cli(empty)) is .Err(_)
+    assert (try parse_cli(["scan", "/a", "/b"])) is .Err(_)
+    assert (try parse_cli(["read"])) is .Err(_)
+    assert (try parse_cli(["read", "/a"])) is .Err(_)
+    assert (try parse_cli(["read", "/a", "/b", "/c"])) is .Err(_)
+    assert (try parse_cli(["read", "--root"])) is .Err(_)
+    assert (try parse_cli(["read", "--root", "/r", "--root", "/r2", "a", "b"])) is .Err(_)
+    assert (try parse_cli(["read", "--pretty", "--pretty", "a", "b"])) is .Err(_)
+    assert (try parse_cli(["read", "--bogus", "a", "b"])) is .Err(_)
+}

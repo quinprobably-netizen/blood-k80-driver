@@ -1,0 +1,410 @@
+namespace drm_ffi
+
+/// The four-layer model of decode, with every format.
+priv fn model() -> decode.Weights fails { decode.Unusable } {
+    let (w, _) = decode.Fixture.make(174, [12, 14, 16, 20, 32, 36, 40, 44, 48])?.load()?
+    w
+}
+
+/// Numbers of the size that a normed vector has.
+priv fn vector(n: u64, salt: u64) -> Vec<f32> {
+    let state = 0x9e3779b97f4a7c15 ^ salt
+    let out: Vec<f32> = []
+    for _ in 0..n {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        out.push(((state >> 40).to_f64() / 8388608.0 - 1.0).to_f32())
+    }
+    out
+}
+
+/// Calls by the names of their matrices, each with the number of its input.
+priv fn stage_of(w: decode.Weights, calls: [(str, u64)], salt: u64) -> decode.Stage fails { decode.Unusable } {
+    let s = decode.Stage { inputs: [], calls: [] }
+    for (name, input) in calls {
+        let id = w.index.find(name)?
+        while s.inputs.len() <= input { s.inputs.push(vector(w.index.tensors[id].inputs, salt + s.inputs.len())) }
+        s.calls.push(decode.Call { matrix: id, input })
+    }
+    s
+}
+
+/// The first stage of two tokens in a recurrent layer, and the head. 128, 384 (cut unevenly), 384 and 128 rows, then 256.
+priv fn wide_stage(w: decode.Weights, salt: u64) -> decode.Stage fails { decode.Unusable } {
+    stage_of(w, [
+        ("layers.0.mixer.q_proj", 0), ("layers.0.mixer.k_proj", 0), ("layers.0.mixer.v_proj", 0), ("layers.0.mixer.o_gate_proj", 0)
+        ("layers.0.mixer.q_proj", 1), ("layers.0.mixer.k_proj", 1), ("layers.0.mixer.v_proj", 1), ("lm_head", 1)
+    ], salt)?
+}
+
+/// Two calls that both dies share, of one input.
+priv fn short_stage(w: decode.Weights, salt: u64) -> decode.Stage fails { decode.Unusable } {
+    stage_of(w, [("layers.0.mixer.k_proj", 0), ("lm_head", 0)], salt)?
+}
+
+priv fn same(a: Vec<Vec<f32>>, b: Vec<Vec<f32>>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].len() != b[i].len() { return false }
+        for k in 0..a[i].len() { if a[i][k].to_bits() != b[i][k].to_bits() { return false } }
+    }
+    true
+}
+
+priv fn drop_desk(move m: std.sync.Mutex<Desk>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+priv fn count(m: std.sync.Mutex<Desk>) -> u64 { m.with { mut d => d.calls.len() } }
+
+/// Launches of one die that ran while the other one had one too.
+priv fn overlapping(spans: Vec<Span>) -> u64 {
+    let n: u64 = 0
+    for a in spans {
+        let met = false
+        for b in spans { if a.die != b.die && a.from < b.to && b.from < a.to { met = true } }
+        if met { n += 1 }
+    }
+    n
+}
+
+test "answers belong to their calls, whichever die is first" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let code = programs()?
+    // Even, the left one far behind, the right one far behind, and as quick as it gets.
+    for (left, right) in [((30u64, 2u64), (30u64, 2u64)), ((900, 1), (3, 0)), ((3, 0), (900, 1)), ((1, 0), (1, 0))] {
+        let m = std.sync.Mutex.new(new_desk(left, right, code))
+        defer drop_desk(move m)
+        provide { Twins(m) } {
+            let n = Native.new(w, true)?
+            for salt in [1u64, 50] {
+                let s = wide_stage(w, salt)?
+                let want = decode.scalar(w, s)?
+                assert same(n.stage(w, s)?, want)
+                m.with { mut d => for c in d.chips { assert !busy(c) } }
+            }
+            n.board.finish()?
+        }
+        m.with { mut d => for c in d.chips { for o in c.objects { assert !o.held && o.at == 0 } } }
+    }
+}
+
+/// The same slabs one after the other, as the worker did it before.
+priv fn one_by_one(mut n: Native, w: decode.Weights, s: decode.Stage) -> Vec<Vec<f32>> needs { queue.Kernel } fails { Stop } {
+    let out: Vec<Vec<f32>> = []
+    for c in s.calls {
+        let .Packed(f) = w.index.tensors[c.matrix].kind else { fail .Invalid(.Format) }
+        let y: Vec<f32> = []
+        for side in 0..n.slabs[c.matrix].len() {
+            let part = n.slabs[c.matrix][side]
+            let got = n.board.dies[side].project(mut n.board.cache, f.name(), part.rows, little(s.inputs[c.input].view_of()), part.weights.view_of())?
+            for v in words(got) { y.push(f32.from_bits(v)) }
+        }
+        out.push(y)
+    }
+    out
+}
+
+/// What one stage did, on two dies that take 400 moments for a launch. Its weights are there already. `pairs` are the launches for two
+/// vectors.
+priv struct Ran { took: u64, spans: Vec<Span>, pairs: u64, during: u64, right: bool }
+
+priv fn timed(w: decode.Weights, serial: bool, fused: bool) -> Ran fails { Stop, decode.Unusable, decode.Fault, fitq37.Refused } {
+    let m = std.sync.Mutex.new(new_desk((400, 3), (400, 3), programs()?))
+    defer drop_desk(move m)
+    let right = false
+    let from: u64 = 0
+    provide { Twins(m) } {
+        let n = Native.new(w, true)?
+        if fused { n.fuse_pairs(w)? }
+        let _ = n.stage(w, wide_stage(w, 1)?)?
+        m.with { mut d =>
+            from = d.now
+            d.spans = []
+            d.launches = []
+            for c in mut d.chips { c.during = 0 }
+        }
+        let s = wide_stage(w, 2)?
+        let got = if serial { one_by_one(mut n, w, s)? } else { n.stage(w, s)? }
+        right = same(got, decode.scalar(w, s)?)
+    }
+    m.with { mut d =>
+        let pairs: u64 = 0
+        for l in d.launches { if l.vectors == 2 { pairs += 1 } }
+        Ran { took: d.now - from, spans: d.spans.clone(), pairs, during: d.chips[0].during + d.chips[1].during, right }
+    }
+}
+
+test "both dies compute at once, and the next launch is written meanwhile" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let old = timed(w, true, false)?
+    let new = timed(w, false, false)?
+    assert old.right && new.right
+    // Eight slabs on die 0 and five on die 1, each an input and a projection.
+    assert old.spans.len() == 26 && new.spans.len() == 26
+    assert overlapping(old.spans) == 0 && old.during == 0
+    // All of the second die's launches run beside one of the first.
+    let beside: u64 = 0
+    for a in new.spans {
+        if a.die == 0 { continue }
+        for b in new.spans { if b.die == 0 && a.from < b.to && b.from < a.to {
+            beside += 1
+            break
+        } }
+    }
+    assert beside == 10
+    // Every slab but the first of each die: 11 that go out while another launch of that die runs, with 12 writes or 13.
+    assert new.during >= 11 * 12 && new.during <= 11 * 13
+    // The longer die is what it takes: 16 launches of 26, and little more.
+    assert new.took >= 16 * 403 && new.took * 26 < old.took * 18
+}
+
+test "an input is sent to a workspace once" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let m = std.sync.Mutex.new(new_desk((50, 2), (50, 2), programs()?))
+    defer drop_desk(move m)
+    provide { Twins(m) } {
+        let n = Native.new(w, true)?
+        let one = stage_of(w, [("layers.0.mixer.k_proj", 0)], 1)?
+        let four = stage_of(w, [("layers.0.mixer.k_proj", 0), ("layers.0.mixer.v_proj", 0), ("layers.0.mixer.k_proj", 0), ("lm_head", 0)], 1)?
+        let _ = n.stage(w, four)?
+        let stores: Vec<u64> = []
+        for s in [one.clone(), four, one] {
+            let before = m.with { mut d => stored(d) }
+            let want = decode.scalar(w, s)?
+            assert same(n.stage(w, s)?, want)
+            stores.push(m.with { mut d => stored(d) } - before)
+        }
+        // Twelve writes for each slab. The same input again in the next stage is sent again: nothing of a stage is kept.
+        assert stores == [2 * 12 + 2, 8 * 12 + 4, 2 * 12 + 2]
+    }
+}
+
+priv fn stored(d: Desk) -> u64 {
+    let n: u64 = 0
+    for c in d.calls { if c.what is .Store { n += 1 } }
+    n
+}
+
+/// Both dies, not only the one with the trouble, and for good.
+priv fn out_of_reach(move n: Native, w: decode.Weights, s: decode.Stage) -> bool needs { queue.Kernel } {
+    let all = true
+    for die in n.board.dies { if !((try die.bank.ready([])) is .Err(resident.Error.Ended(.Kept))) { all = false } }
+    let again = (try n.stage(w, s)) is .Err(Stop.Lost)
+    let closed = (try n.board.finish()) is .Err(Stop.Lost)
+    let state = std.sync.Mutex.new(move n)
+    // What the decoder hears.
+    let said = provide { OnCard(w, state) } { try decode.Projector.run(s) }
+    let _ = std.sync.Mutex.into_inner(move state)
+    all && again && closed && said is .Err(decode.Fault.Lost)
+}
+
+/// A stage on a card with something wrong, once an earlier one has been right. Calls count from the beginning of the stage.
+/// `shut` if after it neither die got another call, whatever was asked, and neither lost any memory.
+priv struct Wreck { why: Option<Stop>, calls: Vec<Called>, right: bool, shut: bool, execs: [u64; 2] }
+
+priv fn wreck(w: decode.Weights, s: decode.Stage, want: Vec<Vec<f32>>, code: Vec<Vec<u8>>, fault: Option<(u64, How)>, ill: Option<(u64, u64, Ill)>)
+    -> Wreck fails { Stop } { wreck_on(w, s, want, code, false, fault, ill)? }
+
+priv fn wreck_on(
+    w: decode.Weights, s: decode.Stage, want: Vec<Vec<f32>>, code: Vec<Vec<u8>>, fused: bool, fault: Option<(u64, How)>, ill: Option<(u64, u64, Ill)>
+) -> Wreck fails { Stop } { wreck_in(.Plain, w, s, want, code, fused, fault, ill)? }
+
+/// With inputs of either form.
+priv fn wreck_in(
+    form: Form, w: decode.Weights, s: decode.Stage, want: Vec<Vec<f32>>, code: Vec<Vec<u8>>, fused: bool, fault: Option<(u64, How)>
+    ill: Option<(u64, u64, Ill)>
+) -> Wreck fails { Stop } {
+    let pace = ((9u64, 2u64), (14u64, 1u64))
+    let m = std.sync.Mutex.new(new_desk(pace.0, pace.1, code))
+    defer drop_desk(move m)
+    let why: Option<Stop> = .None
+    let right = false
+    let shut = false
+    let before: u64 = 0
+    let after: u64 = 0
+    let execs: [u64; 2] = [0, 0]
+    provide { Twins(m) } {
+        let n = Native.new(w, true)?
+        if fused { n.fuse_pairs(w)? }
+        // With another input, or a lost write of x would leave the right one there.
+        let other = s.clone()
+        for x in mut other.inputs { if form is .Plain { x[0] += 0.25 } else { x[0] = -x[0] } }
+        let _ = n.launch(w, other, form)?
+        m.with { mut d =>
+            before = d.calls.len()
+            execs = [d.chips[0].execs, d.chips[1].execs]
+            if fault is .Some((at, how)) { d.fault = .Some((before + at, how)) }
+            if ill is .Some((die, number, what)) {
+                d.chips[die].ill = what
+                d.chips[die].sick = d.chips[die].execs + number
+            }
+        }
+        let got = try n.launch(w, s, form)
+        after = count(m)
+        if got is .Err(reason) { why = .Some(reason) }
+        if got is .Ok(y) { right = same(y, want) }
+        shut = n.board.lost && n.why.is_some() && out_of_reach(move n, w, s)
+    }
+    m.with { mut d =>
+        for c in d.chips { for o in c.objects { if !o.held || o.at == 0 { shut = false } } }
+        Wreck {
+            why, calls: d.calls.view_of()[before..].to_vec(), right, shut: shut && d.calls.len() == after
+            execs: [d.chips[0].execs - execs[0], d.chips[1].execs - execs[1]]
+        }
+    }
+}
+
+/// Every call of a stage fails once in this way. Each die has two launch pairs to do in it.
+priv fn each_call_fails(how: How, fused: bool) -> bool fails { Stop, decode.Unusable, decode.Fault, fitq37.Refused } {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let s = if fused { odd_stage(w, 3)? } else { short_stage(w, 3)? }
+    let want = decode.scalar(w, s)?
+    let code = programs()?
+    let whole = wreck_on(w, s, want, code, fused, .None, .None)?
+    let fine = whole.right && whole.why.is_none() && !whole.shut && whole.execs == [10, 10]
+    // How many of the failures hit one die while the other had work under way.
+    let beside: [u64; 2] = [0, 0]
+    for i in 0..whole.calls.len() {
+        let o = wreck_on(w, s, want, code, fused, .Some((i, how)), .None)?
+        if o.why.is_none() || o.right || o.calls.len() != i + 1 || !o.shut { fine = false }
+        if whole.calls[i].beside { beside[whole.calls[i].die] += 1 }
+    }
+    fine && beside[0] > 20 && beside[1] > 20
+}
+
+test "the first trouble on either die is the last call for both, refused" { assert each_call_fails(.Refuse(5), false)? }
+
+test "the first trouble on either die is the last call for both, no device" { assert each_call_fails(.Refuse(19), false)? }
+
+test "the first trouble on either die is the last call for both, no answer" { assert each_call_fails(.Vanish, false)? }
+
+test "a launch that went wrong on one die ends both" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let s = short_stage(w, 4)?
+    let want = decode.scalar(w, s)?
+    let code = programs()?
+    for die in 0u64..2 {
+        // The launches of a die: input, health, projection, health, health, and the same for its second slab.
+        for (ill, number) in [
+            (Ill.Trap, 0u64), (.Trap, 2), (.Trap, 5), (.Trap, 7), (.Lost, 0), (.Lost, 7), (.Dies, 0), (.Dies, 1), (.Dies, 4), (.Dies, 9)
+            (.Word(7, 0x7f800000), 2)
+        ] {
+            let o = wreck(w, s, want, code, .None, .Some((die, number, ill)))?
+            // The error names the die. A channel that dies with the very last job has given all of it and says nothing.
+            if ill is .Dies && number == 9 {
+                assert o.right
+                continue
+            }
+            assert o.why is .Some(.Die(d, _)) && d == die
+            assert o.shut && o.execs[die] <= number + 2
+        }
+        // A finite number that is wrong. Only the comparison with the CPU can see it, while the next launch is under way.
+        for number in [2u64, 7] {
+            let o = wreck(w, s, want, code, .None, .Some((die, number, .Word(3, 0x3f800000))))?
+            // k_proj has 128 and 256 rows on the two dies, lm_head 128 and 128.
+            assert o.why is .Some(.Invalid(.Mismatch(row))) && row == 3 + 128 * die
+            assert o.shut
+        }
+    }
+    // In the second 128 rows of a slab.
+    let o = wreck(w, s, want, code, .None, .Some((1, 2, .Word(131, 0x3f800000))))?
+    assert o.why is .Some(.Invalid(.Mismatch(259))) && o.shut
+}
+
+test "a write that did not arrive" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let s = short_stage(w, 7)?
+    let want = decode.scalar(w, s)?
+    let code = programs()?
+    let whole = wreck(w, s, want, code, .None, .None)?
+    let inputs: u64 = 0
+    let others: u64 = 0
+    let harmless: u64 = 0
+    for i in 0..whole.calls.len() {
+        if !(whole.calls[i].what is .Store) { continue }
+        let o = wreck(w, s, want, code, .Some((i, .Hollow)), .None)?
+        assert o.right != o.shut
+        if o.right { harmless += 1 }
+        if o.why is .Some(.Copy) { inputs += 1 }
+        if o.why is .Some(.Die(d, .NotWritten(_))) && d == whole.calls[i].die { others += 1 }
+    }
+    // For each of the four slabs x, and what an earlier launch has changed or would have had other numbers in: y, scratch,
+    // two of commands and two fences. Code, banks and descriptors are the same as in the stage before.
+    assert inputs == 4 && others == 4 * 6 && harmless == 4 * 6
+}
+
+test "a launch reads only sealed weights of its own die" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let m = std.sync.Mutex.new(new_desk((3, 1), (3, 1), programs()?))
+    defer drop_desk(move m)
+    provide { Twins(m) } {
+        let n = Native.new(w, true)?
+        let s = short_stage(w, 8)?
+        let _ = n.stage(w, s)?
+        let id = s.calls[1].matrix
+        let .Packed(f) = w.index.tensors[id].kind else { return }
+        let x = little(s.inputs[0].view_of())
+        let theirs = n.slabs[id][1].weights.clone()
+        let half = n.slabs[id][0].weights.clone()
+        half[1] = n.board.dies[0].work[6]
+        let before = count(m)
+        for (weights, want) in [(theirs, resident.Error.Foreign), (half, .WrongState(.Volatile))] {
+            let got = try n.board.dies[0].stage(mut n.board.cache, 0, f.name(), 128, x.view_of(), [], false, weights.view_of())
+            assert got is .Err(Stop.Bank(why)) && why == want
+        }
+        assert count(m) == before
+    }
+}
+
+test "a launch that never ends keeps the other die's answers back" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let s = short_stage(w, 5)?
+    let want = decode.scalar(w, s)?
+    let o = wreck(w, s, want, programs()?, .None, .Some((1, 2, .Stuck)))?
+    // Die 0 has done all its work by then.
+    assert o.why is .Some(.Die(1, .Late(.Project))) && o.execs == [10, 3] && o.shut
+}
+
+test "a stage is refused as a whole, before any call" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    for wrong in 0..5 {
+        let m = std.sync.Mutex.new(new_desk((3, 1), (3, 1), programs()?))
+        defer drop_desk(move m)
+        provide { Twins(m) } {
+            let n = Native.new(w, true)?
+            let s = wide_stage(w, 6)?
+            // The last call, so that all others are fine.
+            match wrong {
+                0 => { s.calls[7].input = 2 }
+                1 => { s.calls[7].matrix = w.index.tensors.len() }
+                2 => { s.calls[7].matrix = w.index.find("embed_tokens.weight")? }
+                3 => { let _ = s.inputs[1].pop()? }
+                _ => { s.inputs[1][5] = f32.from_bits(0x7fc00000) }
+            }
+            let before = count(m)
+            assert (try n.stage(w, s)) is .Err(Stop.Invalid(_)) && count(m) == before && n.board.lost
+        }
+    }
+}
+
+test "no calls, no launches" {
+    let w = model()?
+    defer decode.Weights.close(move w)
+    let m = std.sync.Mutex.new(new_desk((3, 1), (3, 1), programs()?))
+    defer drop_desk(move m)
+    provide { Twins(m) } {
+        let n = Native.new(w, true)?
+        let before = count(m)
+        assert n.stage(w, decode.Stage { inputs: [], calls: [] })?.is_empty() && count(m) == before
+        n.board.finish()?
+    }
+}

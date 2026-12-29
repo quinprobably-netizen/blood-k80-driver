@@ -1,0 +1,19 @@
+sandbox: 133 NVIDIA library names masked
+ok: check
+   4/4    isolation
+   1/1    lint
+   3/3    pinned image
+  13/13   Qepler projection
+  13/13   Qepler launches
+  13/13   Qepler streams on the card
+  13/13   Qepler rows, bit for bit
+  20/20   Qepler and the reviewed vectors
+   1/1    nine codes under one owner
+  11/11   other images
+   1/1    Qepler image in K80.open
+  60/60   setup faults
+   6/6    live faults
+  14/14   lease ends in a switch
+   1/1    rest by time
+PASS 174 checks, 0 failed (release build, fake libcuda only)
+PASSED

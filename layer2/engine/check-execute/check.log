@@ -1,0 +1,124 @@
+Offline check of execute and the launch planner with the program cache, 2026-12-28. No K80 has run any of this.
+Files in layer2, by SHA-256. Both runs below were on these.
+0fc0262aee6c3a7b6ee018aff283720e33ec204647363d0352f3b91d711d88ea  engine/execute/card_tests.blood
+08b16cd3173c78d583a6b452641a2ee5efd1f2457c8fcee7e4d089811eb3b4be  engine/execute/flight_tests.blood
+e42c808f93291a61632d3ee39357ca94de4badfcefc1369a9a1d3f2a3a37fcfb  engine/execute/package.blood
+63d82e8493559fdc607506cb85fba6a3b693ecb2258a9f3b999da78e99865490  engine/execute/run.blood
+a0d82acb02be731769f51634f8fa3cb2ac0e63b1c47f05c4990d6c7f04460c5a  engine/execute/run_tests.blood
+4934dabfa426502ae277e9c4e83feae83f63b184aed57af5dd4345faaaa5efb7  fitq37/launch/planner/codes.blood
+ae065b983077231d346187b8a78ca9b73eec31c794eee466db1a2d9d0026708b  fitq37/launch/planner/codes_tests.blood
+a667d4f5ee36b3255f4b2876325359ab5e39542f3e2ede71aa90fc236a70c05c  fitq37/launch/planner/main.blood
+dfb950b9af79097acbcfae3c29dbcb28166ea76627db58a6ef2699ada6099948  fitq37/launch/planner/package.blood
+21c25081fcce7af885ba13a3d49a4e0da35ec720231dd05c91824f7bc5882fae  engine/check-execute/check.py
+f5479b2c625020a83f578202252b1e68eee64e73aedb42d5cf176209a30ace82  engine/check-execute/check.sh
+
+== check.sh --release ==
+blood check: ok, blood lint: nothing new in execute and planner
+tests (release): 27 of 27 passed
+PASSED
+
+== check.sh --mutants ==
+blood check: ok, blood lint: nothing new in execute and planner
+no patience: 1 failed, first: no patience, no calls
+sizes cut to 32 bits: 1 failed, first: sizes, formats and numbers are refused before any call
+number 0: 1 failed, first: sizes, formats and numbers are refused before any call
+last number: 1 failed, first: sizes, formats and numbers are refused before any call
+nothing read back: 1 failed, first: a write that did not arrive
+one number for both fences: 13 failed, first: a launch may end at any moment
+waits for the first number twice: 13 failed, first: a launch may end at any moment
+old fence: 1 failed, first: a fence that came too early
+fence before kernel: 1 failed, first: a launch may end at any moment
+kernel still busy: 3 failed, first: a launch may end at any moment
+one patience for both waits: 1 failed, first: each wait has the whole patience
+foreign number: 1 failed, first: a launch that went wrong
+given up: 2 failed, first: a launch that went wrong
+no scratch check: 3 failed, first: a launch that went wrong
+sums not checked: 2 failed, first: a launch that went wrong
+no health after the first: 5 failed, first: a fence that came too early
+one health question at the end: 4 failed, first: a launch that went wrong
+health not waited for: 14 failed, first: a launch may end at any moment
+health not waited for in healthy: 1 failed, first: launch and healthy wait like a flight
+begins twice: 1 failed, first: pieces out of order make no call
+polls before it begins: 1 failed, first: pieces out of order make no call
+gives y too early: 1 failed, first: pieces out of order make no call
+looks again when it is over: 1 failed, first: pieces out of order make no call
+goes on after a trouble: 1 failed, first: after a trouble a flight only repeats it
+the wrong stage is damaged: 1 failed, first: a program that changed ends the run before any call
+fault passes for clean: 2 failed, first: a launch that went wrong
+hole in the output: 2 failed, first: a launch that went wrong
+not a number: 1 failed, first: a launch that went wrong
+overrun: 1 failed, first: a launch that went wrong
+nothing behind y: 3 failed, first: a launch that went wrong
+guard past the buffer: 2 failed, first: the largest shape
+other fence: 14 failed, first: a fence that came too early
+other code: 14 failed, first: a fence that came too early
+other descriptor: 15 failed, first: a descriptor that is not of this launch
+code without its tail: 15 failed, first: a fence that came too early
+half a page: 1 failed, first: every slot has whole pages of its own in the right place
+no buffer: 1 failed, first: every slot has whole pages of its own in the right place
+misaligned: 1 failed, first: every slot has whole pages of its own in the right place
+kernel's addresses: 1 failed, first: every slot has whole pages of its own in the right place
+stack anywhere: 2 failed, first: every slot has whole pages of its own in the right place
+output on the card: 2 failed, first: every slot has whole pages of its own in the right place
+same handle: 1 failed, first: no two slots share a page or a buffer
+same name: 1 failed, first: no two slots share a page or a buffer
+same window: 1 failed, first: no two slots share a page or a buffer
+same page: 2 failed, first: no two slots share a page or a buffer
+half a mask: 1 failed, first: every slot has whole pages of its own in the right place
+old data stays in the cache: 1 failed, first: a descriptor that is not of this launch
+smaller stack: 20 failed, first: a descriptor that is not of this launch
+decoder may leave nothing out: 1 failed, first: the decoder's launches need two arrays and may leave out three
+decoder's arrays on the card: 1 failed, first: the decoder's launches need two arrays and may leave out three
+a changed program passes: 2 failed, first: a program that changed ends the run before any call
+a changed program is compiled again: 2 failed, first: a program that changed ends the run before any call
+seal without the kernel: 1 failed, first: a program that is not what the compiler gave is refused for good
+seal without the registers: 1 failed, first: a program that is not what the compiler gave is refused for good
+seal without the code: 2 failed, first: a program that changed ends the run before any call
+any program will do: 24 failed, first: a descriptor that is not of this launch
+compiles every time: 5 failed, first: a warm cache changes no call
+the projection's program twice: 21 failed, first: a descriptor that is not of this launch
+the input's program twice: 21 failed, first: a descriptor that is not of this launch
+code without room for the tail: 1 failed, first: both refuse the same requests, and wrong sizes compile nothing
+mutants: all 60 noticed
+PASSED
+
+== Against the version before the cache (run.blood f171588d..., planner/main.blood 65c39f51...) ==
+Scratch comparison, not part of check.sh. Both versions of `run` in one workspace, each with its own planner and its own simulated
+card. Compared: how the run ended, and a hash of every call with all its bytes, and every sleep, in order.
+well: 54 runs, every format, two shapes, three paces
+sick: 660 runs, every ill of the card in each of the five EXECs, three paces, patience 1, 2, 3 and 20
+fault: 450 runs, one call going wrong in five ways
+refusals: 183 runs, bad mappings, sizes, numbers and patience
+All 1,347 the same.
+The planner programs, on 2,400 random requests: bytes, exit status and refusal text. First against the old source built again, then
+against dist/fitq37-plan (3611d23b...).
+planner binaries: 1897 plans and 503 refusals (5 different texts) are the same, sha256 of all plans a242ef3326286886d6e55d0ddbfc662672f400ea42a07e39448f9733294d5b74
+planner binaries: 1897 plans and 503 refusals (5 different texts) are the same, sha256 of all plans a242ef3326286886d6e55d0ddbfc662672f400ea42a07e39448f9733294d5b74
+
+== Launch records against NVIDIA's disassembler, fitq37/check-disassembly.sh on a private copy ==
+planner: 81 invalid shapes, spans, masks, formats and lengths refused before output
+native launch pairs: 18 bank and descriptor pairs agree bitwise with direct launches
+native launch pairs: unequal input and output grids verified for all nine formats
+lm_head: 131072 x 3072 FQ6 per die, 301989888-byte sparse stream, one byte short refused
+lm_head: all 24 input blocks and projection block 1023 of 1024 match Blood scalar results bitwise
+
+== Everything before the first call of a run, ns, medians of 301, release build, alone in the queue ==
+format  rows inputs |  before ns allocs |  cold ns | warm ns allocs | program() ns
+fq1p5 256 384 | 722584 12619 | 369422 | 10160 191 | 1671
+fq1p5 4096 3072 | 722885 12619 | 369202 | 13200 191 | 1671
+fq1p75 256 384 | 741725 12983 | 378812 | 10320 191 | 1730
+fq1p75 4096 3072 | 752565 12983 | 385262 | 13550 191 | 1720
+fq2 256 384 | 774195 13477 | 394682 | 10560 191 | 1850
+fq2 4096 3072 | 780925 13477 | 398632 | 13630 191 | 1850
+fq2p5 256 384 | 795125 13691 | 405862 | 10610 191 | 1870
+fq2p5 4096 3072 | 793015 13691 | 406723 | 13700 191 | 1870
+fq4 256 384 | 838635 14267 | 427262 | 10890 191 | 1991
+fq4 4096 3072 | 843704 14267 | 429963 | 13990 191 | 1990
+fq4p5 256 384 | 859185 14485 | 438463 | 10990 191 | 2040
+fq4p5 4096 3072 | 864454 14485 | 442253 | 14110 191 | 2040
+fq5 256 384 | 972736 15627 | 493343 | 11460 191 | 2240
+fq5 4096 3072 | 964235 15627 | 491563 | 14509 191 | 2240
+fq5p5 256 384 | 953065 15717 | 484802 | 11430 191 | 2240
+fq5p5 4096 3072 | 958716 15717 | 488193 | 14500 191 | 2240
+fq6 256 384 | 986696 16121 | 502243 | 11590 191 | 2311
+fq6 4096 3072 | 987216 16121 | 503953 | 14700 191 | 2311

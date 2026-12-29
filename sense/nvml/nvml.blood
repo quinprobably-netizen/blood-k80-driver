@@ -1,0 +1,331 @@
+/// NVIDIA Management Library binding for the dual-die Tesla K80 (CUDA 11.4 / R470 ABI).
+///
+/// Covers all 24 symbols in ../../nvml_abi.txt. Each function makes one call and turns a nonzero
+/// `nvmlReturn_t` into `Refused`. If the driver reports success but writes nothing, the result is a
+/// value no healthy card has, so the limit checks in `supervisor` refuse it.
+///
+/// Every call can hang inside the kernel driver, which also makes the process unkillable. Mark the
+/// operation with `Page.phase` first, and keep this binding out of the GPU worker's process.
+namespace nvml
+
+/// The C symbols, with their exact widths. An `nvmlDevice_t` crosses as `u64`.
+pub extern service Api {
+    fn init() -> i32 = "nvmlInit_v2"
+    fn shutdown() -> i32 = "nvmlShutdown"
+    fn driver_version(@ptr mut text: [u8], length: u32) -> i32 = "nvmlSystemGetDriverVersion"
+    fn by_index(index: u32, mut device: u64) -> i32 = "nvmlDeviceGetHandleByIndex_v2"
+    fn by_bus(bus: std.ffi.CStr, mut device: u64) -> i32 = "nvmlDeviceGetHandleByPciBusId_v2"
+    fn name(device: u64, @ptr mut text: [u8], length: u32) -> i32 = "nvmlDeviceGetName"
+    fn uuid(device: u64, @ptr mut text: [u8], length: u32) -> i32 = "nvmlDeviceGetUUID"
+    fn temperature(device: u64, sensor: u32, mut celsius: u32) -> i32 = "nvmlDeviceGetTemperature"
+    fn power(device: u64, mut milliwatts: u32) -> i32 = "nvmlDeviceGetPowerUsage"
+    fn power_limit(device: u64, mut milliwatts: u32) -> i32 = "nvmlDeviceGetEnforcedPowerLimit"
+    fn clock(device: u64, clock: u32, mut mhz: u32) -> i32 = "nvmlDeviceGetClockInfo"
+    fn application_clock(device: u64, clock: u32, mut mhz: u32) -> i32 = "nvmlDeviceGetApplicationsClock"
+    fn total_ecc(device: u64, kind: u32, counter: u32, mut count: u64) -> i32 = "nvmlDeviceGetTotalEccErrors"
+    fn memory_ecc(device: u64, kind: u32, counter: u32, location: u32, mut count: u64) -> i32 = "nvmlDeviceGetMemoryErrorCounter"
+    fn ecc_mode(device: u64, mut current: u32, mut pending: u32) -> i32 = "nvmlDeviceGetEccMode"
+    fn retired_pages(device: u64, cause: u32, mut count: u32, @ptr mut addresses: [u64]) -> i32 = "nvmlDeviceGetRetiredPages"
+    fn retired_pending(device: u64, mut pending: u32) -> i32 = "nvmlDeviceGetRetiredPagesPendingStatus"
+    fn performance_state(device: u64, mut state: u32) -> i32 = "nvmlDeviceGetPerformanceState"
+    fn throttle_reasons(device: u64, mut reasons: u64) -> i32 = "nvmlDeviceGetCurrentClocksThrottleReasons"
+    fn link_generation(device: u64, mut generation: u32) -> i32 = "nvmlDeviceGetCurrPcieLinkGeneration"
+    fn link_width(device: u64, mut width: u32) -> i32 = "nvmlDeviceGetCurrPcieLinkWidth"
+
+    /// Shims in nvml_shim.c: nvmlDeviceGetMemoryInfo, nvmlDeviceGetUtilizationRates and
+    /// nvmlDeviceGetComputeRunningProcesses_v2 fill structs. The rest never enters the driver.
+    fn memory_info(device: u64, mut total: u64, mut free: u64, mut used: u64) -> i32 = "k80_nvml_memory_info"
+    fn utilization(device: u64, mut gpu: u32, mut memory: u32) -> i32 = "k80_nvml_utilization"
+    fn compute_processes(device: u64, mut count: u32, mut pids: [u32]) -> i32 = "k80_nvml_compute_processes"
+    fn page_map(fd: i32, mut address: u64) -> i32 = "k80_nvml_page_map"
+    fn lease_renew(address: u64, mut held: u64, stamp_ms: u32, pace: u32) -> i32 = "k80_nvml_lease_renew"
+    fn lease_revoke(address: u64, stamp_ms: u32) -> i32 = "k80_nvml_lease_revoke"
+    fn phase(address: u64, tag: [u8]) -> i32 = "k80_nvml_phase"
+}
+
+/// `call` did not succeed. `code` is its `nvmlReturn_t`, or `NOT_CALLED`.
+@derive(Eq, Show)
+pub struct Refused {
+    pub call: str
+    pub code: i32
+}
+
+/// No driver call was made, because an argument was refused first.
+pub const NOT_CALLED: i32 = -1
+
+/// Values that cannot come from a healthy card. A call that succeeds without writing leaves them.
+pub const HOLLOW: u32 = 0xffffffff
+pub const HOLLOW_COUNT: u64 = 0xffffffffffffffff
+
+/// `nvmlClockType_t`, `nvmlMemoryErrorType_t`, `nvmlEccCounterType_t`, `nvmlMemoryLocation_t`,
+/// `nvmlPageRetirementCause_t` and `nvmlTemperatureSensors_t` values from CUDA 11.4.3.
+pub const SENSOR_GPU: u32 = 0
+pub const CLOCK_GRAPHICS: u32 = 0
+pub const CLOCK_MEMORY: u32 = 2
+pub const CORRECTED: u32 = 0
+pub const UNCORRECTED: u32 = 1
+pub const VOLATILE: u32 = 0
+pub const AGGREGATE: u32 = 1
+pub const DEVICE_MEMORY: u32 = 2
+pub const RETIRED_SINGLE_BIT: u32 = 0
+pub const RETIRED_DOUBLE_BIT: u32 = 1
+
+/// `nvmlClocksThrottleReason*` bits.
+pub const SW_POWER_CAP: u64 = 0x4
+pub const HW_SLOWDOWN: u64 = 0x8
+pub const SW_THERMAL_SLOWDOWN: u64 = 0x20
+
+/// Rows the shim accepts for compute processes, and pages a K80 can retire for one cause.
+const MAX_PROCESSES: u32 = 64
+const MAX_PAGES: u32 = 64
+
+/// `NVML_DEVICE_NAME_V2_BUFFER_SIZE` and `NVML_DEVICE_UUID_V2_BUFFER_SIZE`, the largest text NVML writes.
+const TEXT: u32 = 96
+
+/// One GPU die. Only `Device.at` makes one, from a handle the driver gave.
+@derive(Copy, Eq, Show)
+pub struct Device { priv handle: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Memory {
+    pub total: u64
+    pub free: u64
+    pub used: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct EccMode {
+    pub current: u32
+    pub pending: u32
+}
+
+priv fn check(call: str, code: i32) fails { Refused } {
+    if code != 0 { fail Refused { call: call.clone(), code } }
+}
+
+/// The text before the first NUL. Fails if the driver returned an unterminated buffer.
+priv fn text_of(call: str, buffer: [u8]) -> str fails { Refused } {
+    let end = std.bytes.find_byte(buffer, 0, buffer.len(), 0)
+    if end == buffer.len() { fail Refused { call: call.clone(), code: NOT_CALLED } }
+    std.text.from_utf8_slice(buffer[0..end]) catch {
+        std.Malformed { .. } => fail Refused { call: call.clone(), code: NOT_CALLED }
+    }
+}
+
+pub fn init() needs { Api } fails { Refused } { check("Init_v2", Api.init())? }
+
+pub fn shutdown() needs { Api } fails { Refused } { check("Shutdown", Api.shutdown())? }
+
+pub fn driver_version() -> str needs { Api } fails { Refused } {
+    let text: Vec<u8> = Vec.filled(TEXT.to_u64(), 0)
+    check("SystemGetDriverVersion", Api.driver_version(mut text, TEXT))?
+    text_of("SystemGetDriverVersion", text)?
+}
+
+/// The die that NVML lists at `index`, only if the die at PCI address `bus` is the same one.
+pub fn Device.at(index: u32, bus: str) -> Device needs { Api } fails { Refused } {
+    let handle: u64 = 0
+    check("DeviceGetHandleByIndex_v2", Api.by_index(index, mut handle))?
+    let same: u64 = 0
+    let code = provide { std.mem.Arena } {
+        let address = std.ffi.CStr.from_str(bus) catch {
+            std.Malformed { .. } => fail Refused { call: "DeviceGetHandleByPciBusId_v2", code: NOT_CALLED }
+        }
+        Api.by_bus(address, mut same)
+    }
+    check("DeviceGetHandleByPciBusId_v2", code)?
+    if handle == 0 || same != handle { fail Refused { call: "PCI identity", code: NOT_CALLED } }
+    Device { handle }
+}
+
+pub fn Device.name(d: Device) -> str needs { Api } fails { Refused } {
+    let text: Vec<u8> = Vec.filled(TEXT.to_u64(), 0)
+    check("DeviceGetName", Api.name(d.handle, mut text, TEXT))?
+    text_of("DeviceGetName", text)?
+}
+
+pub fn Device.uuid(d: Device) -> str needs { Api } fails { Refused } {
+    let text: Vec<u8> = Vec.filled(TEXT.to_u64(), 0)
+    check("DeviceGetUUID", Api.uuid(d.handle, mut text, TEXT))?
+    text_of("DeviceGetUUID", text)?
+}
+
+/// Degrees Celsius, 0 if hollow.
+pub fn Device.temperature(d: Device) -> u32 needs { Api } fails { Refused } {
+    let celsius: u32 = 0
+    check("DeviceGetTemperature", Api.temperature(d.handle, SENSOR_GPU, mut celsius))?
+    celsius
+}
+
+/// Milliwatts, 0 if hollow.
+pub fn Device.power(d: Device) -> u32 needs { Api } fails { Refused } {
+    let milliwatts: u32 = 0
+    check("DeviceGetPowerUsage", Api.power(d.handle, mut milliwatts))?
+    milliwatts
+}
+
+/// Milliwatts, 0 if hollow.
+pub fn Device.power_limit(d: Device) -> u32 needs { Api } fails { Refused } {
+    let milliwatts: u32 = 0
+    check("DeviceGetEnforcedPowerLimit", Api.power_limit(d.handle, mut milliwatts))?
+    milliwatts
+}
+
+/// The clock now running in MHz, 0 if hollow.
+pub fn Device.clock(d: Device, clock: u32) -> u32 needs { Api } fails { Refused } {
+    let mhz: u32 = 0
+    check("DeviceGetClockInfo", Api.clock(d.handle, clock, mut mhz))?
+    mhz
+}
+
+/// The clock that applications are set to in MHz, 0 if hollow.
+pub fn Device.application_clock(d: Device, clock: u32) -> u32 needs { Api } fails { Refused } {
+    let mhz: u32 = 0
+    check("DeviceGetApplicationsClock", Api.application_clock(d.handle, clock, mut mhz))?
+    mhz
+}
+
+/// ECC errors since the driver loaded, over every memory of the die. `HOLLOW_COUNT` if hollow.
+pub fn Device.volatile_ecc(d: Device, kind: u32) -> u64 needs { Api } fails { Refused } {
+    let count: u64 = HOLLOW_COUNT
+    check("DeviceGetTotalEccErrors", Api.total_ecc(d.handle, kind, VOLATILE, mut count))?
+    count
+}
+
+/// ECC errors of the board's DRAM over its whole life. `HOLLOW_COUNT` if hollow.
+pub fn Device.lifetime_dram_ecc(d: Device, kind: u32) -> u64 needs { Api } fails { Refused } {
+    let count: u64 = HOLLOW_COUNT
+    check("DeviceGetMemoryErrorCounter", Api.memory_ecc(d.handle, kind, AGGREGATE, DEVICE_MEMORY, mut count))?
+    count
+}
+
+/// 1 is enabled and 0 disabled. `HOLLOW` if hollow.
+pub fn Device.ecc_mode(d: Device) -> EccMode needs { Api } fails { Refused } {
+    let current: u32 = HOLLOW
+    let pending: u32 = HOLLOW
+    check("DeviceGetEccMode", Api.ecc_mode(d.handle, mut current, mut pending))?
+    EccMode { current, pending }
+}
+
+/// Pages retired for `cause`. `HOLLOW` if the driver left the count at the buffer's size.
+pub fn Device.retired_pages(d: Device, cause: u32) -> u32 needs { Api } fails { Refused } {
+    let addresses: Vec<u64> = Vec.filled(MAX_PAGES.to_u64(), 0)
+    let count: u32 = MAX_PAGES
+    check("DeviceGetRetiredPages", Api.retired_pages(d.handle, cause, mut count, mut addresses))?
+    if count >= MAX_PAGES { HOLLOW } else { count }
+}
+
+/// 1 if a page waits for a reboot to be retired, else 0. `HOLLOW` if hollow.
+pub fn Device.retired_pending(d: Device) -> u32 needs { Api } fails { Refused } {
+    let pending: u32 = HOLLOW
+    check("DeviceGetRetiredPagesPendingStatus", Api.retired_pending(d.handle, mut pending))?
+    pending
+}
+
+/// 0 for P0. `HOLLOW` if hollow.
+pub fn Device.performance_state(d: Device) -> u32 needs { Api } fails { Refused } {
+    let state: u32 = HOLLOW
+    check("DeviceGetPerformanceState", Api.performance_state(d.handle, mut state))?
+    state
+}
+
+/// `nvmlClocksThrottleReason*` bits, all of them if hollow.
+pub fn Device.throttle_reasons(d: Device) -> u64 needs { Api } fails { Refused } {
+    let reasons: u64 = HOLLOW_COUNT
+    check("DeviceGetCurrentClocksThrottleReasons", Api.throttle_reasons(d.handle, mut reasons))?
+    reasons
+}
+
+/// 0 if hollow.
+pub fn Device.link_generation(d: Device) -> u32 needs { Api } fails { Refused } {
+    let generation: u32 = 0
+    check("DeviceGetCurrPcieLinkGeneration", Api.link_generation(d.handle, mut generation))?
+    generation
+}
+
+/// Lanes, 0 if hollow.
+pub fn Device.link_width(d: Device) -> u32 needs { Api } fails { Refused } {
+    let width: u32 = 0
+    check("DeviceGetCurrPcieLinkWidth", Api.link_width(d.handle, mut width))?
+    width
+}
+
+/// Bytes, `HOLLOW_COUNT` if hollow.
+pub fn Device.memory(d: Device) -> Memory needs { Api } fails { Refused } {
+    let total: u64 = HOLLOW_COUNT
+    let free: u64 = HOLLOW_COUNT
+    let used: u64 = HOLLOW_COUNT
+    check("DeviceGetMemoryInfo", Api.memory_info(d.handle, mut total, mut free, mut used))?
+    Memory { total, free, used }
+}
+
+/// Percent of the last sample period in which a kernel ran. `HOLLOW` if hollow.
+pub fn Device.utilization(d: Device) -> u32 needs { Api } fails { Refused } {
+    let gpu: u32 = HOLLOW
+    let memory: u32 = HOLLOW
+    check("DeviceGetUtilizationRates", Api.utilization(d.handle, mut gpu, mut memory))?
+    gpu
+}
+
+/// PIDs of the processes with a compute context on this die. A hollow answer gives 64 of PID 0.
+pub fn Device.compute_processes(d: Device) -> Vec<u32> needs { Api } fails { Refused } {
+    let pids: Vec<u32> = Vec.filled(MAX_PROCESSES.to_u64(), 0)
+    let count: u32 = MAX_PROCESSES
+    check("DeviceGetComputeRunningProcesses_v2", Api.compute_processes(d.handle, mut count, mut pids))?
+    if count < MAX_PROCESSES { pids.truncate(count.to_u64()) }
+    pids
+}
+
+/// Only the stateless clock shim is shared with the HostPolicy task. No NVML call is.
+pub shareable extern service Monotonic {
+    fn now() -> u64 = "k80_nvml_monotonic_ns"
+}
+
+/// CLOCK_MONOTONIC in nanoseconds, the clock of Python's `time.monotonic()`.
+pub fn monotonic_ns() -> u64 needs { Monotonic } { Monotonic.now() }
+
+/// The low 32 bits of `ns` in milliseconds, as the lease word holds them.
+pub fn stamp_ms(ns: u64) -> u32 { (ns / 1_000_000).to_u32() }
+
+/// The shared 4096-byte page behind `NANO_GUARD_FD`, or no page at all.
+///
+/// Offset 0 holds the lease that the GPU worker checks before every launch. Offset 64 holds the
+/// operation this process entered last. It stays mapped until the process ends.
+@derive(Copy, Eq, Show)
+pub struct Page {
+    priv address: u64
+    priv held: u64
+}
+
+/// Without a page, `phase` does nothing and a lease cannot be granted.
+pub fn Page.none() -> Page { Page { address: 0, held: 0 } }
+
+pub fn Page.map_fd(fd: i32) -> Page needs { Api } fails { Refused } {
+    let address: u64 = 0
+    check("page map", Api.page_map(fd, mut address))?
+    Page { address, held: 0 }
+}
+
+pub fn Page.phase(p: Page, tag: str) needs { Api } {
+    if p.address != 0 { let _ = Api.phase(p.address, std.bytes.of_str(tag)) }
+}
+
+/// Stores `pace` with the time its readings began. Fails once anybody else has written the word,
+/// which is how a revoked lease stays revoked and two supervisors cannot share a page.
+pub fn Page.renew(mut p: Page, began_ns: u64, pace: u32) needs { Api } fails { Refused } {
+    check("lease renew", Api.lease_renew(p.address, mut p.held, stamp_ms(began_ns), pace))?
+}
+
+/// Pace 0: the worker stops at its next check.
+pub fn Page.revoke(p: Page) needs { Api, Monotonic } {
+    if p.address != 0 {
+        let now = monotonic_ns()
+        let stamp = if now > 0 {
+            stamp_ms(now)
+        } else {
+            let prev = (p.held >> 32).to_u32()
+            if prev != 0 { prev } else { 1 }
+        }
+        let _ = Api.lease_revoke(p.address, stamp)
+    }
+}

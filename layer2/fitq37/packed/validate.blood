@@ -1,0 +1,176 @@
+/// In-Blood structural validator for assembled GK210 (sm_37) machine code.
+///
+/// Checks raw 64-bit machine words directly (never trusts `Lowered`):
+/// - 64-byte group framing and valid Kepler control words (top=2, low=0, zero dual-issue 0x04)
+/// - bijective instruction decoding (no unknown/stray bits)
+/// - register indices strictly below declared `regcount` (except RZ = 255)
+/// - 128-bit register alignment (% 4) and 64-bit address pair alignment (% 2)
+/// - constant-bank c[0] reads inside [0x44] or [cbank_base .. cbank_base + cbank_param_size)
+/// - branch targets land on valid instruction boundaries (respecting group-leading control words)
+/// - EXIT offset matches actual EXIT word, followed by BRA-self and trailing NOPs.
+namespace fitq37
+
+priv fn check_reg_bound(r: u8, span: u8, regcount: u32) fails { Error } {
+    if r == RZ {
+        if span != 1 { fail .UnalignedRegister { reg: r, align: span } }
+        return
+    }
+    if span > 1 && r % span != 0 {
+        fail .UnalignedRegister { reg: r, align: span }
+    }
+    if r.to_u32() + span.to_u32() > regcount {
+        fail .RegisterOutOfRange { reg: r, limit: regcount.to_u8() }
+    }
+}
+
+priv fn check_bank_in_abi(off: u32, abi: KernelAbi) fails { Error } {
+    if off == 0x44 { return }
+    let lo = abi.cbank_base
+    let hi = abi.cbank_base + abi.cbank_param_size
+    if off < lo || off >= hi || off % 4 != 0 {
+        fail .BankOffsetInvalid(off)
+    }
+}
+
+/// Validate a raw word slice against a kernel ABI and declared EXIT byte offset.
+pub fn validate_words(words: [u64], abi: KernelAbi, exit_offset: u32) fails { Error } {
+    if words.len() == 0 || words.len() % 8 != 0 {
+        fail .ValidationFailed("code length must be a non-zero multiple of 64 bytes (8 words)")
+    }
+    let total_bytes = words.len() * 8
+    if exit_offset.to_u64() >= total_bytes || exit_offset % 8 != 0 || exit_offset % 64 == 0 {
+        fail .ValidationFailed("exit_offset does not name an instruction slot")
+    }
+    let exit_word_idx = (exit_offset / 8).to_u64()
+    if words[exit_word_idx] != WORD_EXIT {
+        fail .ValidationFailed("word at exit_offset is not EXIT")
+    }
+    if exit_word_idx + 1 >= words.len() || words[exit_word_idx + 1] != WORD_BRA_SELF {
+        fail .ValidationFailed("EXIT must be immediately followed by BRA-self")
+    }
+    for k in (exit_word_idx + 2)..words.len() {
+        if k % 8 == 0 {
+            fail .ValidationFailed("unexpected extra group after BRA-self")
+        }
+        if words[k] != WORD_NOP {
+            fail .ValidationFailed("trailing slot after BRA-self is not NOP")
+        }
+    }
+
+    // Validate every control word and every live instruction up through EXIT.
+    let n_groups = words.len() / 8
+    for g in 0..n_groups {
+        let cw = words[g * 8]
+        if (cw >> 58) != 2 || (cw & 3) != 0 {
+            fail .ValidationFailed("invalid Kepler control word header/low bits")
+        }
+        let hints = unpack_control_word(cw)
+        for s in 0u64..7 {
+            let word_idx = g * 8 + 1 + s
+            let h = hints[s]
+            if word_idx <= exit_word_idx {
+                if h == 0x04 {
+                    fail .ValidationFailed("unexpected dual-issue hint 0x04 in conservative single-issue schedule")
+                }
+                if h < 0x20 || h > 0x3f {
+                    fail .ValidationFailed("live instruction stall hint outside 0x20..0x3f")
+                }
+            } else {
+                if h != 0x00 {
+                    fail .ValidationFailed("tail slot after EXIT must have control hint 0x00")
+                }
+            }
+        }
+    }
+
+    let saw_exit = false
+    for k in 0..=exit_word_idx {
+        if k % 8 == 0 { continue }
+        let pc = k * 8
+        let inst = decode(words[k])?
+        // Check register bounds and ABI constant-bank accesses
+        match inst.op {
+            .MovBank => {
+                check_reg_bound(inst.d, 1, abi.regcount)?
+                check_bank_in_abi(inst.b, abi)?
+            }
+            .MovReg | .I2fU16 | .I2fS16 => {
+                check_reg_bound(inst.d, 1, abi.regcount)?
+                check_reg_bound(inst.b.to_u8(), 1, abi.regcount)?
+            }
+            .MovImm | .ReadSpecial => {
+                check_reg_bound(inst.d, 1, abi.regcount)?
+            }
+            .Add | .AddCarry | .AddHigh | .Sub | .AndReg | .OrReg | .XorReg | .Fadd | .Fsub | .Fmul | .ShflIdxW4 => {
+                check_reg_bound(inst.d, 1, abi.regcount)?
+                check_reg_bound(inst.a, 1, abi.regcount)?
+                check_reg_bound(inst.b.to_u8(), 1, abi.regcount)?
+            }
+            .AddBankCarry | .AddBankHigh | .FmulBank => {
+                check_reg_bound(inst.d, 1, abi.regcount)?
+                check_reg_bound(inst.a, 1, abi.regcount)?
+                check_bank_in_abi(inst.b, abi)?
+            }
+            .AddImm | .AddImmCarry | .MulImm | .AndImm | .OrImm | .FmulImm32 | .FmulImm20 | .ShlImm | .UShrImm | .ShflBfly => {
+                check_reg_bound(inst.d, 1, abi.regcount)?
+                check_reg_bound(inst.a, 1, abi.regcount)?
+            }
+            .ShfLU64 | .Prmt => {
+                check_reg_bound(inst.d, 1, abi.regcount)?
+                check_reg_bound(inst.a, 1, abi.regcount)?
+                check_reg_bound(inst.c, 1, abi.regcount)?
+            }
+            .ScaleAddBankCarry => {
+                check_reg_bound(inst.d, 1, abi.regcount)?
+                check_reg_bound(inst.a, 1, abi.regcount)?
+                check_bank_in_abi(inst.b, abi)?
+            }
+            .UMulBankCarry | .UMulHighBank => {
+                check_reg_bound(inst.d, 1, abi.regcount)?
+                check_reg_bound(inst.a, 1, abi.regcount)?
+                check_reg_bound(inst.c, 1, abi.regcount)?
+                check_bank_in_abi(inst.b, abi)?
+            }
+            .Ffma => {
+                check_reg_bound(inst.d, 1, abi.regcount)?
+                check_reg_bound(inst.a, 1, abi.regcount)?
+                check_reg_bound(inst.b.to_u8(), 1, abi.regcount)?
+                check_reg_bound(inst.c, 1, abi.regcount)?
+            }
+            .LoadU8 | .LoadS8 | .Load32 | .Store32 => {
+                check_reg_bound(inst.d, 1, abi.regcount)?
+                check_reg_bound(inst.a, 2, abi.regcount)?
+            }
+            .Load128 | .Store128 => {
+                check_reg_bound(inst.d, 4, abi.regcount)?
+                check_reg_bound(inst.a, 2, abi.regcount)?
+            }
+            .IsetpGeU32Reg | .IsetpGtU32Reg | .IsetpEqReg | .IsetpNeReg => {
+                check_reg_bound(inst.a, 1, abi.regcount)?
+                check_reg_bound(inst.b.to_u8(), 1, abi.regcount)?
+            }
+            .Bra => {
+                let target = pc.to_i64() + 8 + bra_disp(inst.b)
+                if target < 0 || target % 8 != 0 {
+                    fail .BranchOutOfRange(target)
+                }
+                let tgt_u = target.to_u64()
+                // Target must land inside the live kernel and never at slot 0's +8 offset (must name control word).
+                if tgt_u % 64 == 8 || tgt_u > exit_offset.to_u64() {
+                    fail .ValidationFailed("BRA target violates Kepler group-boundary or code bounds")
+                }
+            }
+            .Exit => {
+                if k == exit_word_idx { saw_exit = true }
+            }
+            .Nop => {}
+        }
+    }
+    if !saw_exit {
+        fail .ValidationFailed("EXIT instruction missing")
+    }
+}
+
+pub fn validate_assembled(a: Assembled) fails { Error } {
+    validate_words(a.words.view_of(), a.abi, a.exit_offset)?
+}

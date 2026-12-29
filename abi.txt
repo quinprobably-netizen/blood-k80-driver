@@ -1,0 +1,33 @@
+# clang's reading of cuda.h from CUDA 11.4.3, sha256 deb15013ce354e204edf03c7704cd1a78122070ae89205317a06375b47390698
+# symbol, result, parameters. ptr covers opaque handles as well as out-parameters.
+cuCtxCreate_v2 i32 ptr i32 i32
+cuCtxDestroy_v2 i32 ptr
+cuCtxSetCurrent i32 ptr
+cuCtxSynchronize i32
+cuDeviceGet i32 ptr i32
+cuDeviceGetAttribute i32 ptr i32 i32
+cuDeviceGetCount i32 ptr
+cuEventCreate i32 ptr i32
+cuEventDestroy_v2 i32 ptr
+cuEventQuery i32 ptr
+cuEventRecord i32 ptr ptr
+cuFuncGetAttribute i32 ptr i32 ptr
+cuInit i32 i32
+cuLaunchKernel i32 ptr i32 i32 i32 i32 i32 i32 i32 ptr ptr ptr
+cuMemAllocHost_v2 i32 ptr i64
+cuMemAlloc_v2 i32 ptr i64
+cuMemFreeHost i32 ptr
+cuMemFree_v2 i32 i64
+cuMemGetInfo_v2 i32 ptr ptr
+cuMemcpy2DAsync_v2 i32 ptr ptr
+cuMemcpyDtoHAsync_v2 i32 ptr i64 i64 ptr
+cuMemcpyDtoH_v2 i32 ptr i64 i64
+cuMemcpyHtoDAsync_v2 i32 i64 ptr i64 ptr
+cuMemcpyHtoD_v2 i32 i64 ptr i64
+cuModuleGetFunction i32 ptr ptr ptr
+cuModuleLoad i32 ptr ptr
+cuModuleLoadData i32 ptr ptr
+cuModuleUnload i32 ptr
+cuStreamCreate i32 ptr i32
+cuStreamDestroy_v2 i32 ptr
+cuStreamWaitEvent i32 ptr ptr i32

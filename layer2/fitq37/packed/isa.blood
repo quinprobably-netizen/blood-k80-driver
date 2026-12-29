@@ -1,0 +1,591 @@
+/// Grounded GK210 (Tesla K80, sm_37) instruction encodings, decoder, and SASS formatter.
+///
+/// Every instruction form here is derived from and checked against CUDA 11.4.3 sm_37 cubins:
+/// the frozen four-kernel `layer2/sm37` emitter and the FITQ 2.0 `fitq_projection.sass` /
+/// `units.sass` listings (80,000+ observed instructions, zero mismatches).
+namespace fitq37
+
+/// Register 255 is Kepler's hardwired zero register RZ.
+pub const RZ: u8 = 255
+
+/// Kepler predicate guard encoding at bits 18..21:
+/// 7 = PT (unconditional), 0..6 = @P0..@P6, 8..14 = @!P0..@!P6.
+pub const GUARD_PT: u8 = 7
+
+pub fn guard_true(p: u8) -> u8 { p }
+pub fn guard_false(p: u8) -> u8 { p | 8 }
+
+/// Special registers observed in sm_37 listings.
+pub const SR_LANEID: u32 = 0x00
+pub const SR_TID_X: u32 = 0x21
+pub const SR_TID_Y: u32 = 0x22
+pub const SR_CTAID_X: u32 = 0x25
+pub const SR_CTAID_Y: u32 = 0x26
+
+/// Canonical Kepler control/tail instruction words.
+pub const WORD_EXIT: u64 = 0x18000000001c003c
+pub const WORD_BRA_SELF: u64 = 0x12007ffffc1c003c
+pub const WORD_NOP: u64 = 0x85800000001c3c02
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidGuard(u8)
+    InvalidOperand(str)
+    UnalignedRegister { reg: u8, align: u8 }
+    RegisterOutOfRange { reg: u8, limit: u8 }
+    BankOffsetInvalid(u32)
+    ImmediateOutOfRange(u32)
+    BranchOutOfRange(i64)
+    UnknownWord(u64)
+    UnknownKernel(str)
+    ValidationFailed(str)
+}
+
+/// Verified GK210 (sm_37) opcodes covering frozen sm37 pointwise kernels plus FITQ 2.0 compute.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    MovBank
+    MovReg
+    MovImm
+    ReadSpecial
+    Add
+    AddCarry
+    AddBankCarry
+    AddHigh
+    AddBankHigh
+    AddImm
+    AddImmCarry
+    Sub
+    ScaleAddBankCarry
+    UMulBankCarry
+    UMulHighBank
+    MulImm
+    ShlImm
+    UShrImm
+    ShfLU64
+    AndImm
+    OrImm
+    AndReg
+    OrReg
+    XorReg
+    Prmt
+    Ffma
+    Fadd
+    Fsub
+    Fmul
+    FmulBank
+    FmulImm32
+    FmulImm20
+    I2fU16
+    I2fS16
+    LoadU8
+    LoadS8
+    Load32
+    Load128
+    Store32
+    Store128
+    ShflIdxW4
+    ShflBfly
+    IsetpGeU32Reg
+    IsetpGtU32Reg
+    IsetpEqReg
+    IsetpNeReg
+    Bra
+    Exit
+    Nop
+}
+
+/// Kind of the wide field at bit 23.
+@derive(Copy, Eq, Show)
+pub enum BKind {
+    None
+    Reg
+    Bank0
+    Imm
+    Special
+    RelTarget
+}
+
+/// Compact 12-byte instruction representation (zero heap allocation, exact round-trip with 64-bit word).
+@derive(Copy, Eq)
+pub struct Inst {
+    pub op: Op
+    pub guard: u8
+    pub d: u8
+    pub a: u8
+    pub c: u8
+    pub b_kind: BKind
+    pub b: u32
+}
+
+pub fn inst_none(op: Op, guard: u8) -> Inst {
+    Inst { op, guard, d: 0, a: 0, c: 0, b_kind: .None, b: 0 }
+}
+
+pub fn inst_d_bank(op: Op, d: u8, off: u32) -> Inst {
+    Inst { op, guard: GUARD_PT, d, a: 0, c: 0, b_kind: .Bank0, b: off }
+}
+
+pub fn inst_d_reg(op: Op, d: u8, b_reg: u8) -> Inst {
+    Inst { op, guard: GUARD_PT, d, a: 0, c: 0, b_kind: .Reg, b: b_reg.to_u32() }
+}
+
+pub fn inst_d_imm(op: Op, d: u8, imm: u32) -> Inst {
+    Inst { op, guard: GUARD_PT, d, a: 0, c: 0, b_kind: .Imm, b: imm }
+}
+
+pub fn inst_d_sr(d: u8, sr: u32) -> Inst {
+    Inst { op: .ReadSpecial, guard: GUARD_PT, d, a: 0, c: 0, b_kind: .Special, b: sr }
+}
+
+pub fn inst_da_reg(op: Op, d: u8, a: u8, b_reg: u8) -> Inst {
+    Inst { op, guard: GUARD_PT, d, a, c: 0, b_kind: .Reg, b: b_reg.to_u32() }
+}
+
+pub fn inst_da_imm(op: Op, d: u8, a: u8, imm: u32) -> Inst {
+    Inst { op, guard: GUARD_PT, d, a, c: 0, b_kind: .Imm, b: imm }
+}
+
+pub fn inst_da_bank(op: Op, d: u8, a: u8, off: u32) -> Inst {
+    Inst { op, guard: GUARD_PT, d, a, c: 0, b_kind: .Bank0, b: off }
+}
+
+pub fn inst_dac_bank(op: Op, d: u8, a: u8, off: u32, c: u8) -> Inst {
+    Inst { op, guard: GUARD_PT, d, a, c, b_kind: .Bank0, b: off }
+}
+
+pub fn inst_dac_imm(op: Op, d: u8, a: u8, imm: u32, c: u8) -> Inst {
+    Inst { op, guard: GUARD_PT, d, a, c, b_kind: .Imm, b: imm }
+}
+
+pub fn inst_dac_reg(op: Op, d: u8, a: u8, b_reg: u8, c: u8) -> Inst {
+    Inst { op, guard: GUARD_PT, d, a, c, b_kind: .Reg, b: b_reg.to_u32() }
+}
+
+pub fn inst_bra(guard: u8, disp: i64) -> Inst fails { Error } {
+    if disp % 8 != 0 || disp < -0x800000 || disp > 0x7ffff8 {
+        fail .BranchOutOfRange(disp)
+    }
+    let raw = (disp & 0xffffff).to_u32()
+    Inst { op: .Bra, guard, d: 0, a: 0, c: 0, b_kind: .RelTarget, b: raw }
+}
+
+/// Signed 24-bit byte displacement of a `Bra` instruction.
+pub fn bra_disp(raw: u32) -> i64 {
+    let v = (raw & 0xffffff).to_i64()
+    if v >= 0x800000 { v - 0x1000000 } else { v }
+}
+
+/// Base word with guard bits (18..21) cleared.
+pub fn base_word(op: Op) -> u64 {
+    match op {
+        .MovBank => 0x64c03c0000000002
+        .MovReg => 0xe4c03c0000000002
+        .MovImm => 0x740000000003c002
+        .ReadSpecial => 0x8640000000000002
+        .Add => 0xe080000000000002
+        .AddCarry => 0xe084000000000002
+        .AddBankCarry => 0x6084000000000002
+        .AddHigh => 0xe080400000000002
+        .AddBankHigh => 0x6080400000000002
+        .AddImm => 0x4000000000000001
+        .AddImmCarry => 0x4080000000000001
+        .Sub => 0xe088000000000002
+        .ScaleAddBankCarry => 0x60c4000000000002
+        .UMulBankCarry => 0x9004000000000002
+        .UMulHighBank => 0x9210000000000002
+        .MulImm => 0x2e00000000000002
+        .ShlImm => 0xc240000000000001
+        .UShrImm => 0xc140000000000001
+        .ShfLU64 => 0xb7c0020000000001
+        .AndImm => 0x2000000000000000
+        .OrImm => 0x2100000000000000
+        .AndReg => 0xe200000000000002
+        .OrReg => 0xe200100000000002
+        .XorReg => 0xe200200000000002
+        .Prmt => 0xb600000000000001
+        .Ffma => 0xcc00000000000002
+        .Fadd => 0xe2c0000000000002
+        .Fsub => 0xe2c1000000000002
+        .Fmul => 0xe340000000000002
+        .FmulBank => 0x6340000000000002
+        .FmulImm32 => 0x2000000000000002
+        .FmulImm20 => 0xc340000000000001
+        .I2fU16 => 0xe5c0000000001802
+        .I2fS16 => 0xe5c0000000009802
+        .LoadU8 => 0xc080000000000000
+        .LoadS8 => 0xc180000000000000
+        .Load32 => 0xc480000000000000
+        .Load128 => 0xc680000000000000
+        .Store32 => 0xe480000000000000
+        .Store128 => 0xe680000000000000
+        .ShflIdxW4 => 0x78bb83e100000002
+        .ShflBfly => 0x78b803e780000002
+        .IsetpGeU32Reg => 0xdb601c000000001e
+        .IsetpGtU32Reg => 0xdb401c000000001e
+        .IsetpEqReg => 0xdb281c000000001e
+        .IsetpNeReg => 0xdb581c000000001e
+        .Bra => 0x120000000000003c
+        .Exit => 0x180000000000003c
+        .Nop => 0x8580000000003c02
+    }
+}
+
+pub const ALL_OPS: [Op; 49] = [
+    .MovBank, .MovReg, .MovImm, .ReadSpecial,
+    .Add, .AddCarry, .AddBankCarry, .AddHigh, .AddBankHigh, .AddImm, .AddImmCarry, .Sub,
+    .ScaleAddBankCarry, .UMulBankCarry, .UMulHighBank, .MulImm,
+    .ShlImm, .UShrImm, .ShfLU64, .AndImm, .OrImm, .AndReg, .OrReg, .XorReg, .Prmt,
+    .Ffma, .Fadd, .Fsub, .Fmul, .FmulBank, .FmulImm32, .FmulImm20, .I2fU16, .I2fS16,
+    .LoadU8, .LoadS8, .Load32, .Load128, .Store32, .Store128,
+    .ShflIdxW4, .ShflBfly,
+    .IsetpGeU32Reg, .IsetpGtU32Reg, .IsetpEqReg, .IsetpNeReg,
+    .Bra, .Exit, .Nop,
+]
+
+priv fn valid_guard(g: u8) -> bool {
+    g <= 15 && g != 15
+}
+
+priv fn valid_special(sr: u32) -> bool {
+    sr == SR_LANEID || sr == SR_TID_X || sr == SR_TID_Y || sr == SR_CTAID_X || sr == SR_CTAID_Y
+}
+
+priv fn check_even_addr(r: u8) fails { Error } {
+    if r == RZ || r % 2 != 0 || r > 253 {
+        fail .UnalignedRegister { reg: r, align: 2 }
+    }
+}
+
+priv fn check_quad_reg(r: u8) fails { Error } {
+    if r == RZ || r % 4 != 0 || r > 251 {
+        fail .UnalignedRegister { reg: r, align: 4 }
+    }
+}
+
+priv fn check_bank0(off: u32) -> u64 fails { Error } {
+    if off % 4 != 0 || off / 4 > 0x3fff {
+        fail .BankOffsetInvalid(off)
+    }
+    (off / 4).to_u64()
+}
+
+priv fn check_zero_unused(val: u8, name: str) fails { Error } {
+    if val != 0 { fail .InvalidOperand("unused field $name must be 0") }
+}
+
+/// Encode one instruction into its 64-bit Kepler sm_37 machine word.
+/// Refuses any malformed operand, misalignment, or out-of-range immediate before emitting bits.
+pub fn encode(i: Inst) -> u64 fails { Error } {
+    if !valid_guard(i.guard) { fail .InvalidGuard(i.guard) }
+    let w: u64 = base_word(i.op) | (i.guard.to_u64() << 18)
+    match i.op {
+        .MovBank => {
+            check_zero_unused(i.a, "a")?
+            check_zero_unused(i.c, "c")?
+            if i.b_kind != .Bank0 { fail .InvalidOperand("MovBank needs Bank0") }
+            w | (i.d.to_u64() << 2) | (check_bank0(i.b)? << 23)
+        }
+        .MovReg | .I2fU16 | .I2fS16 => {
+            check_zero_unused(i.a, "a")?
+            check_zero_unused(i.c, "c")?
+            if i.b_kind != .Reg || i.b > 255 { fail .InvalidOperand("expected Reg in b") }
+            w | (i.d.to_u64() << 2) | (i.b.to_u64() << 23)
+        }
+        .MovImm => {
+            check_zero_unused(i.a, "a")?
+            check_zero_unused(i.c, "c")?
+            if i.b_kind != .Imm { fail .InvalidOperand("MovImm needs Imm") }
+            w | (i.d.to_u64() << 2) | (i.b.to_u64() << 23)
+        }
+        .ReadSpecial => {
+            check_zero_unused(i.a, "a")?
+            check_zero_unused(i.c, "c")?
+            if i.b_kind != .Special || !valid_special(i.b) { fail .InvalidOperand("invalid SR code") }
+            w | (i.d.to_u64() << 2) | (i.b.to_u64() << 23)
+        }
+        .Add | .AddCarry | .AddHigh | .Sub | .AndReg | .OrReg | .XorReg | .Fadd | .Fsub | .Fmul | .ShflIdxW4 => {
+            check_zero_unused(i.c, "c")?
+            if i.b_kind != .Reg || i.b > 255 { fail .InvalidOperand("expected Reg in b") }
+            w | (i.d.to_u64() << 2) | (i.a.to_u64() << 10) | (i.b.to_u64() << 23)
+        }
+        .AddBankCarry | .AddBankHigh | .FmulBank => {
+            check_zero_unused(i.c, "c")?
+            if i.b_kind != .Bank0 { fail .InvalidOperand("expected Bank0 in b") }
+            w | (i.d.to_u64() << 2) | (i.a.to_u64() << 10) | (check_bank0(i.b)? << 23)
+        }
+        .AddImm | .AddImmCarry | .MulImm | .AndImm | .OrImm | .FmulImm32 => {
+            check_zero_unused(i.c, "c")?
+            if i.b_kind != .Imm { fail .InvalidOperand("expected Imm32 in b") }
+            w | (i.d.to_u64() << 2) | (i.a.to_u64() << 10) | (i.b.to_u64() << 23)
+        }
+        .FmulImm20 => {
+            check_zero_unused(i.c, "c")?
+            if i.b_kind != .Imm || i.b > 0xfffff { fail .ImmediateOutOfRange(i.b) }
+            w | (i.d.to_u64() << 2) | (i.a.to_u64() << 10) | (i.b.to_u64() << 23)
+        }
+        .ShlImm | .UShrImm | .ShflBfly => {
+            check_zero_unused(i.c, "c")?
+            if i.b_kind != .Imm || i.b > 31 { fail .ImmediateOutOfRange(i.b) }
+            w | (i.d.to_u64() << 2) | (i.a.to_u64() << 10) | (i.b.to_u64() << 23)
+        }
+        .ShfLU64 => {
+            if i.b_kind != .Imm || i.b > 31 { fail .ImmediateOutOfRange(i.b) }
+            w | (i.d.to_u64() << 2) | (i.a.to_u64() << 10) | (i.b.to_u64() << 23) | (i.c.to_u64() << 42)
+        }
+        .ScaleAddBankCarry => {
+            if i.b_kind != .Bank0 { fail .InvalidOperand("ScaleAddBankCarry needs Bank0") }
+            if i.c > 31 { fail .ImmediateOutOfRange(i.c.to_u32()) }
+            w | (i.d.to_u64() << 2) | (i.a.to_u64() << 10) | (check_bank0(i.b)? << 23) | (i.c.to_u64() << 42)
+        }
+        .UMulBankCarry | .UMulHighBank => {
+            if i.b_kind != .Bank0 { fail .InvalidOperand("IMAD bank form needs Bank0") }
+            w | (i.d.to_u64() << 2) | (i.a.to_u64() << 10) | (check_bank0(i.b)? << 23) | (i.c.to_u64() << 42)
+        }
+        .Prmt => {
+            if i.b_kind != .Imm || i.b > 0xffff { fail .ImmediateOutOfRange(i.b) }
+            w | (i.d.to_u64() << 2) | (i.a.to_u64() << 10) | (i.b.to_u64() << 23) | (i.c.to_u64() << 42)
+        }
+        .Ffma => {
+            if i.b_kind != .Reg || i.b > 255 { fail .InvalidOperand("Ffma needs Reg in b") }
+            w | (i.d.to_u64() << 2) | (i.a.to_u64() << 10) | (i.b.to_u64() << 23) | (i.c.to_u64() << 42)
+        }
+        .LoadU8 | .LoadS8 | .Load32 | .Store32 => {
+            check_zero_unused(i.c, "c")?
+            check_even_addr(i.a)?
+            if i.b_kind != .Imm || i.b > 0xffffff { fail .ImmediateOutOfRange(i.b) }
+            if (i.op == .Load32 || i.op == .Store32) && i.b % 4 != 0 { fail .ImmediateOutOfRange(i.b) }
+            w | (i.d.to_u64() << 2) | (i.a.to_u64() << 10) | (i.b.to_u64() << 23)
+        }
+        .Load128 | .Store128 => {
+            check_zero_unused(i.c, "c")?
+            check_quad_reg(i.d)?
+            check_even_addr(i.a)?
+            if i.b_kind != .Imm || i.b > 0xffffff || i.b % 16 != 0 { fail .ImmediateOutOfRange(i.b) }
+            w | (i.d.to_u64() << 2) | (i.a.to_u64() << 10) | (i.b.to_u64() << 23)
+        }
+        .IsetpGeU32Reg | .IsetpGtU32Reg | .IsetpEqReg | .IsetpNeReg => {
+            check_zero_unused(i.c, "c")?
+            if i.d > 6 { fail .InvalidOperand("ISETP dest predicate must be P0..P6") }
+            if i.b_kind != .Reg || i.b > 255 { fail .InvalidOperand("ISETP needs Reg in b") }
+            w | (i.d.to_u64() << 5) | (i.a.to_u64() << 10) | (i.b.to_u64() << 23)
+        }
+        .Bra => {
+            check_zero_unused(i.d, "d")?
+            check_zero_unused(i.a, "a")?
+            check_zero_unused(i.c, "c")?
+            if i.b_kind != .RelTarget || i.b > 0xffffff || i.b % 8 != 0 { fail .ImmediateOutOfRange(i.b) }
+            w | (i.b.to_u64() << 23)
+        }
+        .Exit | .Nop => {
+            check_zero_unused(i.d, "d")?
+            check_zero_unused(i.a, "a")?
+            check_zero_unused(i.c, "c")?
+            if i.b_kind != .None || i.b != 0 { fail .InvalidOperand("EXIT/NOP take no operands") }
+            w
+        }
+    }
+}
+
+/// Mask of bits that belong to operands or the guard (everything outside must match base_word).
+priv fn free_mask(op: Op) -> u64 {
+    let g: u64 = 0xf << 18
+    let d8: u64 = 0xff << 2
+    let a8: u64 = 0xff << 10
+    let b8: u64 = 0xff << 23
+    let c8: u64 = 0xff << 42
+    let bank: u64 = 0x3fff << 23
+    let imm32: u64 = 0xffffffff << 23
+    let imm24: u64 = 0xffffff << 23
+    let imm20: u64 = 0xfffff << 23
+    let imm16: u64 = 0xffff << 23
+    let imm5: u64 = 0x1f << 23
+    match op {
+        .MovBank => g | d8 | bank
+        .MovReg | .I2fU16 | .I2fS16 => g | d8 | b8
+        .MovImm => g | d8 | imm32
+        .ReadSpecial => g | d8 | b8
+        .Add | .AddCarry | .AddHigh | .Sub | .AndReg | .OrReg | .XorReg | .Fadd | .Fsub | .Fmul | .ShflIdxW4 => g | d8 | a8 | b8
+        .AddBankCarry | .AddBankHigh | .FmulBank => g | d8 | a8 | bank
+        .AddImm | .AddImmCarry | .MulImm | .AndImm | .OrImm | .FmulImm32 => g | d8 | a8 | imm32
+        .FmulImm20 => g | d8 | a8 | imm20
+        .ShlImm | .UShrImm | .ShflBfly => g | d8 | a8 | imm5
+        .ShfLU64 => g | d8 | a8 | imm5 | c8
+        .ScaleAddBankCarry => g | d8 | a8 | bank | (0x1f << 42)
+        .UMulBankCarry | .UMulHighBank => g | d8 | a8 | bank | c8
+        .Prmt => g | d8 | a8 | imm16 | c8
+        .Ffma => g | d8 | a8 | b8 | c8
+        .LoadU8 | .LoadS8 | .Load32 | .Load128 | .Store32 | .Store128 => g | d8 | a8 | imm24
+        .IsetpGeU32Reg | .IsetpGtU32Reg | .IsetpEqReg | .IsetpNeReg => g | (0x7 << 5) | a8 | b8
+        .Bra => g | imm24
+        .Exit | .Nop => g
+    }
+}
+
+/// Decode one 64-bit Kepler sm_37 instruction word back into a typed `Inst`.
+/// Round-trip checks `encode(decoded) == word` so no stray bit or misaligned operand can slip through.
+pub fn decode(w: u64) -> Inst fails { Error } {
+    for op in ALL_OPS {
+        let care = free_mask(op) ^ std.u64.MAX
+        if (w ^ base_word(op)) & care != 0 { continue }
+        let guard = ((w >> 18) & 0xf).to_u8()
+        let d8 = ((w >> 2) & 0xff).to_u8()
+        let a8 = ((w >> 10) & 0xff).to_u8()
+        let c8 = ((w >> 42) & 0xff).to_u8()
+        let inst = match op {
+            .MovBank => Inst { op, guard, d: d8, a: 0, c: 0, b_kind: .Bank0, b: (((w >> 23) & 0x3fff) * 4).to_u32() }
+            .MovReg | .I2fU16 | .I2fS16 => Inst { op, guard, d: d8, a: 0, c: 0, b_kind: .Reg, b: ((w >> 23) & 0xff).to_u32() }
+            .MovImm => Inst { op, guard, d: d8, a: 0, c: 0, b_kind: .Imm, b: ((w >> 23) & 0xffffffff).to_u32() }
+            .ReadSpecial => Inst { op, guard, d: d8, a: 0, c: 0, b_kind: .Special, b: ((w >> 23) & 0xff).to_u32() }
+            .Add | .AddCarry | .AddHigh | .Sub | .AndReg | .OrReg | .XorReg | .Fadd | .Fsub | .Fmul | .ShflIdxW4 => {
+                Inst { op, guard, d: d8, a: a8, c: 0, b_kind: .Reg, b: ((w >> 23) & 0xff).to_u32() }
+            }
+            .AddBankCarry | .AddBankHigh | .FmulBank => {
+                Inst { op, guard, d: d8, a: a8, c: 0, b_kind: .Bank0, b: (((w >> 23) & 0x3fff) * 4).to_u32() }
+            }
+            .AddImm | .AddImmCarry | .MulImm | .AndImm | .OrImm | .FmulImm32 => {
+                Inst { op, guard, d: d8, a: a8, c: 0, b_kind: .Imm, b: ((w >> 23) & 0xffffffff).to_u32() }
+            }
+            .FmulImm20 => Inst { op, guard, d: d8, a: a8, c: 0, b_kind: .Imm, b: ((w >> 23) & 0xfffff).to_u32() }
+            .ShlImm | .UShrImm | .ShflBfly => Inst { op, guard, d: d8, a: a8, c: 0, b_kind: .Imm, b: ((w >> 23) & 0x1f).to_u32() }
+            .ShfLU64 => Inst { op, guard, d: d8, a: a8, c: c8, b_kind: .Imm, b: ((w >> 23) & 0x1f).to_u32() }
+            .ScaleAddBankCarry => {
+                Inst { op, guard, d: d8, a: a8, c: ((w >> 42) & 0x1f).to_u8(), b_kind: .Bank0, b: (((w >> 23) & 0x3fff) * 4).to_u32() }
+            }
+            .UMulBankCarry | .UMulHighBank => {
+                Inst { op, guard, d: d8, a: a8, c: c8, b_kind: .Bank0, b: (((w >> 23) & 0x3fff) * 4).to_u32() }
+            }
+            .Prmt => Inst { op, guard, d: d8, a: a8, c: c8, b_kind: .Imm, b: ((w >> 23) & 0xffff).to_u32() }
+            .Ffma => Inst { op, guard, d: d8, a: a8, c: c8, b_kind: .Reg, b: ((w >> 23) & 0xff).to_u32() }
+            .LoadU8 | .LoadS8 | .Load32 | .Load128 | .Store32 | .Store128 => {
+                Inst { op, guard, d: d8, a: a8, c: 0, b_kind: .Imm, b: ((w >> 23) & 0xffffff).to_u32() }
+            }
+            .IsetpGeU32Reg | .IsetpGtU32Reg | .IsetpEqReg | .IsetpNeReg => {
+                Inst { op, guard, d: ((w >> 5) & 0x7).to_u8(), a: a8, c: 0, b_kind: .Reg, b: ((w >> 23) & 0xff).to_u32() }
+            }
+            .Bra => Inst { op, guard, d: 0, a: 0, c: 0, b_kind: .RelTarget, b: ((w >> 23) & 0xffffff).to_u32() }
+            .Exit | .Nop => Inst { op, guard, d: 0, a: 0, c: 0, b_kind: .None, b: 0 }
+        }
+        let check = try encode(inst)
+        if check is .Ok(re) && re == w { return inst }
+    }
+    fail .UnknownWord(w)
+}
+
+// --- Textual SASS formatting (qlinic-compatible Blood listing syntax)
+
+pub fn hex_u64_fixed(v: u64, digits: u64) -> str {
+    let hex = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(digits)
+    for k in 0..digits {
+        let shift = (digits - 1 - k) * 4
+        let nib = (v >> shift) & 0xf
+        b.push_byte(hex.byte(nib))
+    }
+    b.to_str() ?? "invalid hex"
+}
+
+pub fn hex_u64_min(v: u64) -> str {
+    if v == 0 { return "0" }
+    let full = hex_u64_fixed(v, 16)
+    let start: u64 = 0
+    while start < 15 && full.byte(start) == '0' { start += 1 }
+    full[start..16].clone()
+}
+
+priv fn fmt_reg(r: u8) -> str {
+    if r == RZ { "RZ" } else { "R${r}" }
+}
+
+priv fn fmt_guard(g: u8) -> str {
+    if g == GUARD_PT {
+        ""
+    } else if g >= 8 {
+        "@!P${g & 7} "
+    } else {
+        "@P${g} "
+    }
+}
+
+priv fn fmt_bank0(off: u32) -> str {
+    "c[0x0][0x${hex_u64_min(off.to_u64())}]"
+}
+
+priv fn fmt_mem(reg: u8, off: u32) -> str {
+    if off == 0 {
+        "[${fmt_reg(reg)}]"
+    } else {
+        "[${fmt_reg(reg)}+0x${hex_u64_min(off.to_u64())}]"
+    }
+}
+
+priv fn fmt_sr(sr: u32) -> str {
+    match sr {
+        0x00 => "SR_LANEID"
+        0x21 => "SR_TID.X"
+        0x22 => "SR_TID.Y"
+        0x25 => "SR_CTAID.X"
+        0x26 => "SR_CTAID.Y"
+        _ => "SR_0x${hex_u64_min(sr.to_u64())}"
+    }
+}
+
+/// Format one instruction in NVIDIA / qlinic SASS syntax at byte address `pc`.
+pub fn format_sass(i: Inst, pc: u64) -> str {
+    let pfx = fmt_guard(i.guard)
+    let body = match i.op {
+        .MovBank => "MOV ${fmt_reg(i.d)}, ${fmt_bank0(i.b)}"
+        .MovReg => "MOV ${fmt_reg(i.d)}, ${fmt_reg(i.b.to_u8())}"
+        .MovImm => "MOV32I ${fmt_reg(i.d)}, 0x${hex_u64_min(i.b.to_u64())}"
+        .ReadSpecial => "S2R ${fmt_reg(i.d)}, ${fmt_sr(i.b)}"
+        .Add => "IADD ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, ${fmt_reg(i.b.to_u8())}"
+        .AddCarry => "IADD ${fmt_reg(i.d)}.CC, ${fmt_reg(i.a)}, ${fmt_reg(i.b.to_u8())}"
+        .AddBankCarry => "IADD ${fmt_reg(i.d)}.CC, ${fmt_reg(i.a)}, ${fmt_bank0(i.b)}"
+        .AddHigh => "IADD.X ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, ${fmt_reg(i.b.to_u8())}"
+        .AddBankHigh => "IADD.X ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, ${fmt_bank0(i.b)}"
+        .AddImm => "IADD32I ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, 0x${hex_u64_min(i.b.to_u64())}"
+        .AddImmCarry => "IADD32I ${fmt_reg(i.d)}.CC, ${fmt_reg(i.a)}, 0x${hex_u64_min(i.b.to_u64())}"
+        .Sub => "ISUB ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, ${fmt_reg(i.b.to_u8())}"
+        .ScaleAddBankCarry => "ISCADD ${fmt_reg(i.d)}.CC, ${fmt_reg(i.a)}, ${fmt_bank0(i.b)}, 0x${hex_u64_min(i.c.to_u64())}"
+        .UMulBankCarry => "IMAD.U32.U32 ${fmt_reg(i.d)}.CC, ${fmt_reg(i.a)}, ${fmt_reg(i.c)}, ${fmt_bank0(i.b)}"
+        .UMulHighBank => "IMAD.U32.U32.HI.X ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, ${fmt_reg(i.c)}, ${fmt_bank0(i.b)}"
+        .MulImm => "IMUL32I ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, 0x${hex_u64_min(i.b.to_u64())}"
+        .ShlImm => "SHL ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, 0x${hex_u64_min(i.b.to_u64())}"
+        .UShrImm => "SHR.U32 ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, 0x${hex_u64_min(i.b.to_u64())}"
+        .ShfLU64 => "SHF.L.U64 ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, 0x${hex_u64_min(i.b.to_u64())}, ${fmt_reg(i.c)}"
+        .AndImm => "LOP32I.AND ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, 0x${hex_u64_min(i.b.to_u64())}"
+        .OrImm => "LOP32I.OR ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, 0x${hex_u64_min(i.b.to_u64())}"
+        .AndReg => "LOP.AND ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, ${fmt_reg(i.b.to_u8())}"
+        .OrReg => "LOP.OR ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, ${fmt_reg(i.b.to_u8())}"
+        .XorReg => "LOP.XOR ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, ${fmt_reg(i.b.to_u8())}"
+        .Prmt => "PRMT ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, 0x${hex_u64_min(i.b.to_u64())}, ${fmt_reg(i.c)}"
+        .Ffma => "FFMA ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, ${fmt_reg(i.b.to_u8())}, ${fmt_reg(i.c)}"
+        .Fadd => "FADD ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, ${fmt_reg(i.b.to_u8())}"
+        .Fsub => "FADD ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, -${fmt_reg(i.b.to_u8())}"
+        .Fmul => "FMUL ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, ${fmt_reg(i.b.to_u8())}"
+        .FmulBank => "FMUL ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, ${fmt_bank0(i.b)}"
+        .FmulImm32 => "FMUL32I ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, 0x${hex_u64_min(i.b.to_u64())}"
+        .FmulImm20 => "FMUL ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, 0x${hex_u64_min(i.b.to_u64() << 12)}"
+        .I2fU16 => "I2F.F32.U16 ${fmt_reg(i.d)}, ${fmt_reg(i.b.to_u8())}"
+        .I2fS16 => "I2F.F32.S16 ${fmt_reg(i.d)}, ${fmt_reg(i.b.to_u8())}"
+        .LoadU8 => "LD.E.U8 ${fmt_reg(i.d)}, ${fmt_mem(i.a, i.b)}"
+        .LoadS8 => "LD.E.S8 ${fmt_reg(i.d)}, ${fmt_mem(i.a, i.b)}"
+        .Load32 => "LD.E ${fmt_reg(i.d)}, ${fmt_mem(i.a, i.b)}"
+        .Load128 => "LD.E.128 ${fmt_reg(i.d)}, ${fmt_mem(i.a, i.b)}"
+        .Store32 => "ST.E ${fmt_mem(i.a, i.b)}, ${fmt_reg(i.d)}"
+        .Store128 => "ST.E.128 ${fmt_mem(i.a, i.b)}, ${fmt_reg(i.d)}"
+        .ShflIdxW4 => "SHFL.IDX PT, ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, ${fmt_reg(i.b.to_u8())}, 0x1c1f"
+        .ShflBfly => "SHFL.BFLY PT, ${fmt_reg(i.d)}, ${fmt_reg(i.a)}, 0x${hex_u64_min(i.b.to_u64())}, 0x1f"
+        .IsetpGeU32Reg => "ISETP.GE.U32.AND P${i.d}, PT, ${fmt_reg(i.a)}, ${fmt_reg(i.b.to_u8())}, PT"
+        .IsetpGtU32Reg => "ISETP.GT.U32.AND P${i.d}, PT, ${fmt_reg(i.a)}, ${fmt_reg(i.b.to_u8())}, PT"
+        .IsetpEqReg => "ISETP.EQ.AND P${i.d}, PT, ${fmt_reg(i.a)}, ${fmt_reg(i.b.to_u8())}, PT"
+        .IsetpNeReg => "ISETP.NE.AND P${i.d}, PT, ${fmt_reg(i.a)}, ${fmt_reg(i.b.to_u8())}, PT"
+        .Bra => {
+            let target = (pc.to_i64() + 8 + bra_disp(i.b)).to_u64()
+            "BRA 0x${hex_u64_min(target)}"
+        }
+        .Exit => "EXIT"
+        .Nop => "NOP"
+    }
+    "$pfx$body"
+}

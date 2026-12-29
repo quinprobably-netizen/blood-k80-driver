@@ -1,0 +1,55 @@
+namespace k80
+
+test "S30 parts pack mask and signs into 480 bytes per local 128 rows" {
+    let .Ok(a) = (try plan_rows(.S30, 1, 256, 256, 0, true, 16)) else { assert false; return }
+    let .Ok(b) = (try plan_rows(.S30, 1, 256, 256, 0, false, 16)) else { assert false; return }
+    let .Ok(old) = (try plan_part(1, 256, 256, 0, true, 16)) else { assert false; return }
+    assert a.scales_bytes == 960 && a.scales + 960 == a.input_signs
+    assert a.output_signs == 0 && a.output_signs_bytes == 0 && a.mask == 0
+    assert a.mask_bytes == 256 && b.mask_bytes == 0
+    assert a.end_offset == b.end_offset && old.end_offset - a.end_offset == 352
+    assert (try validate_part_plan(a, a.end_offset)).is_ok()
+    assert (try validate_part_plan(a, a.end_offset - 1)).is_err()
+    let bad = a.clone()
+    bad.output_signs = a.input_signs
+    assert (try validate_part_plan(bad, a.end_offset)).is_err()
+    bad = a.clone()
+    bad.format = .V4c
+    assert (try validate_part_plan(bad, a.end_offset)).is_err()
+}
+
+test "S30 preserves low, middle and high nibbles, lane boundaries and absent masks" {
+    let scales: [u32; 128] = [0x30000000; 128]
+    scales[0] = 0x3e123456
+    scales[1] = 0x3abcdef0
+    scales[2] = 0x31000000
+    scales[3] = 0x32000000
+    scales[127] = 0x3fffffff
+    let signs: [u32; 4] = [0x80000005, 1, 0, 0x80000000]
+    let mask: [u8; 128] = [0; 128]
+    mask[1] = 1
+    mask[2] = 1
+    mask[127] = 1
+    let block: [u8; 480] = [0; 480]
+    pack_s30(scales, signs, mask, mut block)
+    assert block[0] == 0x56 && block[1] == 0x34 && block[2] == 0xf0 && block[3] == 0xde
+    assert block[256] == 0x12 && block[257] == 0xbc && block[383] == 0xff
+    assert block[384] == 0xae && block[385] == 0x21 && block[447] == 0xf0
+    assert block[448] == 0x65 && block[455] == 8 && block[456] == 1 && block[479] == 0x88
+    pack_s30(scales, signs, [], mut block)
+    assert block[448] == 0xf5 && block[455] == 0xf8 && block[456] == 0xf1 && block[479] == 0xf8
+}
+
+test "S30 never truncates a scale, even on a masked row in the last block" {
+    let scales: [u32; 256] = [0x30000000; 256]
+    let mask: [u8; 256] = [0; 256]
+    scales[255] = 0x3fffffff
+    assert (try check_metadata(.S30, scales, mask)).is_ok()
+    for invalid in [0x2fffffffu32, 0x40000000, 0, 0xbf800000, 0x7f800000, 0x7fc00000] {
+        scales[255] = invalid
+        assert (try check_metadata(.S30, scales, mask)).is_err()
+    }
+    scales[255] = 0x30000000
+    mask[255] = 2
+    assert (try check_metadata(.S30, scales, mask)).is_err()
+}

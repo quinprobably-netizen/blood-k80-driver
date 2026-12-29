@@ -1,0 +1,397 @@
+/// The replay from files to report, in memory: config, capture streams, snapshots and the latch.
+namespace hwmon
+
+const BOOT: str = "11111111-2222-4333-8444-555555555555"
+const BUS0: str = "0000:03:00.0"
+const BUS1: str = "0000:04:00.0"
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn trace_header() -> str { "{\"schema\":\"$TRACE_SCHEMA\",\"boot_id\":\"$BOOT\",\"die0\":\"$BUS0\",\"die1\":\"$BUS1\"}\n" }
+
+priv fn ecc_header() -> str {
+    "{\"schema\":\"$ECC_SCHEMA\",\"boot_id\":\"$BOOT\",\"die0\":\"$BUS0\",\"die1\":\"$BUS1\",\"source\":\"test\"}\n"
+}
+
+/// A trace of `n` samples 100 ms apart, with its trailer.
+priv fn trace_of(n: u64) -> str {
+    let out = trace_header()
+    for i in 0..n { out.push(sample_line(i)) }
+    out.push("{\"end_ns\":${at(n * 100).began_ns},\"records\":$n}\n")
+    out
+}
+
+priv fn sample_line(i: u64) -> str {
+    let s = at(i * 100)
+    "{\"seq\":$i,\"began_ns\":${s.began_ns},\"ended_ns\":${s.ended_ns}}\n"
+}
+
+priv fn ecc_of(records: Vec<EccRecord>) -> str {
+    let out = ecc_header()
+    for r in records {
+        out.push(std.json.encode(r))
+        out.push("\n")
+    }
+    out.push("{\"end_ns\":${at(2000).began_ns},\"records\":${records.len()}}\n")
+    out
+}
+
+priv fn every_200_ms() -> Vec<EccRecord> {
+    let out: Vec<EccRecord> = []
+    for i in 0..5 { out.push(EccRecord { at_ns: at(i * 200).began_ns, ..healthy() }) }
+    out
+}
+
+/// /c is a capture of ten cool samples, with two configs and an armed latch beside it.
+priv fn make_capture() -> ReplayRequest needs { std.sys.Fs } fails { std.sys.IoError, InputError } {
+    for i in 0..10 {
+        let dir = "/c/samples/00000$i"
+        make_die("$dir/$BUS0", "hwmon0", "0x10de\n", "0x102d\n", "nouveau\n", .Some("45000\n"), .Some("80000000\n"))?
+        make_die("$dir/$BUS1", "hwmon1", "0x10de\n", "0x102d\n", "nouveau\n", .Some("40000\n"), .Some("90000000\n"))?
+    }
+    put("/c/trace.jsonl", trace_of(10))?
+    put("/plain.json", std.json.encode(loosest()))?
+    put("/strict.json", std.json.encode(strict(0)))?
+    init_latch("/latch")?
+    ReplayRequest { root: "/c", config: "/plain.json", latch: "/latch", ecc: .None, steps: true, pretty: false, die0: BUS0, die1: BUS1 }
+}
+
+/// Why the replay tripped, `.None` if it didn't. Arms the latch again for the next one.
+priv fn verdict_of(req: ReplayRequest) -> Option<TripReason> needs { std.sys.Fs } fails { std.sys.IoError, InputError } {
+    let r = replay(req)?
+    std.sys.Fs.remove("/latch")?
+    init_latch("/latch")?
+    match r.trip {
+        .Some(t) => .Some(t.reason)
+        .None => .None
+    }
+}
+
+priv fn refuses(text: str) -> bool { (try parse_config(text)) is .Err(_) }
+
+test "config: the evidence is the ceiling, and every key counts" {
+    let good = std.json.encode(loosest())
+    let c = parse_config(good)?
+    assert c == loosest()
+    for (from, to) in [
+        ("\"stop\":70000", "\"stop\":70001"), ("\"halve\":68000", "\"halve\":68001"), ("\"trim\":66000", "\"trim\":66001"), ("\"hold\":64000", "\"hold\":64001")
+        ("\"stop\":97000000", "\"stop\":97000001"), ("\"stop\":111000000", "\"stop\":111000001"), ("\"stop\":207000000", "\"stop\":207000001")
+        ("\"trim\":66000", "\"trim\":64000"),
+        ("\"hold\":64000", "\"hold\":0"), ("\"hold\":64000", "\"hold\":66000"), ("\"halve\":68000", "\"halve\":65000"), ("\"stop\":70000", "\"stop\":68000")
+        ("\"stale_ms\":450", "\"stale_ms\":451"), ("\"stale_ms\":450", "\"stale_ms\":0"), ("\"step_ms\":500", "\"step_ms\":499"), ("\"settle_ms\":2500", "\"settle_ms\":2499")
+        ("\"warm_samples\":8", "\"warm_samples\":7"), ("\"start_pace_percent\":30", "\"start_pace_percent\":31"), ("\"start_pace_percent\":30", "\"start_pace_percent\":4")
+        ("\"max_pace_percent\":44", "\"max_pace_percent\":45"), ("\"max_pace_percent\":44", "\"max_pace_percent\":29"), ("\"corrected_rise_max\":0", "\"corrected_rise_max\":9")
+        ("\"stale_ms\":450", "\"stale_ms\":450,\"stale_ms\":450"), ("\"stale_ms\":450", "\"stale_ms\":450,\"extra\":1"), ("\"stale_ms\":450,", ""), ("\"stale_ms\":450", "\"stale_ms\":450.0")
+        ("guard-config/1", "guard-config/2")
+    ] {
+        assert good.contains(from)
+        assert refuses(good.replace(from, to))
+    }
+    // Stricter is fine.
+    assert parse_config(good.replace("\"stop\":70000", "\"stop\":69000"))?.heat_millicelsius.stop == 69_000
+    // A required ECC capture without anything to compare it with.
+    assert refuses(std.json.encode(GuardConfig { ecc_baseline: .None, ..strict(0) }))
+}
+
+test "config: an enforced cap has to be named and no higher than R470's" {
+    let capped = GuardConfig { require_enforced_cap: true, enforced_cap: .Some(EnforcedCap { die0_microwatts: 103 * W, die1_microwatts: 117 * W }), ..loosest() }
+    let good = std.json.encode(capped)
+    assert parse_config(good)? == capped
+    assert refuses(good.replace("103000000", "103000001"))
+    assert refuses(good.replace("117000000", "117000001"))
+    assert refuses(good.replace("117000000", "999999"))
+    assert refuses(std.json.encode(GuardConfig { enforced_cap: .None, ..capped }))
+    // Configs from before there was such a key still load.
+    let old = std.json.encode(loosest())
+    assert old.contains("\"enforced_cap\":null,")
+    assert parse_config(old.replace("\"enforced_cap\":null,", ""))? == loosest()
+}
+
+test "a good trace gives advice and no permission" {
+    provide { std.sys.MemFs } {
+        let r = replay(make_capture()?)?
+        assert r.verdict == .NoTrip && r.trip is .None && r.latch_saved
+        assert !r.authorized && !r.lease_written && !r.power_cap_enforced
+        assert r.samples == 10 && r.judged == 10 && r.last_pace_percent == 30
+        assert r.ecc.status == .Missing && r.ecc.missing.len() == 14 && r.ecc.last is .None
+        assert r.hwmon_missing.contains("ecc_counters") && r.hwmon_missing.contains("power_cap_enforcement")
+        assert r.peak is .Some(p) && p.board_microwatts == 170 * W && p.die0_millicelsius == 45_000
+        assert r.steps is .Some(s) && s.len() == 10 && s[6].pace_percent == 0 && s[7].pace_percent == 30
+        assert std.sys.Fs.read_text("/latch")?.contains("\"armed\"")
+    }
+}
+
+/// The caps of one snapshot in microwatts, or no such file for an empty text.
+priv fn put_caps(sample: u64, cap0: str, cap1: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (bus, chip, cap) in [(BUS0, "hwmon0", cap0.clone()), (BUS1, "hwmon1", cap1.clone())] {
+        let path = "/c/samples/00000$sample/$bus/hwmon/$chip/power1_cap"
+        if cap != "" { put(path, "$cap\n")? } else if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    }
+}
+
+/// Replays with an armed latch, whatever the last replay left behind.
+priv fn replay_again(req: ReplayRequest) -> GuardReport needs { std.sys.Fs } fails { std.sys.IoError, InputError } {
+    std.sys.Fs.remove("/latch")?
+    init_latch("/latch")?
+    replay(req)?
+}
+
+test "the report says whether the first snapshot had both caps" {
+    provide { std.sys.MemFs } {
+        let plain = make_capture()?
+        let cap = EnforcedCap { die0_microwatts: 97 * W, die1_microwatts: 111 * W }
+        put("/capped.json", std.json.encode(GuardConfig { require_enforced_cap: true, enforced_cap: .Some(cap), ..loosest() }))?
+        let capped = ReplayRequest { config: "/capped.json", ..plain.clone() }
+        for i in 0..10 { put_caps(i, "97000000", "111000000")? }
+        for req in [plain.clone(), capped.clone()] {
+            let r = replay_again(req)?
+            assert r.verdict == .NoTrip && r.power_cap_enforced && !r.hwmon_missing.contains("power_cap_enforcement")
+        }
+        // Another cap or none from the sixth on. Only a config that relies on it minds, and the first snapshot stays what it was.
+        for (cap1, reason) in [("110000000", TripReason.CapChanged), ("", TripReason.CapUnsupported)] {
+            for i in 5..10 { put_caps(i, "97000000", cap1)? }
+            let r = replay_again(plain)?
+            assert r.verdict == .NoTrip && r.power_cap_enforced
+            let tripped = replay_again(capped)?
+            assert tripped.trip is .Some(t) && t.reason == reason && t.sample == .Some(5)
+            assert tripped.power_cap_enforced && !tripped.hwmon_missing.contains("power_cap_enforcement")
+        }
+        // Caps that only appear later, or on one die, or a first snapshot that nobody can read.
+        for i in 5..10 { put_caps(i, "97000000", "111000000")? }
+        for (cap0, cap1) in [("", ""), ("97000000", ""), ("", "111000000")] {
+            put_caps(0, cap0, cap1)?
+            let r = replay_again(plain)?
+            assert r.verdict == .NoTrip && !r.power_cap_enforced && r.hwmon_missing.contains("power_cap_enforcement")
+        }
+        put_caps(0, "0", "111000000")?
+        let unread = replay_again(plain)?
+        assert unread.trip is .Some(t) && t.reason == .SensorFailed
+        assert !unread.power_cap_enforced && unread.hwmon_missing.is_empty()
+    }
+}
+
+test "a trip outlives the replay, a better trace and a new boot" {
+    provide { std.sys.MemFs } {
+        let req = make_capture()?
+        put("/c/samples/000004/$BUS1/hwmon/hwmon1/temp1_input", "70000\n")?
+        let r = replay(req)?
+        assert r.verdict == .Tripped && r.last_pace_percent == 0 && r.judged == 5 && r.samples == 10
+        assert r.trip is .Some(t) && t.reason == .Overheated && t.sample == .Some(4)
+        // The five cool samples after it.
+        assert r.steps is .Some(s) && s.len() == 10 && s[9].pace_percent == 0 && s[9].zone == .Stop
+
+        put("/c/samples/000004/$BUS1/hwmon/hwmon1/temp1_input", "40000\n")?
+        let saved = std.sys.Fs.read_text("/latch")?
+        for _again in 0..2 {
+            let next = replay(req)?
+            assert next.verdict == .Latched && next.trip == r.trip && next.samples == 0 && !next.authorized
+        }
+        assert std.sys.Fs.read_text("/latch")? == saved
+        assert (try init_latch("/latch")) is .Err(_)
+        // It holds even if the other inputs are gone.
+        std.sys.Fs.remove_tree("/c")?
+        assert replay(req)?.verdict == .Latched
+    }
+}
+
+test "only an armed latch lets a replay start" {
+    provide { std.sys.MemFs } {
+        let req = make_capture()?
+        let armed = std.sys.Fs.read_text("/latch")?
+        std.sys.Fs.remove("/latch")?
+        assert (try replay(req)) is .Err(_)
+        for text in [
+            "", "{}", "armed", armed.replace("latch/1", "latch/2"), armed.replace("}", ",\"x\":1}"), armed.replace("armed", "clear")
+            armed.replace("armed", "replaying"), armed.replace("armed", "tripped")
+        ] {
+            put("/latch", text)?
+            let r = replay(req)?
+            assert r.verdict == .Latched && r.samples == 0
+            assert std.sys.Fs.read_text("/latch")? == text
+        }
+        put("/latch", armed.replace("armed", "replaying"))?
+        assert replay(req)?.trip is .Some(t) && t.reason == .Interrupted
+        // An armed latch behind a link is not this latch.
+        put("/real", armed)?
+        std.sys.Fs.remove("/latch")?
+        std.sys.Fs.symlink("/real", "/latch")?
+        assert replay(req)?.trip is .Some(u) && u.reason == .LatchUnreadable
+        put("/plain", armed)?
+        assert replay(ReplayRequest { latch: "/plain", ..req.clone() })?.verdict == .NoTrip
+    }
+}
+
+test "a refused input doesn't touch the latch" {
+    provide { std.sys.MemFs } {
+        let req = make_capture()?
+        let armed = std.sys.Fs.read_text("/latch")?
+        for bad in [
+            ReplayRequest { die0: BUS1, die1: BUS0, ..req.clone() }
+            ReplayRequest { die1: BUS0, ..req.clone() }
+            ReplayRequest { die1: "0000:05:00.0", ..req.clone() }
+            ReplayRequest { die0: "/c/samples/000000/$BUS0", ..req.clone() }
+            ReplayRequest { die0: "die0", ..req.clone() }
+            ReplayRequest { root: "/nowhere", ..req.clone() }
+            ReplayRequest { root: "/", ..req.clone() }
+            ReplayRequest { config: "/c/trace.jsonl", ..req.clone() }
+            ReplayRequest { ecc: .Some("/nowhere"), ..req.clone() }
+            ReplayRequest { ecc: .Some("/c/trace.jsonl"), ..req.clone() }
+        ] {
+            assert (try replay(bad)) is .Err(_)
+        }
+        for (from, to) in [("trace/1", "trace/2"), (BOOT, "x"), (BUS1, "0000:05:00.0"), ("\"die0\"", "\"die\"")] {
+            put("/c/trace.jsonl", trace_of(10).replace(from, to))?
+            assert (try replay(req)) is .Err(_)
+        }
+        put("/c/trace.jsonl", trace_of(10).replace(BUS0, "x").replace(BUS1, BUS0).replace("x", BUS1))?
+        assert (try replay(ReplayRequest { die0: BUS1, die1: BUS0, ..req.clone() })) is .Err(InputError { detail }) && detail.contains("lower PCI address")
+        put("/c/trace.jsonl", "")?
+        assert (try replay(req)) is .Err(_)
+        put("/c/trace.jsonl", trace_of(10))?
+        for (from, to) in [("capture/1", "capture/2"), (BOOT, "00000000-0000-0000-0000-000000000000"), (BUS0, BUS1), ("\"test\"", "\" \"")] {
+            put("/ecc", ecc_of(every_200_ms()).replace(from, to))?
+            assert (try replay(ReplayRequest { ecc: .Some("/ecc"), ..req.clone() })) is .Err(_)
+        }
+        std.sys.Fs.make_dir_all("/sys/capture")?
+        assert (try replay(ReplayRequest { root: "/sys/capture", ..req.clone() })) is .Err(InputError { detail }) && detail.contains("live")
+        assert std.sys.Fs.read_text("/latch")? == armed
+    }
+}
+
+test "a broken or cut trace trips" {
+    provide { std.sys.MemFs } {
+        let req = make_capture()?
+        let good = trace_of(10)
+        for text in [
+            trace_header(), good[0..good.len() - 20].clone(), good[0..good.len() - 1].clone(), good.replace("\"records\":10", "\"records\":9"), good.replace("\"records\":10}\n", "\"records\":10}\n\n")
+            good.replace(sample_line(3), ""), good.replace(sample_line(3), sample_line(4)), good.replace(sample_line(3), "\n"), good.replace(sample_line(3), "{}\n")
+            good.replace(sample_line(9), ""), good.replace("\"seq\":3", "\"seq\":3,\"seq\":3")
+            "${trace_header()}{\"end_ns\":1,\"records\":0}\n"
+        ] {
+            put("/c/trace.jsonl", text)?
+            assert verdict_of(req)? == .Some(.TraceBroken)
+        }
+        put("/c/trace.jsonl", good)?
+        assert verdict_of(req)? is .None
+    }
+}
+
+test "every snapshot goes through the reader" {
+    provide { std.sys.MemFs } {
+        let req = make_capture()?
+        let power = "/c/samples/000005/$BUS0/hwmon/hwmon0/power1_input"
+        put(power, "-22\n")?
+        assert verdict_of(req)? == .Some(.SensorFailed)
+        put(power, "97000000\n")?
+        assert verdict_of(req)? == .Some(.DiePower)
+        std.sys.Fs.remove(power)?
+        assert verdict_of(req)? == .Some(.PowerUnsupported)
+        put(power, "80000000\n")?
+        assert verdict_of(req)? is .None
+
+        // A missing snapshot, and one that is a link to an older one.
+        std.sys.Fs.remove_tree("/c/samples/000007")?
+        assert verdict_of(req)? == .Some(.SensorFailed)
+        std.sys.Fs.symlink("/c/samples/000006", "/c/samples/000007")?
+        assert verdict_of(req)? == .Some(.SensorFailed)
+    }
+}
+
+test "a link to the other device is not this die" {
+    provide { std.sys.MemFs } {
+        let req = make_capture()?
+        // As in /sys/bus/pci/devices, where every entry is a link.
+        let dir = "/c/samples/000002"
+        std.sys.Fs.rename("$dir/$BUS0", "$dir/moved")?
+        std.sys.Fs.make_dir_all("$dir/devices")?
+        std.sys.Fs.rename("$dir/moved", "$dir/devices/$BUS0")?
+        std.sys.Fs.symlink("$dir/devices/$BUS0", "$dir/$BUS0")?
+        assert verdict_of(req)? is .None
+        std.sys.Fs.rename("$dir/devices/$BUS0", "$dir/devices/0000:05:00.0")?
+        std.sys.Fs.remove("$dir/$BUS0")?
+        std.sys.Fs.symlink("$dir/devices/0000:05:00.0", "$dir/$BUS0")?
+        assert verdict_of(req)? == .Some(.SensorFailed)
+    }
+}
+
+test "the ECC capture beside the trace" {
+    provide { std.sys.MemFs } {
+        let plain = make_capture()?
+        let need = ReplayRequest { config: "/strict.json", ..plain.clone() }
+        assert verdict_of(need)? == .Some(.EccMissing)
+
+        let req = ReplayRequest { ecc: .Some("/ecc"), ..need.clone() }
+        put("/ecc", ecc_of(every_200_ms()))?
+        let r = replay(req)?
+        assert r.verdict == .NoTrip && !r.authorized
+        assert r.ecc.status == .Complete && r.ecc.records == 5 && r.ecc.claimed_source == .Some("test")
+        assert r.ecc.die1_rise is .Some(up) && up.retired_double_bit == .Some(0)
+        assert r.ecc.last is .Some(l) && l.die1.lifetime_dram_uncorrected == .Some(161)
+
+        // One bad record between two samples, and good ones after it.
+        let records = every_200_ms()
+        records[2].die1.volatile_uncorrected = .Some(1)
+        put("/ecc", ecc_of(records))?
+        assert verdict_of(req)? == .Some(.EccRose)
+        assert verdict_of(ReplayRequest { ecc: .Some("/ecc"), ..plain.clone() })? == .Some(.EccRose)
+
+        // The final sample ends at 910 ms. A fault before, at or just
+        // after the 1000 ms trace boundary still trips the guard.
+        for ms in [990u64, 1000, 1001, 1100] {
+            records = every_200_ms()
+            records.push(EccRecord { at_ns: at(ms).began_ns, ..healthy() })
+            records[5].die0.retired_pending = .Some(1)
+            put("/ecc", ecc_of(records))?
+            assert verdict_of(req)? == .Some(.EccRose)
+        }
+
+        // The source stops, starts late, or is cut off.
+        records = every_200_ms()
+        records.truncate(2)
+        put("/ecc", ecc_of(records))?
+        assert verdict_of(req)? == .Some(.EccStale)
+        records = every_200_ms()
+        let _first = records.remove(0)?
+        put("/ecc", ecc_of(records))?
+        assert verdict_of(req)? == .Some(.EccMissing)
+        let good = ecc_of(every_200_ms())
+        for text in [good[0..good.len() - 9].clone(), good.replace("\"records\":5", "\"records\":6"), good.replace("\"volatile_corrected\":0", "\"volatile_corrected\":-1")] {
+            put("/ecc", text)?
+            assert verdict_of(req)? == .Some(.EccBroken)
+        }
+        // Cut right after the header, so the first sample finds nothing.
+        put("/ecc", ecc_header())?
+        assert verdict_of(req)? == .Some(.EccMissing)
+        // A counter that isn't there is missing, whether the key is null or absent.
+        for (from, to) in [("\"retired_pending\":0", "\"retired_pending\":null"), (",\"retired_pending\":0", "")] {
+            put("/ecc", good.replace(from, to))?
+            assert verdict_of(req)? == .Some(.EccMissing)
+        }
+    }
+}
+
+test "parse_replay wants every file named once" {
+    let good = ["replay", "--root", "/c", "--config", "/k", "--latch", "/l", "a", "b"]
+    let r = parse_replay(good)?
+    assert r == ReplayRequest { root: "/c", config: "/k", latch: "/l", ecc: .None, steps: false, pretty: false, die0: "a", die1: "b" }
+    let full = parse_replay(["replay", "a", "--ecc", "/e", "--steps", "--root", "/c", "--pretty", "--config", "/k", "b", "--latch", "/l"])?
+    assert full.ecc == .Some("/e") && full.steps && full.pretty && full.die1 == "b"
+    for i in [1u64, 3, 5] {
+        // Without one of the three pairs.
+        let less: Vec<str> = []
+        for j in 0..good.len() {
+            if j != i && j != i + 1 { less.push(good[j].clone()) }
+        }
+        assert (try parse_replay(less)) is .Err(_)
+    }
+    for more in ["c", "--root", "--bogus", "--latch"] {
+        let args: Vec<str> = []
+        for g in good { args.push(g.clone()) }
+        args.push(more.clone())
+        assert (try parse_replay(args)) is .Err(_)
+        args.push("x")
+        assert (try parse_replay(args)) is .Err(_)
+    }
+}

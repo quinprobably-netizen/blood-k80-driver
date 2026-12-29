@@ -1,0 +1,75 @@
+namespace supervisor
+
+priv fn die(celsius: u32, milliwatts: u32) -> Reading {
+    Reading {
+        celsius, milliwatts, limit: 103000, graphics_mhz: 562, memory_mhz: 2505,
+        corrected: 0, uncorrected: 0, pending: 0
+    }
+}
+
+/// The first tick, with no history.
+priv fn once(celsius: u32, p0: u32, p1: u32, previous: i64) -> i64 {
+    let s = PaceState.new()
+    pace(die(celsius, p0), die(40, p1), previous, mut s, Targets {})
+}
+
+test "heat and power halve the pace at once" {
+    assert once(68, 80000, 90000, 40) == 20
+    assert once(50, 94501, 90000, 41) == 20
+    assert once(50, 80000, 108501, 40) == 20
+    assert once(50, 94000, 108001, 40) == 20
+    assert once(69, 80000, 90000, 7) == 5
+}
+
+test "idle never stands above the standby cap" {
+    assert once(45, 57300, 71600, 90) == 44
+    assert once(45, 57300, 71600, 30) == 32
+    assert once(45, 57300, 71600, 43) == 44
+    assert once(66, 57300, 71600, 40) == 39
+}
+
+test "the band below the targets holds" {
+    assert once(50, 90000, 90000, 40) == 40
+    assert once(50, 80000, 103000, 40) == 40
+    assert once(50, 80000, 90000, 40) == 42
+    assert once(50, 87000, 90000, 40) == 41
+    assert once(50, 93000, 90000, 40) == 38
+}
+
+test "waking from idle waits a second" {
+    let s = PaceState.new()
+    let t = Targets {}
+    let p = pace(die(45, 57300), die(40, 71600), 40, mut s, t)
+    assert p == 42
+    p = pace(die(45, 75000), die(40, 88000), p, mut s, t)
+    assert p == 42
+    p = pace(die(45, 75000), die(40, 88000), p, mut s, t)
+    assert p == 42
+    p = pace(die(45, 75000), die(40, 88000), p, mut s, t)
+    assert p == 44
+}
+
+test "a probe that doesn't raise power goes back and locks" {
+    let s = PaceState.new()
+    let t = Targets {}
+    let p: i64 = 46
+    let highest: i64 = 0
+    for _ in 0..20 {
+        p = pace(die(45, 75000), die(40, 88000), p, mut s, t)
+        highest = most(highest, p)
+    }
+    assert highest == 47
+    assert p == 46
+    let .Some(probe) = s.probe else {
+        assert false
+        return
+    }
+    assert probe.locked
+}
+
+test "floor division like Python's" {
+    assert thousands(999.0) == 0
+    assert thousands(1000.0) == 1
+    assert thousands(2999.9999999999995) == 2
+    assert thousands(3000.0) == 3
+}

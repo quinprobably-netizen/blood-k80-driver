@@ -1,0 +1,208 @@
+/// k80-supervisor: watches one K80 and gives layer2/serve a lease for as long as it is well.
+///
+/// Exit status:
+///   0  standard input ended, and the lease is revoked. For `look`: complete, and nothing is wrong
+///   2  arguments, the policy or the lease page can't be used, or somebody wrote to standard input
+///   3  a breach. The lease is revoked, and a person has to look
+///   4  a source is missing or isn't the kernel's. There never was a lease
+/// After a signal such as SIGTERM the lease is revoked, and the program ends by that signal.
+namespace supervisor
+
+const USAGE: str = """
+    usage: k80-supervisor live --policy FILE [--policy-sha256 HEX] DIE0 DIE1
+           k80-supervisor synthetic --root DIR --policy FILE [--policy-sha256 HEX] DIE0 DIE1
+           k80-supervisor look [--root DIR] --policy FILE [--policy-sha256 HEX] DIE0 DIE1
+    """
+
+const HELLO: str = "k80-native-supervisor/1"
+const LOOK_SCHEMA: str = "k80-supervisor-look/1"
+/// serve/guard.py shows the last 400 characters of what we say.
+const REASON_BYTES: u64 = 380
+/// What `Shim.ended` answers. After a signal it is this much more than the signal's number.
+const INPUT_ENDED: i32 = 1
+const INPUT_TALKS: i32 = 2
+const SIGNAL: i32 = 100
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Live, Synthetic, Look }
+
+@derive(Eq, Show)
+pub struct Request {
+    pub mode: Mode
+    /// A synthetic tree. None is the machine itself.
+    pub root: Option<str>
+    pub policy: str
+    pub digest: Option<str>
+    pub die0: str
+    pub die1: str
+}
+
+/// The one line that serve/guard.py waits for.
+@derive(Eq, Show, std.Json)
+priv struct Hello {
+    schema: str
+    source: str
+    boot_id: str
+    board: Vec<str>
+    covers: Vec<str>
+    stale_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct LookReport {
+    schema: str
+    source: str
+    boot_id: str
+    board: Vec<str>
+    /// Every source answered and nothing is wrong. That is no permission: only a watch gives a lease.
+    complete: bool
+    lacking: Vec<str>
+    problem: Option<str>
+    dies: Vec<DieLook>
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Shim } { run(std.os.args().view_of()) }
+}
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, Shim } {
+    if args.is_empty() || args[0] == "--help" {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let done = try start(args)
+    match done {
+        .Ok(status) => end(status, "")
+        .Err(Stop.Unusable { why }) => end(2, why)
+        .Err(Stop.Lacking { what }) => end(4, "${what.len()} missing: ${std.text.join(what, ", ")}")
+        .Err(Stop.Breach { why }) => end(3, "breach: $why")
+        .Err(Stop.Asked { code }) => {
+            if code == INPUT_ENDED { return end(0, "") }
+            if code == INPUT_TALKS { return end(2, "somebody wrote to standard input, and there are no commands") }
+            let status = end(1, "")
+            Shim.die(code - SIGNAL)
+            status
+        }
+    }
+}
+
+/// Revokes, ends the reader and says why, in this order.
+priv fn end(status: u8, why: str) -> u8 needs { Shim, std.sys.Stdio } {
+    let stuck = Shim.dismiss()
+    if stuck != 0 { std.sys.Stdio.eprintln("k80-supervisor: the reader, process $stuck, is still in the kernel after SIGKILL") }
+    if why != "" { std.sys.Stdio.eprintln("k80-supervisor: ${why[..why.floor_char_boundary(std.num.min(why.len(), REASON_BYTES))]}") }
+    status
+}
+
+priv fn start(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, Shim } fails { Stop } {
+    let r = parse_request(args)?
+    let policy = read_policy(r.policy, r.digest)?
+    let boot_id = read_boot_id()?
+    let synthetic = r.root is .Some(_)
+    let source: str = if synthetic { "synthetic" } else { "live" }
+    let board: Vec<str> = [r.die0.clone(), r.die1.clone()]
+    let watches = r.mode != .Look
+    let page = if watches { page_number()? } else { 0 }
+    // The reader first, so that it never has the page.
+    let failed = Shim.begin(std.bytes.of_str(r.root ?? ""), if watches { 1 } else { 0 })
+    demand(failed == 0, "the reader can't be started, error $failed")?
+    if !watches {
+        return report(r, policy, LookReport { schema: LOOK_SCHEMA, source, boot_id, board, complete: false, lacking: [], problem: .None, dies: [] })?
+    }
+    match Shim.lease_open(page) {
+        0 => {}
+        2 => fail Stop.Unusable { why: "somebody else's lease is in the page of NANO_GUARD_FD" }
+        _ => fail Stop.Unusable { why: "NANO_GUARD_FD isn't a page of 4096 bytes that is sealed against a change of size" }
+    }
+    let covers: Vec<str> = ["temperature", "power", "ecc", "retired_pages", "pcie_errors", "kernel_log", "power_cap"]
+    let hello = Hello { schema: HELLO, source, boot_id, board, covers, stale_ms: policy.guard.stale_ms }
+    let w = Watch.open(r.die0, r.die1, policy, synthetic)?
+    w.keep("WATCHING ${std.json.encode(hello)}")?
+    0
+}
+
+/// One look, as JSON on standard output.
+priv fn report(r: Request, policy: Policy, move seen: LookReport) -> u8 needs { std.sys.Stdio, Shim } fails { Stop } {
+    let status: u8 = 0
+    let looked = try look_once(r, policy)
+    match looked {
+        .Ok((die0, die1)) => {
+            seen.dies = [die0.clone(), die1.clone()]
+            seen.complete = true
+        }
+        .Err(Stop.Lacking { what }) => {
+            seen.lacking = what.clone()
+            status = 4
+        }
+        .Err(Stop.Breach { why }) => {
+            seen.problem = .Some(why.clone())
+            status = 3
+        }
+        .Err(other) => fail other.clone()
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(seen)}\n")) catch {
+        std.sys.IoError { .. } => fail Stop.Unusable { why: "nobody reads standard output" }
+    }
+    status
+}
+
+priv fn look_once(r: Request, policy: Policy) -> (DieLook, DieLook) needs { Shim } fails { Stop } {
+    let w = Watch.open(r.die0, r.die1, policy, r.root is .Some(_))?
+    w.look()?
+}
+
+/// The boot that this program runs in, also for a synthetic tree. The guard compares it with its own.
+priv fn read_boot_id() -> str needs { std.sys.Fs } fails { Stop } {
+    let text = std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Stop.Unusable { why: "/proc has no boot_id" }
+    }
+    let id = text.trim()
+    demand(id.len() == 36 && lower_hex(id.replace("-", "")), "'${shown(id)}' is no boot_id")?
+    id
+}
+
+/// The number in NANO_GUARD_FD. shim.c looks at what it stands for.
+priv fn page_number() -> i32 needs { std.sys.Env } fails { Stop } {
+    let text = std.sys.Env.var("NANO_GUARD_FD") ?? ""
+    let number = decimal(text) catch { Odd { .. } => 0 }
+    demand(number >= 3 && number < 1_000_000, "NANO_GUARD_FD is '${shown(text)}' and names no lease page")?
+    number.to_i32()
+}
+
+pub fn parse_request(args: [str]) -> Request fails { Stop } {
+    let mode = match args[0] {
+        "live" => Mode.Live
+        "synthetic" => Mode.Synthetic
+        "look" => Mode.Look
+        other => fail Stop.Unusable { why: "'${shown(other)}' is none of live, synthetic and look" }
+    }
+    let root: Option<str> = .None
+    let policy: Option<str> = .None
+    let digest: Option<str> = .None
+    let dies: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        match args[i] {
+            "--root" => root = value(args, mut i, root)?
+            "--policy" => policy = value(args, mut i, policy)?
+            "--policy-sha256" => digest = value(args, mut i, digest)?
+            other => dies.push(other.clone())
+        }
+        i += 1
+    }
+    demand(mode != .Live || root is .None, "live watches this machine and takes no --root")?
+    demand(mode != .Synthetic || root is .Some(_), "synthetic needs the --root of its tree")?
+    if digest is .Some(d) { demand(d.len() == 64 && lower_hex(d), "--policy-sha256 takes 64 hex digits")? }
+    let .Some(file) = policy else { fail Stop.Unusable { why: "there is no --policy" } }
+    demand(dies.len() == 2 && is_address(dies[0]) && is_address(dies[1]) && dies[0] < dies[1],
+        "the board is two PCI addresses such as 0000:83:00.0 0000:84:00.0, the lower one first")?
+    Request { mode, root, policy: file, digest, die0: dies[0].clone(), die1: dies[1].clone() }
+}
+
+/// The word after an option that is given once.
+priv fn value(args: [str], mut i: u64, was: Option<str>) -> Option<str> fails { Stop } {
+    demand(was is .None, "${args[i]} is there twice")?
+    demand(i + 1 < args.len() && args[i + 1] != "", "${args[i]} needs a value")?
+    i += 1
+    .Some(args[i].clone())
+}

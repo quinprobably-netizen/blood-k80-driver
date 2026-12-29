@@ -1,0 +1,845 @@
+.version 7.4
+.target sm_37
+.address_size 64
+.visible .entry shfl_32(.param .u64 shfl_32_a, .param .u64 shfl_32_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shfl_32_a];
+  ld.param.u64 %rd2, [shfl_32_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 4;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.b32 %x0, [%rd1];
+  shfl.bfly.b32 %y0, %x0, 4, 31;
+  st.global.b32 [%rd2], %y0;
+  ret;
+}
+.visible .entry shfl_64(.param .u64 shfl_64_a, .param .u64 shfl_64_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shfl_64_a];
+  ld.param.u64 %rd2, [shfl_64_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 8;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v2.b32 {%x0, %x1}, [%rd1];
+  shfl.bfly.b32 %y0, %x0, 4, 31;
+  shfl.bfly.b32 %y1, %x1, 4, 31;
+  st.global.v2.b32 [%rd2], {%y0, %y1};
+  ret;
+}
+.visible .entry shfl_128(.param .u64 shfl_128_a, .param .u64 shfl_128_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shfl_128_a];
+  ld.param.u64 %rd2, [shfl_128_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 16;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v4.b32 {%x0, %x1, %x2, %x3}, [%rd1];
+  shfl.bfly.b32 %y0, %x0, 4, 31;
+  shfl.bfly.b32 %y1, %x1, 4, 31;
+  shfl.bfly.b32 %y2, %x2, 4, 31;
+  shfl.bfly.b32 %y3, %x3, 4, 31;
+  st.global.v4.b32 [%rd2], {%y0, %y1, %y2, %y3};
+  ret;
+}
+.visible .entry shfl_lane_32(.param .u64 shfl_lane_32_a, .param .u64 shfl_lane_32_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shfl_lane_32_a];
+  ld.param.u64 %rd2, [shfl_lane_32_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 4;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.b32 %x0, [%rd1];
+  shfl.idx.b32 %y0, %r9, %x0, 31;
+  st.global.b32 [%rd2], %y0;
+  ret;
+}
+.visible .entry shfl_lane_64(.param .u64 shfl_lane_64_a, .param .u64 shfl_lane_64_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shfl_lane_64_a];
+  ld.param.u64 %rd2, [shfl_lane_64_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 8;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v2.b32 {%x0, %x1}, [%rd1];
+  shfl.idx.b32 %y0, %r9, %x0, 31;
+  shfl.idx.b32 %y1, %r9, %x1, 31;
+  st.global.v2.b32 [%rd2], {%y0, %y1};
+  ret;
+}
+.visible .entry shfl_lane_128(.param .u64 shfl_lane_128_a, .param .u64 shfl_lane_128_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shfl_lane_128_a];
+  ld.param.u64 %rd2, [shfl_lane_128_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 16;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v4.b32 {%x0, %x1, %x2, %x3}, [%rd1];
+  shfl.idx.b32 %y0, %r9, %x0, 31;
+  shfl.idx.b32 %y1, %r9, %x1, 31;
+  shfl.idx.b32 %y2, %r9, %x2, 31;
+  shfl.idx.b32 %y3, %r9, %x3, 31;
+  st.global.v4.b32 [%rd2], {%y0, %y1, %y2, %y3};
+  ret;
+}
+.visible .entry imul_32(.param .u64 imul_32_a, .param .u64 imul_32_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [imul_32_a];
+  ld.param.u64 %rd2, [imul_32_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 4;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.b32 %x0, [%rd1];
+  mul.lo.s32 %y0, %x0, -1531928365;
+  st.global.b32 [%rd2], %y0;
+  ret;
+}
+.visible .entry imul_64(.param .u64 imul_64_a, .param .u64 imul_64_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [imul_64_a];
+  ld.param.u64 %rd2, [imul_64_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 8;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v2.b32 {%x0, %x1}, [%rd1];
+  mul.lo.s32 %y0, %x0, -1531928365;
+  mul.lo.s32 %y1, %x1, -1531928365;
+  st.global.v2.b32 [%rd2], {%y0, %y1};
+  ret;
+}
+.visible .entry imul_128(.param .u64 imul_128_a, .param .u64 imul_128_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [imul_128_a];
+  ld.param.u64 %rd2, [imul_128_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 16;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v4.b32 {%x0, %x1, %x2, %x3}, [%rd1];
+  mul.lo.s32 %y0, %x0, -1531928365;
+  mul.lo.s32 %y1, %x1, -1531928365;
+  mul.lo.s32 %y2, %x2, -1531928365;
+  mul.lo.s32 %y3, %x3, -1531928365;
+  st.global.v4.b32 [%rd2], {%y0, %y1, %y2, %y3};
+  ret;
+}
+.visible .entry shr_32(.param .u64 shr_32_a, .param .u64 shr_32_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shr_32_a];
+  ld.param.u64 %rd2, [shr_32_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 4;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.b32 %x0, [%rd1];
+  shr.u32 %y0, %x0, 5;
+  st.global.b32 [%rd2], %y0;
+  ret;
+}
+.visible .entry shr_64(.param .u64 shr_64_a, .param .u64 shr_64_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shr_64_a];
+  ld.param.u64 %rd2, [shr_64_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 8;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v2.b32 {%x0, %x1}, [%rd1];
+  shr.u32 %y0, %x0, 5;
+  shr.u32 %y1, %x1, 5;
+  st.global.v2.b32 [%rd2], {%y0, %y1};
+  ret;
+}
+.visible .entry shr_128(.param .u64 shr_128_a, .param .u64 shr_128_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shr_128_a];
+  ld.param.u64 %rd2, [shr_128_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 16;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v4.b32 {%x0, %x1, %x2, %x3}, [%rd1];
+  shr.u32 %y0, %x0, 5;
+  shr.u32 %y1, %x1, 5;
+  shr.u32 %y2, %x2, 5;
+  shr.u32 %y3, %x3, 5;
+  st.global.v4.b32 [%rd2], {%y0, %y1, %y2, %y3};
+  ret;
+}
+.visible .entry shl_32(.param .u64 shl_32_a, .param .u64 shl_32_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shl_32_a];
+  ld.param.u64 %rd2, [shl_32_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 4;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.b32 %x0, [%rd1];
+  shl.b32 %y0, %x0, 5;
+  st.global.b32 [%rd2], %y0;
+  ret;
+}
+.visible .entry shl_64(.param .u64 shl_64_a, .param .u64 shl_64_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shl_64_a];
+  ld.param.u64 %rd2, [shl_64_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 8;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v2.b32 {%x0, %x1}, [%rd1];
+  shl.b32 %y0, %x0, 5;
+  shl.b32 %y1, %x1, 5;
+  st.global.v2.b32 [%rd2], {%y0, %y1};
+  ret;
+}
+.visible .entry shl_128(.param .u64 shl_128_a, .param .u64 shl_128_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shl_128_a];
+  ld.param.u64 %rd2, [shl_128_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 16;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v4.b32 {%x0, %x1, %x2, %x3}, [%rd1];
+  shl.b32 %y0, %x0, 5;
+  shl.b32 %y1, %x1, 5;
+  shl.b32 %y2, %x2, 5;
+  shl.b32 %y3, %x3, 5;
+  st.global.v4.b32 [%rd2], {%y0, %y1, %y2, %y3};
+  ret;
+}
+.visible .entry and_32(.param .u64 and_32_a, .param .u64 and_32_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [and_32_a];
+  ld.param.u64 %rd2, [and_32_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 4;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.b32 %x0, [%rd1];
+  and.b32 %y0, %x0, 252645135;
+  st.global.b32 [%rd2], %y0;
+  ret;
+}
+.visible .entry and_64(.param .u64 and_64_a, .param .u64 and_64_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [and_64_a];
+  ld.param.u64 %rd2, [and_64_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 8;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v2.b32 {%x0, %x1}, [%rd1];
+  and.b32 %y0, %x0, 252645135;
+  and.b32 %y1, %x1, 252645135;
+  st.global.v2.b32 [%rd2], {%y0, %y1};
+  ret;
+}
+.visible .entry and_128(.param .u64 and_128_a, .param .u64 and_128_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [and_128_a];
+  ld.param.u64 %rd2, [and_128_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 16;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v4.b32 {%x0, %x1, %x2, %x3}, [%rd1];
+  and.b32 %y0, %x0, 252645135;
+  and.b32 %y1, %x1, 252645135;
+  and.b32 %y2, %x2, 252645135;
+  and.b32 %y3, %x3, 252645135;
+  st.global.v4.b32 [%rd2], {%y0, %y1, %y2, %y3};
+  ret;
+}
+.visible .entry add_32(.param .u64 add_32_a, .param .u64 add_32_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [add_32_a];
+  ld.param.u64 %rd2, [add_32_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 4;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.b32 %x0, [%rd1];
+  add.s32 %y0, %x0, 12345;
+  st.global.b32 [%rd2], %y0;
+  ret;
+}
+.visible .entry add_64(.param .u64 add_64_a, .param .u64 add_64_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [add_64_a];
+  ld.param.u64 %rd2, [add_64_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 8;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v2.b32 {%x0, %x1}, [%rd1];
+  add.s32 %y0, %x0, 12345;
+  add.s32 %y1, %x1, 12345;
+  st.global.v2.b32 [%rd2], {%y0, %y1};
+  ret;
+}
+.visible .entry add_128(.param .u64 add_128_a, .param .u64 add_128_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [add_128_a];
+  ld.param.u64 %rd2, [add_128_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 16;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v4.b32 {%x0, %x1, %x2, %x3}, [%rd1];
+  add.s32 %y0, %x0, 12345;
+  add.s32 %y1, %x1, 12345;
+  add.s32 %y2, %x2, 12345;
+  add.s32 %y3, %x3, 12345;
+  st.global.v4.b32 [%rd2], {%y0, %y1, %y2, %y3};
+  ret;
+}
+.visible .entry fmul_32(.param .u64 fmul_32_a, .param .u64 fmul_32_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [fmul_32_a];
+  ld.param.u64 %rd2, [fmul_32_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 4;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.b32 %x0, [%rd1];
+  mul.f32 %f1, %x0, 0f3DB504F3;
+  mov.b32 %y0, %f1;
+  st.global.b32 [%rd2], %y0;
+  ret;
+}
+.visible .entry fmul_64(.param .u64 fmul_64_a, .param .u64 fmul_64_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [fmul_64_a];
+  ld.param.u64 %rd2, [fmul_64_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 8;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v2.b32 {%x0, %x1}, [%rd1];
+  mul.f32 %f1, %x0, 0f3DB504F3;
+  mov.b32 %y0, %f1;
+  mul.f32 %f1, %x1, 0f3DB504F3;
+  mov.b32 %y1, %f1;
+  st.global.v2.b32 [%rd2], {%y0, %y1};
+  ret;
+}
+.visible .entry fmul_128(.param .u64 fmul_128_a, .param .u64 fmul_128_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [fmul_128_a];
+  ld.param.u64 %rd2, [fmul_128_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 16;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v4.b32 {%x0, %x1, %x2, %x3}, [%rd1];
+  mul.f32 %f1, %x0, 0f3DB504F3;
+  mov.b32 %y0, %f1;
+  mul.f32 %f1, %x1, 0f3DB504F3;
+  mov.b32 %y1, %f1;
+  mul.f32 %f1, %x2, 0f3DB504F3;
+  mov.b32 %y2, %f1;
+  mul.f32 %f1, %x3, 0f3DB504F3;
+  mov.b32 %y3, %f1;
+  st.global.v4.b32 [%rd2], {%y0, %y1, %y2, %y3};
+  ret;
+}
+.visible .entry shfl_shfl_32(.param .u64 shfl_shfl_32_a, .param .u64 shfl_shfl_32_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shfl_shfl_32_a];
+  ld.param.u64 %rd2, [shfl_shfl_32_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 4;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.b32 %x0, [%rd1];
+  shfl.bfly.b32 %z0, %x0, 4, 31;
+  shfl.bfly.b32 %y0, %z0, 8, 31;
+  st.global.b32 [%rd2], %y0;
+  ret;
+}
+.visible .entry shfl_shfl_64(.param .u64 shfl_shfl_64_a, .param .u64 shfl_shfl_64_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shfl_shfl_64_a];
+  ld.param.u64 %rd2, [shfl_shfl_64_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 8;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v2.b32 {%x0, %x1}, [%rd1];
+  shfl.bfly.b32 %z0, %x0, 4, 31;
+  shfl.bfly.b32 %y0, %z0, 8, 31;
+  shfl.bfly.b32 %z1, %x1, 4, 31;
+  shfl.bfly.b32 %y1, %z1, 8, 31;
+  st.global.v2.b32 [%rd2], {%y0, %y1};
+  ret;
+}
+.visible .entry shfl_shfl_128(.param .u64 shfl_shfl_128_a, .param .u64 shfl_shfl_128_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shfl_shfl_128_a];
+  ld.param.u64 %rd2, [shfl_shfl_128_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 16;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v4.b32 {%x0, %x1, %x2, %x3}, [%rd1];
+  shfl.bfly.b32 %z0, %x0, 4, 31;
+  shfl.bfly.b32 %y0, %z0, 8, 31;
+  shfl.bfly.b32 %z1, %x1, 4, 31;
+  shfl.bfly.b32 %y1, %z1, 8, 31;
+  shfl.bfly.b32 %z2, %x2, 4, 31;
+  shfl.bfly.b32 %y2, %z2, 8, 31;
+  shfl.bfly.b32 %z3, %x3, 4, 31;
+  shfl.bfly.b32 %y3, %z3, 8, 31;
+  st.global.v4.b32 [%rd2], {%y0, %y1, %y2, %y3};
+  ret;
+}
+.visible .entry shfl_imul_32(.param .u64 shfl_imul_32_a, .param .u64 shfl_imul_32_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shfl_imul_32_a];
+  ld.param.u64 %rd2, [shfl_imul_32_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 4;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.b32 %x0, [%rd1];
+  shfl.bfly.b32 %z0, %x0, 4, 31;
+  mul.lo.s32 %y0, %z0, -1531928365;
+  st.global.b32 [%rd2], %y0;
+  ret;
+}
+.visible .entry shfl_imul_64(.param .u64 shfl_imul_64_a, .param .u64 shfl_imul_64_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shfl_imul_64_a];
+  ld.param.u64 %rd2, [shfl_imul_64_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 8;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v2.b32 {%x0, %x1}, [%rd1];
+  shfl.bfly.b32 %z0, %x0, 4, 31;
+  mul.lo.s32 %y0, %z0, -1531928365;
+  shfl.bfly.b32 %z1, %x1, 4, 31;
+  mul.lo.s32 %y1, %z1, -1531928365;
+  st.global.v2.b32 [%rd2], {%y0, %y1};
+  ret;
+}
+.visible .entry shfl_imul_128(.param .u64 shfl_imul_128_a, .param .u64 shfl_imul_128_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shfl_imul_128_a];
+  ld.param.u64 %rd2, [shfl_imul_128_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 16;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v4.b32 {%x0, %x1, %x2, %x3}, [%rd1];
+  shfl.bfly.b32 %z0, %x0, 4, 31;
+  mul.lo.s32 %y0, %z0, -1531928365;
+  shfl.bfly.b32 %z1, %x1, 4, 31;
+  mul.lo.s32 %y1, %z1, -1531928365;
+  shfl.bfly.b32 %z2, %x2, 4, 31;
+  mul.lo.s32 %y2, %z2, -1531928365;
+  shfl.bfly.b32 %z3, %x3, 4, 31;
+  mul.lo.s32 %y3, %z3, -1531928365;
+  st.global.v4.b32 [%rd2], {%y0, %y1, %y2, %y3};
+  ret;
+}
+.visible .entry fmul_fmul_32(.param .u64 fmul_fmul_32_a, .param .u64 fmul_fmul_32_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [fmul_fmul_32_a];
+  ld.param.u64 %rd2, [fmul_fmul_32_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 4;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.b32 %x0, [%rd1];
+  mul.f32 %f1, %x0, 0f3DB504F3;
+  mul.f32 %f2, %f1, 0f5F800000;
+  mov.b32 %y0, %f2;
+  st.global.b32 [%rd2], %y0;
+  ret;
+}
+.visible .entry fmul_fmul_64(.param .u64 fmul_fmul_64_a, .param .u64 fmul_fmul_64_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [fmul_fmul_64_a];
+  ld.param.u64 %rd2, [fmul_fmul_64_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 8;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v2.b32 {%x0, %x1}, [%rd1];
+  mul.f32 %f1, %x0, 0f3DB504F3;
+  mul.f32 %f2, %f1, 0f5F800000;
+  mov.b32 %y0, %f2;
+  mul.f32 %f1, %x1, 0f3DB504F3;
+  mul.f32 %f2, %f1, 0f5F800000;
+  mov.b32 %y1, %f2;
+  st.global.v2.b32 [%rd2], {%y0, %y1};
+  ret;
+}
+.visible .entry fmul_fmul_128(.param .u64 fmul_fmul_128_a, .param .u64 fmul_fmul_128_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [fmul_fmul_128_a];
+  ld.param.u64 %rd2, [fmul_fmul_128_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 16;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v4.b32 {%x0, %x1, %x2, %x3}, [%rd1];
+  mul.f32 %f1, %x0, 0f3DB504F3;
+  mul.f32 %f2, %f1, 0f5F800000;
+  mov.b32 %y0, %f2;
+  mul.f32 %f1, %x1, 0f3DB504F3;
+  mul.f32 %f2, %f1, 0f5F800000;
+  mov.b32 %y1, %f2;
+  mul.f32 %f1, %x2, 0f3DB504F3;
+  mul.f32 %f2, %f1, 0f5F800000;
+  mov.b32 %y2, %f2;
+  mul.f32 %f1, %x3, 0f3DB504F3;
+  mul.f32 %f2, %f1, 0f5F800000;
+  mov.b32 %y3, %f2;
+  st.global.v4.b32 [%rd2], {%y0, %y1, %y2, %y3};
+  ret;
+}
+.visible .entry imul_shfl_32(.param .u64 imul_shfl_32_a, .param .u64 imul_shfl_32_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [imul_shfl_32_a];
+  ld.param.u64 %rd2, [imul_shfl_32_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 4;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.b32 %x0, [%rd1];
+  mul.lo.s32 %z0, %x0, -1531928365;
+  shfl.bfly.b32 %y0, %z0, 8, 31;
+  st.global.b32 [%rd2], %y0;
+  ret;
+}
+.visible .entry imul_shfl_64(.param .u64 imul_shfl_64_a, .param .u64 imul_shfl_64_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [imul_shfl_64_a];
+  ld.param.u64 %rd2, [imul_shfl_64_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 8;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v2.b32 {%x0, %x1}, [%rd1];
+  mul.lo.s32 %z0, %x0, -1531928365;
+  shfl.bfly.b32 %y0, %z0, 8, 31;
+  mul.lo.s32 %z1, %x1, -1531928365;
+  shfl.bfly.b32 %y1, %z1, 8, 31;
+  st.global.v2.b32 [%rd2], {%y0, %y1};
+  ret;
+}
+.visible .entry imul_shfl_128(.param .u64 imul_shfl_128_a, .param .u64 imul_shfl_128_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [imul_shfl_128_a];
+  ld.param.u64 %rd2, [imul_shfl_128_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 16;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v4.b32 {%x0, %x1, %x2, %x3}, [%rd1];
+  mul.lo.s32 %z0, %x0, -1531928365;
+  shfl.bfly.b32 %y0, %z0, 8, 31;
+  mul.lo.s32 %z1, %x1, -1531928365;
+  shfl.bfly.b32 %y1, %z1, 8, 31;
+  mul.lo.s32 %z2, %x2, -1531928365;
+  shfl.bfly.b32 %y2, %z2, 8, 31;
+  mul.lo.s32 %z3, %x3, -1531928365;
+  shfl.bfly.b32 %y3, %z3, 8, 31;
+  st.global.v4.b32 [%rd2], {%y0, %y1, %y2, %y3};
+  ret;
+}
+.visible .entry shr_shfl_32(.param .u64 shr_shfl_32_a, .param .u64 shr_shfl_32_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shr_shfl_32_a];
+  ld.param.u64 %rd2, [shr_shfl_32_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 4;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.b32 %x0, [%rd1];
+  shr.u32 %z0, %x0, 5;
+  shfl.bfly.b32 %y0, %z0, 8, 31;
+  st.global.b32 [%rd2], %y0;
+  ret;
+}
+.visible .entry shr_shfl_64(.param .u64 shr_shfl_64_a, .param .u64 shr_shfl_64_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shr_shfl_64_a];
+  ld.param.u64 %rd2, [shr_shfl_64_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 8;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v2.b32 {%x0, %x1}, [%rd1];
+  shr.u32 %z0, %x0, 5;
+  shfl.bfly.b32 %y0, %z0, 8, 31;
+  shr.u32 %z1, %x1, 5;
+  shfl.bfly.b32 %y1, %z1, 8, 31;
+  st.global.v2.b32 [%rd2], {%y0, %y1};
+  ret;
+}
+.visible .entry shr_shfl_128(.param .u64 shr_shfl_128_a, .param .u64 shr_shfl_128_b)
+{
+  .reg .b32 %x<4>;
+  .reg .b32 %y<4>;
+  .reg .b32 %z<4>;
+  .reg .b32 %r<10>;
+  .reg .f32 %f<3>;
+  .reg .b64 %rd<9>;
+  ld.param.u64 %rd1, [shr_shfl_128_a];
+  ld.param.u64 %rd2, [shr_shfl_128_b];
+  mov.u32 %r9, %tid.x;
+  mul.wide.u32 %rd3, %r9, 16;
+  add.u64 %rd1, %rd1, %rd3;
+  add.u64 %rd2, %rd2, %rd3;
+  ld.global.v4.b32 {%x0, %x1, %x2, %x3}, [%rd1];
+  shr.u32 %z0, %x0, 5;
+  shfl.bfly.b32 %y0, %z0, 8, 31;
+  shr.u32 %z1, %x1, 5;
+  shfl.bfly.b32 %y1, %z1, 8, 31;
+  shr.u32 %z2, %x2, 5;
+  shfl.bfly.b32 %y2, %z2, 8, 31;
+  shr.u32 %z3, %x3, 5;
+  shfl.bfly.b32 %y3, %z3, 8, 31;
+  st.global.v4.b32 [%rd2], {%y0, %y1, %y2, %y3};
+  ret;
+}

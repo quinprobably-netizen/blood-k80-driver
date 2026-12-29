@@ -1,0 +1,174 @@
+/// Limits of the offline guard, read from an explicit file.
+///
+/// The ceilings are the only operating limits this project has evidence for: the ones Layer 1 held on
+/// Frank's K80 under R470. A config may be stricter. It is refused if any value is looser.
+namespace hwmon
+
+/// Four rungs for one signal. A value at or above a rung is in that rung's zone.
+@std.Json(deny_unknown_fields)
+@derive(Copy, Eq, Show, std.Json)
+pub struct Ladder {
+    /// The pace may not rise.
+    pub hold: u64
+    /// The pace falls by `TRIM_PERCENT` a step.
+    pub trim: u64
+    /// The pace halves.
+    pub halve: u64
+    /// The guard trips.
+    pub stop: u64
+}
+
+/// `sense/supervisor/limits.blood` stops at 70 C. `pace.blood` rises freely up to 63 C, cuts from 66 C
+/// and halves from 68 C. PATCH_SPEC section 3 stops a spare card at 75 C, which is looser.
+const HEAT_CEILING: Ladder = Ladder { hold: 64_000, trim: 66_000, halve: 68_000, stop: 70_000 }
+/// `limits.blood` stops at 97 / 111 W a die and 207 W together. The lower rungs are what `pace.blood`
+/// derives from its 92 / 105 W targets: a 2 W band below each, 4 W below both together, and its halving points.
+const DIE0_CEILING: Ladder = Ladder { hold: 90_000_000, trim: 92_000_000, halve: 94_500_000, stop: 97_000_000 }
+const DIE1_CEILING: Ladder = Ladder { hold: 103_000_000, trim: 105_000_000, halve: 108_500_000, stop: 111_000_000 }
+const BOARD_CEILING: Ladder = Ladder { hold: 193_000_000, trim: 197_000_000, halve: 202_000_000, stop: 207_000_000 }
+
+/// `supervisor.blood` STALE_NS: the longest one look may take, and the longest gap between two.
+const STALE_MS_MAX: u64 = 450
+/// `supervisor.blood` changes the pace every five samples of 100 ms.
+const STEP_MS_MIN: u64 = 500
+/// `pace.blood` waits five of those steps for a power cut to show.
+const SETTLE_MS_MIN: u64 = 2_500
+/// Longest step or settling time. Only keeps the arithmetic far from overflow.
+const WAIT_MS_MAX: u64 = 3_600_000
+/// `supervisor.blood` WARM and FIRST_PACE.
+const WARM_SAMPLES_MIN: u64 = 8
+const WARM_SAMPLES_MAX: u64 = 10_000
+const START_PERCENT_MAX: u32 = 30
+/// The standby cap of `pace.blood`: any work may start at this pace. Going above it needs that
+/// controller's power probe, which this guard does not have.
+const PACE_PERCENT_MAX: u32 = 44
+/// The lowest pace `pace.blood` cuts to. Below it there is only the stop.
+const PACE_PERCENT_FLOOR: u32 = 5
+/// `profile.blood` DIE1_MAX_SBE: the most corrected errors a boot was ever allowed to have.
+const CORRECTED_RISE_MAX: u64 = 8
+
+/// `limits.blood`: the caps R470 enforced while Layer 1 ran.
+const DIE0_CAP_MAX: u64 = 103_000_000
+const DIE1_CAP_MAX: u64 = 117_000_000
+
+const CONFIG_SCHEMA: str = "k80-guard-config/1"
+const CONFIG_MAX_BYTES: u64 = 65_536
+
+/// One die's memory-error history before the capture. The baseline of a counter that is not here
+/// (volatile uncorrected errors, a page waiting to be retired) is always zero.
+@std.Json(deny_unknown_fields)
+@derive(Copy, Eq, Show, std.Json)
+pub struct DieBaseline {
+    pub volatile_corrected: u64
+    pub lifetime_dram_corrected: u64
+    pub lifetime_dram_uncorrected: u64
+    pub retired_single_bit: u64
+    pub retired_double_bit: u64
+}
+
+@std.Json(deny_unknown_fields)
+@derive(Eq, Show, std.Json)
+pub struct BoardBaseline {
+    pub die0: DieBaseline
+    pub die1: DieBaseline
+}
+
+/// The caps that both dies have to report, exactly.
+@std.Json(deny_unknown_fields)
+@derive(Copy, Eq, Show, std.Json)
+pub struct EnforcedCap {
+    pub die0_microwatts: u64
+    pub die1_microwatts: u64
+}
+
+@std.Json(deny_unknown_fields)
+@derive(Eq, Show, std.Json)
+pub struct GuardConfig {
+    pub schema: str
+    /// The hotter die is compared with it.
+    pub heat_millicelsius: Ladder
+    pub die0_microwatts: Ladder
+    pub die1_microwatts: Ladder
+    /// The sum of both dies' sensors.
+    pub board_microwatts: Ladder
+    pub stale_ms: u64
+    pub step_ms: u64
+    pub settle_ms: u64
+    pub warm_samples: u64
+    pub start_pace_percent: u32
+    pub max_pace_percent: u32
+    /// For a policy that relies on an enforced power cap. Trips unless both dies report the caps below.
+    /// nouveau reports none.
+    pub require_enforced_cap: bool
+    pub enforced_cap: Option<EnforcedCap>
+    /// Trip unless a separate capture gives every counter of both dies.
+    pub require_ecc: bool
+    /// How far a corrected-error counter may rise above its baseline.
+    pub corrected_rise_max: u64
+    /// Needed as soon as there is an ECC capture to compare with it.
+    pub ecc_baseline: Option<BoardBaseline>
+}
+
+/// A file or argument that keeps the replay from starting. Nothing was judged, so nothing latches.
+@derive(Eq, Show)
+pub struct InputError { pub detail: str }
+
+priv fn demand(ok: bool, detail: str) fails { InputError } {
+    if !ok { fail InputError { detail: detail.clone() } }
+}
+
+pub fn read_config(path: str) -> GuardConfig needs { std.sys.Fs } fails { InputError } {
+    let text = read_input("config", path, CONFIG_MAX_BYTES)?
+    parse_config(text)?
+}
+
+pub fn parse_config(text: str) -> GuardConfig fails { InputError } {
+    let c = std.json.decode<GuardConfig>(text) catch {
+        bad => fail InputError { detail: "config: ${bad.format()}" }
+    }
+    check_config(c)?
+    c
+}
+
+/// Refuses a config that is looser than the evidence, or that asks for a comparison without saying with what.
+pub fn check_config(c: GuardConfig) fails { InputError } {
+    demand(c.schema == CONFIG_SCHEMA, "config: schema is '${c.schema}', want '$CONFIG_SCHEMA'")?
+    check_ladder("heat_millicelsius", c.heat_millicelsius, HEAT_CEILING)?
+    check_ladder("die0_microwatts", c.die0_microwatts, DIE0_CEILING)?
+    check_ladder("die1_microwatts", c.die1_microwatts, DIE1_CEILING)?
+    check_ladder("board_microwatts", c.board_microwatts, BOARD_CEILING)?
+    check_span("stale_ms", c.stale_ms, 1, STALE_MS_MAX)?
+    check_span("step_ms", c.step_ms, STEP_MS_MIN, WAIT_MS_MAX)?
+    check_span("settle_ms", c.settle_ms, SETTLE_MS_MIN, WAIT_MS_MAX)?
+    check_span("warm_samples", c.warm_samples, WARM_SAMPLES_MIN, WARM_SAMPLES_MAX)?
+    check_span("start_pace_percent", c.start_pace_percent.to_u64(), PACE_PERCENT_FLOOR.to_u64(), START_PERCENT_MAX.to_u64())?
+    check_span("max_pace_percent", c.max_pace_percent.to_u64(), c.start_pace_percent.to_u64(), PACE_PERCENT_MAX.to_u64())?
+    check_span("corrected_rise_max", c.corrected_rise_max, 0, CORRECTED_RISE_MAX)?
+    demand(!c.require_ecc || c.ecc_baseline is .Some(_), "config: require_ecc needs an ecc_baseline")?
+    demand(!c.require_enforced_cap || c.enforced_cap is .Some(_), "config: require_enforced_cap needs an enforced_cap")?
+    if c.enforced_cap is .Some(cap) {
+        check_span("enforced_cap.die0_microwatts", cap.die0_microwatts, POWER_MIN_MICROWATTS, DIE0_CAP_MAX)?
+        check_span("enforced_cap.die1_microwatts", cap.die1_microwatts, POWER_MIN_MICROWATTS, DIE1_CAP_MAX)?
+    }
+}
+
+priv fn check_ladder(name: str, l: Ladder, ceiling: Ladder) fails { InputError } {
+    demand(0 < l.hold && l.hold < l.trim && l.trim < l.halve && l.halve < l.stop,
+        "config: $name must rise from hold through trim and halve to stop")?
+    demand(l.hold <= ceiling.hold && l.trim <= ceiling.trim && l.halve <= ceiling.halve && l.stop <= ceiling.stop,
+        "config: $name is looser than the evidence allows, at most ${ceiling.hold}, ${ceiling.trim}, ${ceiling.halve}, ${ceiling.stop}")?
+}
+
+priv fn check_span(name: str, value: u64, least: u64, most: u64) fails { InputError } {
+    demand(least <= value && value <= most, "config: $name is $value, allowed are $least to $most")?
+}
+
+/// A whole input file. Refuses a symlink, anything that is no regular file, and a file over `limit`.
+priv fn read_input(which: str, path: str, limit: u64) -> str needs { std.sys.Fs } fails { InputError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch {
+        e => fail InputError { detail: "$which: cannot read '$path' as a regular file of at most $limit bytes (${io_kind_name(e.kind)})" }
+    }
+    bytes.to_str() catch {
+        std.Malformed { .. } => fail InputError { detail: "$which: '$path' is not valid UTF-8" }
+    }
+}

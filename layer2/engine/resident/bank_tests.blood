@@ -1,0 +1,672 @@
+namespace resident
+
+// Against the mock kernel and the simulated card of queue/ and submission/. Weights that share blocks are in pool_tests.blood, memory
+// on the card and its limits in video_tests.blood, the long stream and the real worker in check-resident/.
+
+const PLENTY: u64 = 0x40000000
+const EIO: u32 = 5
+
+priv fn mock() -> std.sync.Mutex<queue.Mock> { std.sync.Mutex.new(queue.Mock.new(submission.Card {})) }
+
+priv fn done(move m: std.sync.Mutex<queue.Mock>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+priv fn started() -> queue.Nouveau needs { queue.Kernel } fails { queue.Trouble } {
+    let d = queue.Nouveau.open()?
+    d.start()?
+    d
+}
+
+priv fn calls(m: std.sync.Mutex<queue.Mock>) -> u64 { m.with { mut k => k.calls.len() } }
+
+/// Handles that are open and mappings that are there, in the mock.
+priv fn left(m: std.sync.Mutex<queue.Mock>) -> (u64, u64) {
+    m.with { mut k =>
+        let handles: u64 = 0
+        let mappings: u64 = 0
+        for f in k.files {
+            for h in f.handles { if h.is_some() { handles += 1 } }
+            mappings += f.mappings.len()
+        }
+        (handles, mappings)
+    }
+}
+
+/// Nothing was taken from under a job.
+priv fn calm(m: std.sync.Mutex<queue.Mock>) -> bool { m.with { mut k => k.hazards.len() == 0 && k.races.len() == 0 } }
+
+priv fn bytes(count: u64, seed: u64) -> Vec<u8> { [((i * 31 + i / 256 * 7 + seed) % 251).to_u8() for i in 0..count] }
+
+/// The buffer holds this, then zeros to its real end.
+priv fn holds(d: queue.Nouveau, m: buffers.Mapping, want: [u8]) -> bool needs { queue.Kernel } fails { queue.Trouble } {
+    let got = d.read(m.buffer, 0, m.buffer.bytes)?
+    if got.view_of()[..want.len()] != want { return false }
+    for i in want.len()..got.len() { if got[i] != 0 { return false } }
+    true
+}
+
+test "real sizes, addresses and gaps" {
+    let m = mock()
+    defer done(move m)
+    // The third buffer gets three pages more than it needs.
+    m.with { mut k => k.grow = .Some((2, 0x3000)) }
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 7)
+        let all: Vec<buffers.Mapping> = []
+        let sum: u64 = 0
+        for (asked, place, real) in [
+            (1u64, submission.Place.System, 0x1000u64), (0x1001, .System, 0x2000), (0x20000, .System, 0x23000), (0x20001, .System, 0x21000)
+            (1, .Video, 0x20000), (0x20001, .Video, 0x40000), (0x1a0000, .Video, 0x1a0000), (4, .System, 0x1000)
+        ] {
+            let got = b.allocate(asked, place)?
+            assert got.buffer.bytes == real && got.buffer.place == place && got.at % 0x20000 == 0
+            sum += real
+            assert b.used() == sum
+            all.push(got)
+        }
+        assert all[0].at == 0x100000000
+        for i in 1..all.len() {
+            assert all[i].at >= all[i - 1].at + all[i - 1].buffer.bytes + 0x20000
+            assert all[i].buffer.name == (7 << 32 | i + 1)
+        }
+        assert left(m) == (8, 8)
+        b.close()?
+        assert b.used() == 0 && left(m) == (0, 0) && calm(m)
+        assert (try b.close()) is .Err(Error.Ended(.Closed)) && (try b.allocate(1, .System)) is .Err(Error.Ended(.Closed))
+        b.poison()
+        assert (try b.close()) is .Err(Error.Ended(.Closed))
+        d.close()?
+    }
+}
+
+test "budget" {
+    let m = mock()
+    defer done(move m)
+    m.with { mut k => k.grow = .Some((1, 0x1000)) }
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, 0x5000, 1)
+        let first = b.allocate(0x2001, .System)?
+        assert b.used() == 0x3000
+        // Too much already before it is asked for.
+        let before = calls(m)
+        assert (try b.allocate(0x2001, .System)) is .Err(Error.Budget { need: 0x3000, left: 0x2000 }) && calls(m) == before
+        // One byte on the card is 128 KiB.
+        assert (try b.allocate(1, .Video)) is .Err(Error.Budget { need: 0x20000, left: 0x2000 }) && calls(m) == before
+        // One page more than asked for, and then it is one too many. The kernel gets it back at once, and it never had an address.
+        assert (try b.allocate(0x2000, .System)) is .Err(Error.Budget { need: 0x3000, left: 0x2000 })
+        assert calls(m) == before + 2 && b.used() == 0x3000 && left(m) == (1, 1)
+        // Up to the last byte, in the addresses that the refused one did not use.
+        let last = b.allocate(0x2000, .System)?
+        assert b.used() == 0x5000 && last.at == first.at + 0x40000 && last.buffer.name == (1 << 32 | 3)
+        assert (try b.allocate(1, .System)) is .Err(Error.Budget { need: 0x1000, left: 0 })
+        b.close()?
+        assert left(m) == (0, 0)
+    }
+}
+
+// The driver lets any size through that is whole pages and no less than what was asked for. One like this must not be added to
+// what is already there.
+test "a size too large to add up" {
+    let real = std.u64.MAX - 0xfff
+    // What is there already is in the other memory or in the same.
+    for (place, there) in [(submission.Place.System, 0x1000u64), (.Video, 0x20000)] {
+        for budget in [there + 0x20000, PLENTY, std.u64.MAX] {
+            for stuck in [false, true] {
+                let m = mock()
+                defer done(move m)
+                // One byte on the card is 128 KiB. The second buffer gets all that is missing.
+                m.with { mut k => k.grow = .Some((1, real - 0x20000)) }
+                provide { queue.Kernel.Pretended(m) } {
+                    let d = started()?
+                    let b = Bank.new(d, budget, 1)
+                    let first = b.allocate(1, place)?
+                    let before = calls(m)
+                    if stuck { m.with { mut k => k.faults.push(queue.Fault { at: before + 1, how: .Refuse(EIO) }) } }
+                    let got = try b.allocate(1, .Video)
+                    // It was made and given back. It never had an address, and it was never counted.
+                    assert calls(m) == before + 2 && b.used() == there
+                    if stuck {
+                        assert got is .Err(Error.Kernel(.Discard, .Refused(5))) && left(m) == (2, 1)
+                        assert (try b.allocate(1, .System)) is .Err(Error.Ended(.Kept)) && (try b.close()) is .Err(Error.Ended(.Kept))
+                    } else {
+                        assert got is .Err(Error.Budget { need, left: rest }) && need == real && rest == budget - there
+                        assert left(m) == (1, 1)
+                        // The bank goes on as if nobody had asked.
+                        let next = b.allocate(1, .System)?
+                        assert b.used() == there + 0x1000 && next.at == first.at + 0x40000 && next.buffer.name == (1 << 32 | 3)
+                        b.close()?
+                        assert b.used() == 0 && left(m) == (0, 0)
+                    }
+                }
+            }
+        }
+    }
+    // With nothing there and no budget to speak of, the addresses run out.
+    let m = mock()
+    defer done(move m)
+    m.with { mut k => k.grow = .Some((0, real - 0x20000)) }
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, std.u64.MAX, 1)
+        assert (try b.allocate(1, .Video)) is .Err(Error.NoAddresses(size)) && size == real
+        assert b.used() == 0 && left(m) == (0, 0)
+        b.close()?
+    }
+}
+
+test "nothing that the kernel has to hear of" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, std.u64.MAX, 1)
+        let other = Bank.new(d, PLENTY, 2)
+        let theirs = other.allocate(1, .System)?
+        let ours = b.allocate(5000, .System)?
+        let before = calls(m)
+        for size in [0u64, queue.KERNEL_AT + 1, std.u64.MAX, std.u64.MAX - 0xfff] {
+            assert (try b.allocate(size, .System)) is .Err(Error.Size(s)) && s == size
+            assert (try b.begin(size, .Visible)) is .Err(Error.Size(s)) && s == size
+        }
+        assert (try b.allocate(queue.KERNEL_AT, .Video)) is .Err(Error.NoAddresses(_))
+        for generation in [0x100000000u64, std.u64.MAX] {
+            let odd = Bank.new(d, PLENTY, generation)
+            assert (try odd.allocate(1, .System)) is .Err(Error.NoNames)
+        }
+        // A buffer of somebody else, and ours with one field changed.
+        for odd in [
+            theirs, buffers.Mapping { at: ours.at + 0x1000, ..ours }, buffers.Mapping { buffer: queue.Buffer { name: 1 << 32, ..ours.buffer }, ..ours }
+            buffers.Mapping { buffer: queue.Buffer { name: 1 << 32 | 2, ..ours.buffer }, ..ours }, buffers.Mapping { buffer: queue.Buffer { bytes: 0x10000, ..ours.buffer }, ..ours }
+        ] {
+            assert (try b.upload(odd, [1])) is .Err(Error.Foreign) && (try b.verify(odd)) is .Err(Error.Foreign) && (try b.ready([odd])) is .Err(Error.Foreign)
+        }
+        let long = bytes(0x2001, 1)
+        assert (try b.upload(ours, long)) is .Err(Error.TooLong { bytes: 0x2001, left: 0x2000 }) && (try b.upload(ours, [])) is .Err(Error.Size(0))
+        assert (try b.ready([ours])) is .Err(Error.WrongState(.Volatile)) && (try b.verify(ours)) is .Err(Error.WrongState(.Volatile))
+        assert calls(m) == before
+        // None of it did any harm.
+        b.upload(ours, long.view_of()[..0x2000])?
+        b.ready([ours])?
+        assert holds(d, ours, long.view_of()[..0x2000])?
+        b.close()?
+        other.close()?
+        assert left(m) == (0, 0)
+    }
+}
+
+test "the last address" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, std.u64.MAX, 1)
+        // The mock keeps nothing of memory on the card but its size.
+        let small = b.allocate(1, .Video)?
+        let rest = queue.KERNEL_AT - small.at - 0x40000
+        assert (try b.allocate(rest + 1, .Video)) is .Err(Error.NoAddresses(_))
+        let large = b.allocate(rest, .Video)?
+        assert large.at + large.buffer.bytes == queue.KERNEL_AT
+        assert (try b.allocate(1, .System)) is .Err(Error.NoAddresses(0x1000))
+        b.close()?
+        assert left(m) == (0, 0)
+    }
+}
+
+priv fn count(m: std.sync.Mutex<queue.Mock>, what: str) -> u64 {
+    m.with { mut k =>
+        let n: u64 = 0
+        for c in k.calls { if c == what { n += 1 } }
+        n
+    }
+}
+
+test "never more than a chunk at once" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 1)
+        let w = b.allocate(3 * CHUNK + 5, .System)?
+        let want = bytes(2 * CHUNK + 5, 1)
+        b.upload(w, want)?
+        // Three for the bytes, then two of zeros for the rest of the third chunk, the fourth and a page.
+        assert count(m, "store") == 5 && count(m, "load") == 4
+        assert holds(d, w, want)?
+        b.close()?
+    }
+}
+
+test "upload in one piece" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 1)
+        for (size, room) in [(1u64, 1u64), (4095, 4095), (4096, 4096), (4097, 4097), (10, 9000), (0x3000, 0x2001)] {
+            let w = b.allocate(room, .System)?
+            let want = bytes(size, size)
+            b.upload(w, want)?
+            assert holds(d, w, want)?
+            b.ready([w])?
+            // Only once.
+            let before = calls(m)
+            assert (try b.upload(w, want)) is .Err(Error.WrongState(.Sealed)) && calls(m) == before
+        }
+        b.close()?
+        assert left(m) == (0, 0)
+    }
+}
+
+// Around the edges of a chunk, and parts that keep to none.
+test "upload in parts" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 1)
+        for parts in [[1u64, CHUNK - 1, 5], [CHUNK, 0, 1], [CHUNK + 1, 1, 4094], [3, 0, 0], [CHUNK - 1, 0, 1]] {
+            let total = parts[0] + parts[1] + parts[2]
+            let want = bytes(total, total)
+            let load = b.begin(total, .System)?
+            let from: u64 = 0
+            for part in parts {
+                if from < total { assert (try b.commit(load)) is .Err(Error.Unfinished { .. }) }
+                b.append(load, want.view_of()[from..from + part])?
+                from += part
+            }
+            assert (try b.append(load, [1])) is .Err(Error.TooLong { bytes: 1, left: 0 })
+            let w = b.commit(load)?
+            assert holds(d, w, want)?
+            b.ready([w])?
+            assert (try b.commit(load)) is .Err(Error.WrongState(.Sealed)) && (try b.append(load, [])) is .Err(Error.WrongState(.Sealed))
+        }
+        b.close()?
+        assert left(m) == (0, 0)
+    }
+}
+
+// What the caller has of an unfinished load is no address. Even one that guesses it gets no further.
+test "a load that stops halfway" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 1)
+        let other = Bank.new(d, PLENTY, 2)
+        let one = b.begin(100, .System)?
+        let two = b.begin(8, .System)?
+        // The same number and length in the other bank. Only the generation tells the two apart.
+        let theirs = other.begin(100, .System)?
+        b.append(one, bytes(60, 1))?
+        // A part that is too long leaves no trace.
+        assert (try b.append(one, bytes(41, 1))) is .Err(Error.TooLong { bytes: 41, left: 40 })
+        assert (try b.commit(one)) is .Err(Error.Unfinished { written: 60, total: 100 })
+        assert (try other.append(one, [1])) is .Err(Error.Foreign) && (try other.commit(one)) is .Err(Error.Foreign)
+        assert (try b.append(theirs, [1])) is .Err(Error.Foreign) && (try b.commit(theirs)) is .Err(Error.Foreign)
+        let guess = b.held[0].mapping
+        assert (try b.ready([guess])) is .Err(Error.WrongState(.Loading)) && (try b.upload(guess, [1])) is .Err(Error.WrongState(.Loading))
+        // Two at once do not disturb each other, and the first can still be finished.
+        b.append(two, bytes(8, 9))?
+        let small = b.commit(two)?
+        b.ready([small])?
+        assert (try b.ready([small, guess])) is .Err(Error.WrongState(.Loading))
+        b.append(one, bytes(100, 1).view_of()[60..])?
+        let w = b.commit(one)?
+        assert w == guess && holds(d, w, bytes(100, 1))? && holds(d, small, bytes(8, 9))?
+        other.append(theirs, bytes(100, 3))?
+        let t = other.commit(theirs)?
+        assert (try other.commit(one)) is .Err(Error.Foreign) && holds(d, t, bytes(100, 3))?
+        // One that nobody finishes goes back with the rest.
+        let _ = b.begin(5000, .System)?
+        b.close()?
+        other.close()?
+        assert left(m) == (0, 0) && b.used() == 0
+    }
+}
+
+test "bytes that changed" {
+    // In a load: the first part, after it was written and before the last one is.
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 1)
+        let load = b.begin(6000, .System)?
+        b.append(load, bytes(3000, 1))?
+        let at = b.held[0].mapping
+        d.write(at.buffer, 0, [0xff])?
+        b.append(load, bytes(3000, 2))?
+        assert (try b.commit(load)) is .Err(Error.Mismatch)
+        // Nothing goes on after that but the end.
+        assert (try b.commit(load)) is .Err(Error.Ended(.Failed)) && (try b.ready([at])) is .Err(Error.Ended(.Failed))
+        assert (try b.begin(1, .System)) is .Err(Error.Ended(.Failed))
+        b.close()?
+        assert left(m) == (0, 0) && b.used() == 0
+    }
+    // In sealed weights: the first byte, the last of the caller's, the first zero and the last.
+    for place in [0u64, 5999, 6000, 8191] {
+        let m = mock()
+        defer done(move m)
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let b = Bank.new(d, PLENTY, 1)
+            let w = b.allocate(6000, .System)?
+            b.upload(w, bytes(6000, 1))?
+            b.verify(w)?
+            b.verify(w)?
+            d.write(w.buffer, place, [d.read(w.buffer, place, 1)?[0] ^ 1])?
+            // `ready` does not look at the memory.
+            b.ready([w])?
+            assert (try b.verify(w)) is .Err(Error.Mismatch) && (try b.ready([w])) is .Err(Error.Ended(.Failed))
+            b.close()?
+            assert left(m) == (0, 0)
+        }
+    }
+}
+
+// Whatever does not take the bytes, the weights are not usable.
+test "a place that cannot be written" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 1)
+        let w = b.allocate(100, .Visible)?
+        // Behind the question whether the kernel is done.
+        let before = calls(m)
+        m.with { mut k => k.faults.push(queue.Fault { at: before + 1, how: .Refuse(14) }) }
+        assert (try b.upload(w, [1, 2, 3])) is .Err(Error.Kernel(.Store, .Refused(14)))
+        assert (try b.ready([w])) is .Err(Error.Ended(.Failed)) && (try b.upload(w, [1])) is .Err(Error.Ended(.Failed))
+        assert (try b.write(w, 0, [1])) is .Err(Error.Ended(.Failed)) && (try b.read(w, 0, 1)) is .Err(Error.Ended(.Failed))
+        b.close()?
+        assert left(m) == (0, 0) && b.used() == 0
+    }
+}
+
+/// What came of `scenario`, up to the first failure.
+priv struct Went {
+    weights: Vec<buffers.Mapping>
+    error: Option<Error>
+}
+
+priv fn scenario(mut b: Bank) -> Went needs { queue.Kernel } {
+    let went = Went { weights: [], error: .None }
+    let got = try {
+        let _ = b.allocate(100, .System)?
+        let small = b.allocate(5000, .System)?
+        b.upload(small, bytes(5000, 1))?
+        went.weights.push(small)
+        let load = b.begin(9000, .System)?
+        b.append(load, bytes(9000, 2).view_of()[..4000])?
+        b.append(load, bytes(9000, 2).view_of()[4000..])?
+        went.weights.push(b.commit(load)?)
+        b.verify(small)?
+    }
+    if got is .Err(why) { went.error = .Some(why) }
+    went
+}
+
+// One thing wrong, in each call, in each way.
+test "a fault in every call" {
+    let clean = mock()
+    defer done(move clean)
+    let from: u64 = 0
+    let to: u64 = 0
+    provide { queue.Kernel.Pretended(clean) } {
+        let d = started()?
+        from = calls(clean)
+        let b = Bank.new(d, PLENTY, 1)
+        assert scenario(mut b).error.is_none()
+        b.close()?
+        to = calls(clean)
+    }
+    assert to - from == 24
+    let silent: u64 = 0
+    let kept: u64 = 0
+    let refused: u64 = 0
+    for how in [queue.How.Refuse(EIO), .Refuse(12), .Lie(EIO), .Vanish, .Mute, .Delay(3), .Slow(2), .Hollow] {
+        for at in from..to {
+            let m = mock()
+            defer done(move m)
+            m.with { mut k => k.faults.push(queue.Fault { at, how }) }
+            provide { queue.Kernel.Pretended(m) } {
+                let d = started()?
+                let b = Bank.new(d, PLENTY, 1)
+                let went = scenario(mut b)
+                let usable = (try b.ready(went.weights)).is_ok()
+                // An error is the end, and without one nothing is wrong.
+                assert usable == went.error.is_none()
+                let quick = how is .Vanish | .Mute | .Delay(_)
+                if usable {
+                    // These two reads are no part of the sweep, so a fault that is still to come moves behind them.
+                    let before = calls(m)
+                    m.with { mut k => for f in mut k.faults { if f.at >= before { f.at += 2 } } }
+                    assert went.weights.len() == 2 && holds(d, went.weights[0], bytes(5000, 1))? && holds(d, went.weights[1], bytes(9000, 2))?
+                } else if quick { assert calls(m) == at + 1 }
+                let ended = try b.close()
+                if quick {
+                    silent += 1
+                    // No other call followed, in `close` either.
+                    let last = calls(m)
+                    assert last == at + (if usable { 3 } else { 1 })
+                    assert ended.is_err() && (try b.close()) is .Err(Error.Ended(.Kept)) && calls(m) == last
+                } else if ended.is_ok() {
+                    refused += 1
+                    assert b.used() == 0
+                    // A yes that was none leaves something behind, and so does a no after a buffer was made. The file takes it along.
+                    let (handles, mappings) = left(m)
+                    if !(how is .Hollow) { assert mappings == 0 && (handles == 0 || how is .Lie(_)) }
+                } else {
+                    kept += 1
+                    assert b.used() > 0 && (try b.close()) is .Err(Error.Ended(.Kept))
+                    // Without an answer to whether the kernel is done, all three stay. Otherwise only the one that it refused to take.
+                    let (handles, _) = left(m)
+                    assert handles == (if ended is .Err(Error.Kernel(.Idle, _)) { 3u64 } else if how is .Lie(_) && ended is .Err(Error.Kernel(.Discard, _)) { 0 } else { 1 })
+                }
+                assert calm(m)
+            }
+        }
+    }
+    assert silent == 3 * (to - from) && silent + kept + refused == 8 * (to - from)
+}
+
+test "poison" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 1)
+        let went = scenario(mut b)
+        let before = calls(m)
+        let used = b.used()
+        b.poison()
+        assert (try b.ready(went.weights)) is .Err(Error.Ended(.Kept)) && (try b.allocate(1, .System)) is .Err(Error.Ended(.Kept))
+        assert (try b.verify(went.weights[0])) is .Err(Error.Ended(.Kept)) && (try b.close()) is .Err(Error.Ended(.Kept))
+        // Not even a question. Everything is where it was.
+        assert calls(m) == before && b.used() == used && used > 0 && left(m) == (3, 3)
+    }
+}
+
+/// Six words that write a number to `at`, for a job that takes a while.
+priv fn fence(d: queue.Nouveau, words: buffers.Mapping, at: u64) needs { queue.Kernel } fails { queue.Trouble } {
+    let out = std.bytes.Bytes.new()
+    for w in [0x20050004u32, (at >> 32).to_u32(), at.to_u32(), 1, 2, 0] { out.push_u32_le(w) }
+    d.write(words.buffer, 0, out)?
+    d.push(words.at, out.len())?
+}
+
+test "work that is still under way" {
+    for (pace, patience, good) in [(1u64, 1000u64, true), (20, 1000, true), (1000, 5, false)] {
+        let m = mock()
+        defer done(move m)
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let b = Bank.new(d, PLENTY, 1)
+            b.patience = patience
+            let words = b.allocate(100, .System)?
+            let out = b.allocate(100, .System)?
+            let later = b.allocate(100, .System)?
+            m.with { mut k => k.pace = pace }
+            fence(d, words, out.at)?
+            assert !d.idle(out.buffer)?
+            // Loads go on beside it. A buffer whose address is known waits.
+            let load = b.begin(10, .System)?
+            b.append(load, bytes(10, 1))?
+            let w = b.commit(load)?
+            assert !d.idle(out.buffer)?
+            let got = try b.upload(later, [1])
+            if good {
+                assert got.is_ok() && d.idle(out.buffer)? && std.bytes.load_u32_le(d.read(out.buffer, 0, 4)?, 0) == 1
+                fence(d, words, out.at + 16)?
+                assert d.health()? == .Clean && !d.idle(out.buffer)?
+                b.ready([w, later])?
+                b.close()?
+                assert left(m) == (0, 0) && b.used() == 0
+            } else {
+                assert got is .Err(Error.Busy)
+                let before = calls(m)
+                assert (try b.close()) is .Err(Error.Ended(.Kept)) && calls(m) == before && left(m) == (4, 4)
+            }
+            assert calm(m)
+        }
+    }
+    // The same, but `close` is the first to notice.
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 1)
+        b.patience = 5
+        let words = b.allocate(100, .System)?
+        m.with { mut k => k.pace = 1000 }
+        fence(d, words, words.at + 64)?
+        assert (try b.close()) is .Err(Error.Busy) && (try b.close()) is .Err(Error.Ended(.Kept))
+        assert left(m) == (1, 1) && b.used() == 0x1000 && calm(m)
+    }
+}
+
+priv fn block(m: buffers.Mapping) -> submission.Block { submission.Block { at: m.at, bytes: m.buffer.bytes, backing: m.buffer.name, place: m.buffer.place } }
+
+/// Where the weights of a launch are: in `System`, or on the card, where the CPU puts them or the card itself.
+@derive(Copy, Eq)
+priv enum Way { Near, Mapped, Copied }
+
+// Whole launches of a kernel, one after the other, over the same weights. Only x is written again. The card is told the same to the last
+// bit, whoever put the weights there, and a copy between two launches changes nothing about the second.
+test "weights stay from launch to launch" {
+    for pooled in [false, true] {
+        let sent: Vec<Vec<Vec<u8>>> = []
+        for way in [Way.Near, .Mapped, .Copied] {
+            let m = mock()
+            defer done(move m)
+            sent.push(launches(m, pooled, way)?)
+            assert (count(m, "drm_nouveau_exec") > 6) == (way == .Copied)
+        }
+        // Three launches of code, bank, descriptor, weights, x and commands at least, and then where the commands are.
+        assert sent[1].len() >= 3 * 7 && sent[1] == sent[2]
+    }
+}
+
+/// With `pooled` the weights are the second of three in a block, and the card has to read that one. Returns all that the card reads.
+priv fn launches(m: std.sync.Mutex<queue.Mock>, pooled: bool, way: Way) -> Vec<Vec<u8>> fails { queue.Trouble, submission.Denied, Error } {
+    let lanes: u64 = 257
+    let q = bytes(lanes, 3)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let host = submission.Host.new()
+        let owner = host.attach(0, 1)?
+        let b = Bank.new(d, PLENTY, owner.generation)
+        let place: submission.Place = if way == .Near { .System } else { .Visible }
+        // A buffer in place of the one for copies, so that all others have the same addresses.
+        if way == .Copied { b.start_copies()? } else if way == .Mapped { let _ = b.allocate(STAGE, .System)? }
+        let sent: Vec<Vec<u8>> = []
+        let ones: Vec<f32> = [1.0 for _ in 0..lanes]
+        let .Some(first) = submission.pointwise("offset", 0.5, q, ones) else {
+            assert false
+            return []
+        }
+        // The weights and the code are sealed. The rest belongs to the launches.
+        if pooled {
+            b.place_role(0, place)?
+            for _ in 0..3 { b.expect_weight(0, lanes)? }
+        }
+        let around: Vec<Load> = if pooled { [b.begin_weight(0, lanes)? for _ in 0..3] } else { [b.begin(lanes, place)?] }
+        let load = around[around.len() / 2]
+        for i in 0..lanes { b.append(load, q.view_of()[i..i + 1])? }
+        let weights = b.commit(load)?
+        if pooled { for i in [0u64, 2] {
+            b.append(around[i], bytes(lanes, 50 + i))?
+            let _ = b.commit(around[i])?
+        } }
+        assert start(b, weights) == (if pooled { 0x1000u64 } else { 0 })
+        let code = b.allocate(first.code.len(), .System)?
+        b.upload(code, first.code)?
+        let held: Vec<buffers.Mapping> = [b.allocate(4096, .System)? for _ in 0..6]
+        let stack = b.allocate(13 * 0x20000, .Video)?
+        // The planner of these small kernels wants all that is read in `System`. It goes by the addresses, and only asks.
+        let blocks = submission.Blocks {
+            code: block(code), bank: block(held[0]), descriptor: block(held[1]), q: submission.Block { place: .System, ..block(weights) }, x: block(held[2]), out: block(held[3])
+            stack: block(stack), commands: block(held[4]), fence: block(held[5])
+        }
+        let buffer_of = [code, held[0], held[1], weights, held[2], held[3], stack, held[4], held[5]]
+        let results: Vec<Vec<u8>> = []
+        for round in 0..3 {
+            let x: Vec<f32> = [(i * (round + 1)).to_f32() * 0.25 for i in 0..lanes]
+            let .Some(r) = submission.pointwise("offset", 0.5, q, x) else {
+                assert false
+                return []
+            }
+            let want = submission.expected("offset", r)
+            r.blocks = blocks.clone()
+            b.ready([weights, code])?
+            let t = host.admit(owner, r)?
+            let writes = host.plan_of(t)?.writes.clone()
+            let echoes: Vec<Vec<u8>> = []
+            for w in writes {
+                sent.push(w.bytes.clone())
+                let role_at = blocks.of(w.role).at
+                for c in buffer_of {
+                    if c.at != role_at { continue }
+                    if !(w.role is .Code | .Q) { d.write(c.buffer, 0, w.bytes)? }
+                    // Only the weights can start somewhere else in their buffer.
+                    echoes.push(d.read(c.buffer, start(b, c), w.bytes.len())?)
+                }
+            }
+            let asked: u64 = 0
+            host.arm(t, { e =>
+                asked += 1
+                submission.Echo { source: e.source(owner), bytes: echoes[asked - 1].clone() }
+            })?
+            let bell = host.launch(t)?
+            sent.push([(bell.at >> (8 * i) & 0xff).to_u8() for i in 0u64..8])
+            sent.push([(bell.words >> (8 * i) & 0xff).to_u8() for i in 0u64..8])
+            d.push(bell.at, 4 * bell.words)?
+            host.rang(t, .Accepted)?
+            loop {
+                let word = std.bytes.load_u32_le(d.read(held[5].buffer, 0, 4)?, 0)
+                if host.poll(t, submission.Seen { source: blocks.fence.source(owner), word })? { break }
+                queue.Kernel.sleep()
+            }
+            let out = d.read(held[3].buffer, 0, 4 * lanes)?
+            let health = d.health()?
+            let got = host.publish(t, { e => submission.Reading { source: e.source(owner), bytes: out.clone(), health } })?
+            assert got.bytes == want
+            results.push(got.bytes.clone())
+            host.release(t)?
+            // Something for the copy engine between two launches.
+            b.verify(weights)?
+        }
+        assert results[0] != results[1] && results[1] != results[2]
+        b.verify(weights)?
+        b.verify(code)?
+        host.detach(owner)?
+        // The last question after the channel is still under way, unless a copy has waited for it.
+        assert d.idle(weights.buffer)? == (way == .Copied)
+        b.close()?
+        assert left(m) == (0, 0) && calm(m)
+        d.close()?
+        m.with { mut k => assert k.log.len() == 0 }
+        sent
+    }
+}

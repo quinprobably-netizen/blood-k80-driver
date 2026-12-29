@@ -1,0 +1,5 @@
+Package {
+    name: "planner"
+    entry: "planner.main"
+    deps: [Dep { name: "dispatch", caps: [] }, Dep { name: "fitq37", caps: [] }]
+}

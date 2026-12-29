@@ -1,0 +1,67 @@
+Offline review of the GK210 worker, 2026-12-28
+All worker and decoder runs used box.sh. No render nodes or NVIDIA libraries.
+C++ files match the six grouped-cal reference hashes before size changes.
+
+== execute ==
+blood check: ok, blood lint: nothing in execute
+tests (release): 14 of 14 passed
+PASSED
+
+== bank ==
+no /dev/dri, no /dev/nvidia*
+blood check: ok. blood lint: 0 findings, besides the known advice in the frozen sm37/
+tests: 15 of 15 passed (release)
+stream: 17 cases of up to 301989889 bytes with less than 268435456 bytes of address space, most memory 4260 KiB, 1956 KiB for one byte
+worker: two banks on two files, 144 calls, nothing left. 576 errors: 8 times it asked again and went on, 414 times a failure and all memory back, 154 times memory or a file kept. 144 hangs: status 3, no call behind any
+PASSED
+
+== simulator ==
+the card is in the fake only, and only with FITQ_TEST_DEVICE
+arguments end where the launch says, over split mappings too, and stores wait for the end
+descriptors: of 4096 flipped bits 3976 are refused, the others change the grid, the bank's address or the registers
+126 projections in fq1p5, fq1p75, fq2, fq2p5, fq4, fq4p5, fq5, fq5p5, fq6 on two dies give every bit of the Blood reference, scratch too, and read no byte too many
+v4c vectors: both halves of 9 formats, relative L2 error at most 1.1e-06
+22 bits flipped in the card's memory just before a launch: always the reference's answer for the flipped input, 19 differ from the plain one
+60 bits flipped in the code in the card's memory: 18 other answers, as the interpreter gives alone, 37 refused, 5 without effect
+40 missing or doubled buffers and wrong records: nothing published, and the card names the launch
+early, late, trapped and foreign fences, half results, faults and hangs in each of four launches on two dies: never an answer
+bad fault lists, odd messages and flips in no memory end the test itself, and without a card the channel dies
+no memory error or data race under Clang's sanitizers
+projection launches in fq6: 128 x 128 in 0.1 s, 512 x 1024 in 1.0 s, 1024 x 2048 in 4.2 s
+24 runs, eight at a time: 1.6 s
+no process of the card is left
+133 s
+PASSED
+
+== Decoder ==
+Fixture seed 174, formats 12 14 16 20 32 36 40 44 48. Runs 8,5,21 99,42,173,0 55.
+fitq_core.h: OK
+fitq_cpu.cpp: OK
+fitq_projection.h: OK
+inference.hpp: OK
+nano.hpp: OK
+weights.hpp: OK
+8 tokens in groups 3/4/1, 12 arrays vs dense: maximum relative L2 (6.1237418038482625e-06, 'scores after 7')
+8 tokens in groups 3/4/1, 12 arrays vs C++: maximum relative L2 (5.898045707867646e-06, 'scores after 7')
+ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
+
+== Layer 1 regression after separating k80/format.blood ==
+bash check.sh --release --s30
+PASS dual-die K80 Blood driver ABI + owner, fake libcuda only (release build, 534 checks passed, 0 failed)
+
+== Release artifacts ==
+2e8b3ddc637474ab83a52d1d20aa4fa7f9f847e8f3f90c7b94596788d73594de  fitq37
+f790bbefdfb7c2d574d2a6591dc431219892f58e29187c5fef50bb6e0b58b3ce  fitq37-packed
+3611d23b0f7feb56181d17487d34a6abf8f411842bce5df16031267b2a9cd92f  fitq37-plan
+70f828a58efe7e03af91601e341ea40209ed36758e9025e4de2dac50dd47d73a  fitq-run
+372bf9c396f540725e7078e99892d89d6eca3b7f44ced926fef5fb0315b5cb87  fitq-decode
+fitq-run
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+fitq-decode
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+
+== Additional compiler and simulator review ==
+Existing fitq_input, fitq_project_fq2, fitq_project_fq4 and fitq_project_fq6 raw code sections matched the prior release byte for byte.
+All 33 source mutations matched exactly one location. Changing the lane rotation from +3 to +2, FQ2 256 x 256:
+Wrong lane rotation detected: Wrong: fitq_project_fq2 and the oracle
+Repeated FQ1.75 with a 128/256 split, upload versus stored order and changing x in the updated simulator: OK

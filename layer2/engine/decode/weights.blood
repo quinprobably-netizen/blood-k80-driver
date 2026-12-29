@@ -1,0 +1,250 @@
+namespace decode
+
+// Tensors by name in mapped files. The index is the text file of the K80 engine: `nano1`, the number of tensors, the
+// size of eleven files (0 for one that is not used), then a line for each tensor. A place is file * 2^40 + byte.
+
+/// A packed format of FITQ 2.0, by its place in k80.TILE_WORDS.
+@derive(Copy, Eq, std.Show)
+pub struct Format { pub code: u64 }
+
+/// FP32 bits of the unit of each format. The projection has it built in, so the file has to agree.
+priv const UNITS: [u32; 9] = [0x3e19eed5, 0x3e24ed9b, 0x3e004030, 0x3e05617a, 0x3df62acf, 0x3dfce181, 0x3d073d59, 0x3d1ddc2b, 0x3d116618]
+
+pub fn Format.of(words: u64) -> Option<Format> {
+    for code in 0..k80.TILE_WORDS.len() { if k80.TILE_WORDS[code] == words { return .Some(Format { code }) } }
+    .None
+}
+
+/// Words of a tile of 16 by 16 weights.
+pub fn Format.words(f: Format) -> u64 { k80.TILE_WORDS[f.code] }
+
+pub fn Format.name(f: Format) -> str { k80.code_name(f.code) ?? "unknown" }
+
+@derive(Copy, Eq, std.Show)
+pub enum Kind { Packed(Format), Half, Brain, Full }
+
+/// Rows by inputs. `data` is the stream of a packed tensor, in the order of the file: [inputs / 16][rows / 16][words].
+@derive(Eq)
+pub struct Tensor {
+    pub kind: Kind
+    pub rows: u64
+    pub inputs: u64
+    priv data: u64
+    priv row_scales: u64
+    priv input_signs: u64
+    priv output_signs: u64
+    /// 0 for none.
+    priv mask: u64
+}
+
+/// Bytes of `data`.
+pub fn Tensor.bytes(t: Tensor) -> u64 {
+    match t.kind {
+        .Packed(f) => t.rows / 16 * (t.inputs / 16) * f.words() * 4,
+        .Half | .Brain => 2 * t.rows * t.inputs,
+        .Full => 4 * t.rows * t.inputs,
+    }
+}
+
+/// What the index says, with every place inside a file of the size it names.
+pub struct Index {
+    pub tensors: Vec<Tensor>
+    pub names: Vec<str>
+    priv places: Map<str, u64>
+    priv sizes: Vec<u64>
+}
+
+const FILES: u64 = 11
+priv const PLACE: u64 = 1 << 40
+
+/// The next word, or nothing at the end.
+priv fn next(text: [u8], mut at: u64) -> [u8] {
+    while at < text.len() && text[at] <= ' ' { at += 1 }
+    let from = at
+    while at < text.len() && text[at] > ' ' { at += 1 }
+    text[from..at]
+}
+
+priv fn whole_number(word: [u8]) -> u64 fails { Unusable } {
+    if word.len() == 0 || word.len() > 18 { fail Unusable { what: "index: a number is missing" } }
+    let n: u64 = 0
+    for c in word {
+        if c < '0' || c > '9' { fail Unusable { what: "index: a number is wrong" } }
+        n = 10 * n + (c - '0').to_u64()
+    }
+    n
+}
+
+pub fn Index.parse(text: str) -> Index fails { Unusable } {
+    let b: [u8] = text
+    let at: u64 = 0
+    if !std.slice.eq(next(b, mut at), "nano1") { fail Unusable { what: "index: it does not start with nano1" } }
+    let count = whole_number(next(b, mut at))?
+    let sizes = [whole_number(next(b, mut at))? for _ in 0..FILES]
+    let out = Index { tensors: [], names: [], places: Map.new(), sizes }
+    for _ in 0..count {
+        let word = next(b, mut at)
+        if word.len() == 0 { fail Unusable { what: "index: fewer than $count tensors" } }
+        let name = std.text.from_utf8_slice(word) catch { std.Malformed { .. } => fail Unusable { what: "index: a name is not text" } }
+        if out.places.contains(name) { fail Unusable { what: "index: $name twice" } }
+        let t = tensor(out.sizes, name, b, mut at)?
+        out.places.insert(name.clone(), out.tensors.len())
+        out.names.push(name)
+        out.tensors.push(t)
+    }
+    if next(b, mut at).len() != 0 { fail Unusable { what: "index: more than $count tensors" } }
+    out
+}
+
+/// A run of bytes that starts at a multiple of `align` and lies within its file.
+priv fn inside(sizes: Vec<u64>, place: u64, bytes: u64, align: u64) -> bool {
+    let file = place / PLACE
+    let at = place % PLACE
+    file < sizes.len() && at % align == 0 && at <= sizes[file] && bytes <= sizes[file] - at
+}
+
+priv fn tensor(sizes: Vec<u64>, name: str, b: [u8], mut at: u64) -> Tensor fails { Unusable } {
+    let kind = next(b, mut at)
+    let rows = whole_number(next(b, mut at))?
+    let inputs = whole_number(next(b, mut at))?
+    if rows == 0 || inputs == 0 || rows > 262144 || inputs > 16384 { fail Unusable { what: "$name: $rows by $inputs" } }
+    let t = Tensor { kind: .Half, rows, inputs, data: 0, row_scales: 0, input_signs: 0, output_signs: 0, mask: 0 }
+    if std.slice.eq(kind, "P") {
+        let words = whole_number(next(b, mut at))?
+        let .Some(f) = Format.of(words) else { fail Unusable { what: "$name: no format has $words words" } }
+        t.kind = .Packed(f)
+        let unit = std.num.parse_f64_bytes(next(b, mut at)) catch { std.Malformed { .. } => 0.0 }
+        if unit.to_f32().to_bits() != UNITS[f.code] { fail Unusable { what: "$name: not the unit of ${f.name()}" } }
+        if rows % 128 != 0 || inputs % 128 != 0 { fail Unusable { what: "$name: $rows by $inputs" } }
+        t.data = whole_number(next(b, mut at))?
+        t.row_scales = whole_number(next(b, mut at))?
+        t.input_signs = whole_number(next(b, mut at))?
+        t.output_signs = whole_number(next(b, mut at))?
+        t.mask = whole_number(next(b, mut at))?
+        // The signs of the published files start at any multiple of two bytes.
+        let right = inside(sizes, t.data, t.bytes(), 4) && inside(sizes, t.row_scales, 4 * rows, 4)
+            && inside(sizes, t.input_signs, inputs / 8, 1) && inside(sizes, t.output_signs, rows / 8, 1)
+            && (t.mask == 0 || inside(sizes, t.mask, rows, 1))
+        if !right { fail Unusable { what: "$name: outside its file" } }
+        return t
+    }
+    t.kind = if std.slice.eq(kind, "F16") { .Half } else if std.slice.eq(kind, "BF16") { .Brain } else if std.slice.eq(kind, "F32") { .Full } else {
+        fail Unusable { what: "$name: unknown type" }
+    }
+    t.data = whole_number(next(b, mut at))?
+    if !inside(sizes, t.data, t.bytes(), if t.kind is .Full { 4 } else { 2 }) { fail Unusable { what: "$name: outside its file" } }
+    t
+}
+
+/// The number of a tensor. Matrices are named by it everywhere else.
+pub fn Index.find(x: Index, name: str) -> u64 fails { Unusable } {
+    x.places.index_of_str_opt(name) ?? fail Unusable { what: "$name: missing" }
+}
+
+/// The packed formats of a model with the number of matrices of each.
+pub fn Index.formats(x: Index) -> Vec<(Format, u64)> {
+    let out: Vec<(Format, u64)> = []
+    for code in 0..UNITS.len() {
+        let f = Format { code }
+        let n: u64 = 0
+        for t in x.tensors { if t.kind == Kind.Packed(f) { n += 1 } }
+        if n > 0 { out.push((f, n)) }
+    }
+    out
+}
+
+/// The index with its files. Close it, or the maps stay.
+pub linear struct Weights {
+    pub index: Index
+    priv files: Vec<std.ReadMap>
+}
+
+priv fn file_name(i: u64) -> str { if i < 10 { "model-0000$i-of-00010.safetensors" } else { "model-000$i-of-00010.safetensors" } }
+
+/// Maps the files `model-0000N-of-00010.safetensors` in `root` that the index gives a size.
+pub fn Weights.open(move index: Index, root: str) -> Weights needs { std.sys.Fs } fails { Unusable } {
+    let files = Vec.new_linear<std.ReadMap>()
+    let wrong = ""
+    for i in 0..index.sizes.len() {
+        if index.sizes[i] == 0 || !wrong.is_empty() {
+            files.push_linear(std.ReadMap.empty())
+            continue
+        }
+        let name = file_name(i)
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(std.path.join(root, name))) catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+        if map.len() != index.sizes[i] { wrong = "$name: missing, or not ${index.sizes[i]} bytes" }
+        files.push_linear(move map)
+    }
+    let w = Weights { index: move index, files: move files }
+    if !wrong.is_empty() {
+        w.close()
+        fail Unusable { what: wrong }
+    }
+    w
+}
+
+/// The same with the bytes of the files in memory.
+pub fn Weights.hold(move index: Index, contents: Vec<Vec<u8>>) -> Weights fails { Unusable } {
+    if contents.len() != index.sizes.len() { fail Unusable { what: "the index has ${index.sizes.len()} files" } }
+    for i in 0..contents.len() { if contents[i].len() != index.sizes[i] { fail Unusable { what: "file $i: not ${index.sizes[i]} bytes" } } }
+    let files = Vec.new_linear<std.ReadMap>()
+    for c in contents { files.push_linear(std.ReadMap.from_vec(c)) }
+    Weights { index: move index, files: move files }
+}
+
+pub fn Weights.close(move w: Weights) {
+    let Weights { index: _, files } = move w
+    // Unmapping a read-only file loses nothing, whatever it answers.
+    files.drain_with { move m => { let _ = try std.ReadMap.close(move m) } }
+}
+
+priv fn Weights.at(w: Weights, place: u64, bytes: u64) -> [u8] {
+    w.files[place / PLACE].view_of()[(place % PLACE)..(place % PLACE + bytes)]
+}
+
+/// The bytes of a tensor as the file has them. For a packed one the stream, input-major.
+pub fn Weights.data(w: Weights, matrix: u64) -> [u8] {
+    let t = w.index.tensors[matrix]
+    w.at(t.data, t.bytes())
+}
+
+/// FP32 for each row of a packed tensor.
+pub fn Weights.row_scales(w: Weights, matrix: u64) -> [u8] {
+    let t = w.index.tensors[matrix]
+    w.at(t.row_scales, 4 * t.rows)
+}
+
+/// A bit for each input. The start is not aligned.
+pub fn Weights.input_signs(w: Weights, matrix: u64) -> [u8] {
+    let t = w.index.tensors[matrix]
+    w.at(t.input_signs, t.inputs / 8)
+}
+
+pub fn Weights.output_signs(w: Weights, matrix: u64) -> [u8] {
+    let t = w.index.tensors[matrix]
+    w.at(t.output_signs, t.rows / 8)
+}
+
+/// A byte for each row, or nothing if the tensor has no mask.
+pub fn Weights.mask(w: Weights, matrix: u64) -> [u8] {
+    let t = w.index.tensors[matrix]
+    w.at(t.mask, if t.mask == 0 { 0 } else { t.rows })
+}
+
+/// `n` numbers of a tensor that is not packed, as FP32.
+pub fn Weights.numbers(w: Weights, tensor: u64, from: u64, n: u64) -> Vec<f32> {
+    let b = w.data(tensor)
+    match w.index.tensors[tensor].kind {
+        .Half => [std.f16.from_bits(std.bytes.load_u16_le(b, 2 * i)).to_f32() for i in from..(from + n)],
+        .Brain => [std.f32.from_bits(std.bytes.load_u16_le(b, 2 * i).to_u32() << 16) for i in from..(from + n)],
+        .Full => [std.f32.from_bits(std.bytes.load_u32_le(b, 4 * i)) for i in from..(from + n)],
+        .Packed(_) => [],
+    }
+}
+
+/// An FP16 matrix times a vector.
+pub fn Weights.times(w: Weights, matrix: u64, x: [f32]) -> Vec<f32> {
+    let b = w.data(matrix)
+    let row = 2 * x.len()
+    [dot_half(b[(r * row)..((r + 1) * row)], x) for r in 0..w.index.tensors[matrix].rows]
+}

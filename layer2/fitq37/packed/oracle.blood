@@ -1,0 +1,237 @@
+/// Pure-math CPU reference oracle for all six `fitq37` kernels.
+///
+/// Written directly from the mathematical specification (packed 2-bit affine and
+/// FITQ 2.0 `fitq_core.h` / `fitq_cpu.cpp`), completely independent of sm_37 registers,
+/// opcodes, subnormal scaling tricks, or instruction lowering.
+namespace fitq37
+
+/// CPU oracle for `packed2_affine`: 4 packed 2-bit unsigned codes per byte.
+pub fn oracle_packed2_affine(q: [u8], scale: f32, zero_point: f32, bias: f32) -> Vec<f32> fails { Error } {
+    if !scale.is_finite() || !zero_point.is_finite() || !bias.is_finite() {
+        fail .ValidationFailed("non-finite scalar parameter")
+    }
+    let out: Vec<f32> = Vec.with_capacity(q.len() * 4)
+    for b in q {
+        for k in 0u8..4 {
+            let code = ((b >> (2 * k)) & 3).to_f32()
+            let diff = code - zero_point
+            out.push(std.f32.fma(diff, scale, bias))
+        }
+    }
+    out
+}
+
+/// CPU oracle for `packed2_dot4`: scale * sum_{k=0..3} (f32(q_k) - zp) * x_k.
+pub fn oracle_packed2_dot4(q: [u8], x: [f32], scale: f32, zero_point: f32) -> Vec<f32> fails { Error } {
+    if !scale.is_finite() || !zero_point.is_finite() {
+        fail .ValidationFailed("non-finite scalar parameter")
+    }
+    if x.len() != q.len() * 4 {
+        fail .ValidationFailed("x length must equal 4 * q.len()")
+    }
+    let out: Vec<f32> = Vec.with_capacity(q.len())
+    for i in 0..q.len() {
+        let b = q[i]
+        let acc: f32 = 0.0
+        for k in 0u64..4 {
+            let xv = x[4 * i + k]
+            if !xv.is_finite() { fail .ValidationFailed("non-finite x input") }
+            let code = ((b >> (2 * k).to_u8()) & 3).to_f32()
+            let w = code - zero_point
+            acc = std.f32.fma(w, xv, acc)
+        }
+        out.push(acc * scale)
+    }
+    out
+}
+
+/// Wrapping 32-bit unsigned multiplication via u64 mask (matches C uint32_t *).
+priv fn mul_u32_wrap(a: u32, b: u32) -> u32 {
+    ((a.to_u64() * b.to_u64()) & 0xffffffff).to_u32()
+}
+
+/// Wrapping 32-bit unsigned addition via u64 mask.
+priv fn add_u32_wrap(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 0xffffffff).to_u32()
+}
+
+/// Exact FITQ 2.0 `fitq_core.h::state` for Step=8, Window=32 (`fq2` and `fq4`).
+pub fn fitq_step8_state(w: [u32; 5], t: u64) -> u32 {
+    let end = (t + 1) * 8
+    let word = (end + 31) / 32
+    let right = (word * 32 - end).to_u32()
+    if right == 0 {
+        w[word]
+    } else {
+        (w[word - 1] << (32 - right)) | (w[word] >> right)
+    }
+}
+
+/// Exact FITQ 2.0 `fitq_core.h::levels` for Nibbles=3 (`fq2` if `!is_fq4`, `fq4` if `is_fq4`).
+/// Returns 4 unsigned weight levels packed into the 4 bytes of a u32.
+pub fn fitq_step8_levels(s: u32, t: u64, is_fq4: bool, fine_words: [u32; 4]) -> u32 {
+    let phase = t & 3
+    let a = mul_u32_wrap(s, FITQ_K0[phase])
+    let b = mul_u32_wrap(s, FITQ_K1[phase])
+    let low_a = a & 0x0f0f0f0f
+    let low_a_hi = (a >> 4) & 0x0f0f0f0f
+    let low_b = b & 0x0f0f0f0f
+    let c = add_u32_wrap(add_u32_wrap(low_a, low_a_hi), low_b)
+    if !is_fq4 {
+        return c
+    }
+    let fine = (fine_words[t / 4] >> (2 * (t % 4)).to_u32()) & 0x03030303
+    add_u32_wrap(c, fine << 2)
+}
+
+/// Decode one 16x16 FITQ 2.0 tile (group `g` in 0..3 -> 4 rows x 16 inputs of u8 levels).
+/// Matches `fitq_cpu.cpp::decode_v4<fq2|fq4>` exactly.
+pub fn fitq_decode_group(tile: [u32], g: u64, is_fq4: bool) -> [u8; 64] {
+    let prev_g = (g + 3) & 3
+    let w: [u32; 5] = [
+        tile[prev_g * 4 + 3],
+        tile[g * 4 + 0],
+        tile[g * 4 + 1],
+        tile[g * 4 + 2],
+        tile[g * 4 + 3],
+    ]
+    let f: [u32; 4] = if is_fq4 {
+        [tile[16 + g * 4 + 0], tile[16 + g * 4 + 1], tile[16 + g * 4 + 2], tile[16 + g * 4 + 3]]
+    } else {
+        [0, 0, 0, 0]
+    }
+    let out: [u8; 64] = [0; 64]
+    for r in 0u64..4 {
+        for q in 0u64..4 {
+            let t = r * 4 + q
+            let s = fitq_step8_state(w, t)
+            let u = fitq_step8_levels(s, t, is_fq4, f)
+            for i in 0u64..4 {
+                out[r * 16 + q * 4 + i] = ((u >> (8 * i).to_u32()) & 0xff).to_u8()
+            }
+        }
+    }
+    out
+}
+
+/// Pure-math CPU reference oracle for `fq2_partial` / `fq4_partial` / `fq2_affine` / `fq4_affine`.
+///
+/// `plain_x`: unscaled rotated activations `f32[k_tiles * 16]` (the kernel reads `plain_x[i] * fitq_scratch_scale(i)`).
+/// `block_sums`: `f32[k_tiles / 8]` block sums at `scratch + n_in` (used only when `affine == true`).
+/// `row_scales`: `f32[rows]` (used only when `affine == true`).
+priv fn oracle_fitq(
+    is_fq4: bool,
+    affine: bool,
+    streams: [u32],
+    plain_x: [f32],
+    block_sums: [f32],
+    row_scales: [f32],
+    rows: u64,
+    k_tiles: u64
+) -> Vec<f32> fails { Error } {
+    if rows == 0 || rows % 128 != 0 {
+        fail .ValidationFailed("rows must be a positive multiple of 128")
+    }
+    let tiles_out = rows / 16
+    let tile_words: u64 = if is_fq4 { 32 } else { 16 }
+    if streams.len() != k_tiles * tiles_out * tile_words {
+        fail .ValidationFailed("streams length mismatch")
+    }
+    if plain_x.len() != k_tiles * 16 {
+        fail .ValidationFailed("plain_x length mismatch")
+    }
+    for v in plain_x {
+        if !v.is_finite() { fail .ValidationFailed("non-finite activation") }
+    }
+    if affine {
+        if k_tiles % 8 != 0 || k_tiles > 256 {
+            fail .ValidationFailed("affine mode requires k_tiles multiple of 8 and <= 256 (n_in <= 4096)")
+        }
+        if block_sums.len() != k_tiles / 8 {
+            fail .ValidationFailed("block_sums length mismatch")
+        }
+        if row_scales.len() != rows {
+            fail .ValidationFailed("row_scales length mismatch")
+        }
+        for v in block_sums {
+            if !v.is_finite() { fail .ValidationFailed("non-finite block sum") }
+        }
+        for v in row_scales {
+            if !v.is_finite() { fail .ValidationFailed("non-finite row scale") }
+        }
+    }
+
+    let acc: Vec<f64> = [0.0 for _ in 0..rows]
+    for k in 0..k_tiles {
+        let x_base = k * 16
+        for tile_idx in 0..tiles_out {
+            let tile_off = (k * tiles_out + tile_idx) * tile_words
+            let tile_slice = streams[tile_off..tile_off + tile_words]
+            for g in 0u64..4 {
+                let levels = fitq_decode_group(tile_slice, g, is_fq4)
+                for r in 0u64..4 {
+                    let row = tile_idx * 16 + g * 4 + r
+                    let sum: f64 = 0.0
+                    for i in 0u64..16 {
+                        sum += plain_x[x_base + i].to_f64() * levels[r * 16 + i].to_f64()
+                    }
+                    acc[row] += sum
+                }
+            }
+        }
+    }
+
+    let out: Vec<f32> = Vec.with_capacity(rows)
+    if !affine {
+        for r in 0..rows {
+            out.push(acc[r].to_f32())
+        }
+        return out
+    }
+
+    let total_sum: f64 = 0.0
+    for s in block_sums {
+        total_sum += s.to_f64()
+    }
+    let half_c2: f64 = if is_fq4 { 28.5 } else { 22.5 }
+    let centre: f32 = (total_sum * half_c2).to_f32()
+    let unit = f32.from_bits(if is_fq4 { FQ4_UNIT_BITS } else { FQ2_UNIT_BITS })
+    for r in 0..rows {
+        let diff = acc[r].to_f32() - centre
+        let s_unit = row_scales[r] * unit
+        out.push(diff * s_unit)
+    }
+    out
+}
+
+/// Deterministic xorshift64* PRNG for reproducible offline vectors (no external deps).
+pub fn next_rand(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    state = x
+    // Wrapping multiply via split 32-bit halves is unnecessary with standard u64? Wait: Blood traps on overflow!
+    // Use bit-mix that never overflows u64!
+    let lo = x & 0xffffffff
+    let hi = x >> 32
+    let m0 = (lo * 0x2545f491) & 0xffffffff
+    let m1 = (hi * 0x4f6cdd1d + (lo * 0x4f6cdd1d >> 32)) & 0xffffffff
+    (m1 << 32) | m0
+}
+
+/// Convert a random u64 into a clean finite f32 in [-1.5, +1.5] with 1/16 increments (exact binary floats).
+pub fn rand_f32(v: u64) -> f32 {
+    let step = (v & 63).to_i32() - 32
+    step.to_f32() * 0.0625
+}
+
+/// Scale plain rotated activations into FITQ 2.0 v3/v4 subnormal-byte scratch layout.
+pub fn scale_scratch(plain_x: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(plain_x.len())
+    for i in 0..plain_x.len() {
+        let sc = f32.from_bits(SCRATCH_SCALE_BITS[i % 4])
+        out.push(plain_x[i] * sc)
+    }
+    out
+}

@@ -1,0 +1,189 @@
+Independent cache review, offline, 2026-12-28
+The older planner silently recompiled a projection after its stored kernel was changed.
+The same experiment failed for the decoder arithmetic cache. Both now locate each entry by a separate slot.
+A slot check precedes the seal and any writes. The integrated release tests the five decoder operations.
+The previous timings in check.log predate the change. No new timing or device claim.
+
+SHA-256 of reviewed files relative to layer2
+d3b4f114d1bea0ac6f9c4f877f3d0da241361d773b0207cf0fa3ed215db06ee7  engine/check.sh
+f3ab7cc018955b123429b628cbd13ca3339b2681015c29c5fca562f5c690e219  engine/arithmetic/math.blood
+89aad4e622db353e40ab4d7906400381c376e429a71bc5f3c0cba698f88b6347  engine/execute/flight_tests.blood
+63d82e8493559fdc607506cb85fba6a3b693ecb2258a9f3b999da78e99865490  engine/execute/run.blood
+6154cd42aa7153278a8fce1144bd31ffe69deea142e2dc852548320c54577118  engine/check-execute/check.py
+f5479b2c625020a83f578202252b1e68eee64e73aedb42d5cf176209a30ace82  engine/check-execute/check.sh
+6eeb9997204bfb93822c0c53c8a835cf0b4726d589e35260b10ea996f0ea8d37  fitq37/launch/planner/codes.blood
+1806ed73e2e4e7ab3261a775a44a3dd2a65d5ffa5bac8d9f0a6ea3f7af34e592  fitq37/launch/planner/codes_tests.blood
+a667d4f5ee36b3255f4b2876325359ab5e39542f3e2ede71aa90fc236a70c05c  fitq37/launch/planner/main.blood
+649cdf11caf12829758958f2ae76dec3bb25d0aee60b7897334b72423da4c204  engine/check-decode/host.py
+793a3e410989e32afc7f80653af372102ea87f18a75297724a93af71fb2b9aad  engine/check-decode/order.py
+8b63aa0180619cca9e3a8e69bc119b9716519b50188cb3e22528afd86632e914  engine/check-decode/published.py
+88e5acb7d5ed5e6e1f62c05bb0bf6e221273a5b839500cfed5f683f0aead0050  engine/check-decode/reference.py
+f7a008b0ab0d90ee920b6ef7ee8df4b0630bf8d551cd2ecc9910e19c342b2795  engine/check-decode/k80_engine.cc
+fbc563ce6f6ab77f34df40b728d70f1a49c6f40ecf3b9e3b83170d415a7a0193  engine/check-decode/hostmath/functions.blood
+ccb9d3aa6ca7f92432214415bfd115f5106d39eba41c3175feae0cb397ff3878  engine/check-decode/hostmath/package.blood
+
+Release tests in engine/check-execute/check.sh --release
+blood check: ok, blood lint: nothing new in execute and planner
+tests (release): 27 of 27 passed
+PASSED
+
+Fault injection in engine/check-execute/check.sh --mutants
+Each line records how many tests detected one intentionally altered implementation.
+blood check: ok, blood lint: nothing new in execute and planner
+no patience: 1 failed, first: no patience, no calls
+sizes cut to 32 bits: 1 failed, first: sizes, formats and numbers are refused before any call
+number 0: 1 failed, first: sizes, formats and numbers are refused before any call
+last number: 1 failed, first: sizes, formats and numbers are refused before any call
+nothing read back: 1 failed, first: a write that did not arrive
+one number for both fences: 13 failed, first: a launch may end at any moment
+waits for the first number twice: 13 failed, first: a launch may end at any moment
+old fence: 1 failed, first: a fence that came too early
+fence before kernel: 1 failed, first: a launch may end at any moment
+kernel still busy: 3 failed, first: a launch may end at any moment
+one patience for both waits: 1 failed, first: each wait has the whole patience
+foreign number: 1 failed, first: a launch that went wrong
+given up: 2 failed, first: a launch that went wrong
+no scratch check: 3 failed, first: a launch that went wrong
+sums not checked: 2 failed, first: a launch that went wrong
+no health after the first: 5 failed, first: a fence that came too early
+one health question at the end: 4 failed, first: a launch that went wrong
+health not waited for: 14 failed, first: a launch may end at any moment
+health not waited for in healthy: 1 failed, first: launch and healthy wait like a flight
+begins twice: 1 failed, first: pieces out of order make no call
+polls before it begins: 1 failed, first: pieces out of order make no call
+gives y too early: 1 failed, first: pieces out of order make no call
+looks again when it is over: 1 failed, first: pieces out of order make no call
+goes on after a trouble: 1 failed, first: after a trouble a flight only repeats it
+the wrong stage is damaged: 1 failed, first: a program that changed ends the run before any call
+fault passes for clean: 2 failed, first: a launch that went wrong
+hole in the output: 2 failed, first: a launch that went wrong
+not a number: 1 failed, first: a launch that went wrong
+overrun: 1 failed, first: a launch that went wrong
+nothing behind y: 3 failed, first: a launch that went wrong
+guard past the buffer: 2 failed, first: the largest shape
+other fence: 14 failed, first: a fence that came too early
+other code: 14 failed, first: a fence that came too early
+other descriptor: 15 failed, first: a descriptor that is not of this launch
+code without its tail: 15 failed, first: a fence that came too early
+half a page: 1 failed, first: every slot has whole pages of its own in the right place
+no buffer: 1 failed, first: every slot has whole pages of its own in the right place
+misaligned: 1 failed, first: every slot has whole pages of its own in the right place
+kernel's addresses: 1 failed, first: every slot has whole pages of its own in the right place
+stack anywhere: 2 failed, first: every slot has whole pages of its own in the right place
+output on the card: 2 failed, first: every slot has whole pages of its own in the right place
+same handle: 1 failed, first: no two slots share a page or a buffer
+same name: 1 failed, first: no two slots share a page or a buffer
+same window: 1 failed, first: no two slots share a page or a buffer
+same page: 2 failed, first: no two slots share a page or a buffer
+half a mask: 1 failed, first: every slot has whole pages of its own in the right place
+old data stays in the cache: 1 failed, first: a descriptor that is not of this launch
+smaller stack: 20 failed, first: a descriptor that is not of this launch
+decoder may leave nothing out: 1 failed, first: the decoder's launches need two arrays and may leave out three
+decoder's arrays on the card: 1 failed, first: the decoder's launches need two arrays and may leave out three
+a changed program passes: 2 failed, first: a program that changed ends the run before any call
+a changed program is resealed: 2 failed, first: a program that changed ends the run before any call
+seal without the kernel: 1 failed, first: a program that is not what the compiler gave is refused for good
+seal without the registers: 1 failed, first: a program that is not what the compiler gave is refused for good
+seal without the code: 2 failed, first: a program that changed ends the run before any call
+a changed kernel goes unnoticed: 2 failed, first: a program that changed ends the run before any call
+a lost slot compiles again: 1 failed, first: a program that is not what the compiler gave is refused for good
+compiles every time: 1 failed, first: a kept program is not compiled again
+the projection's program twice: 21 failed, first: a descriptor that is not of this launch
+the input's program twice: 21 failed, first: a descriptor that is not of this launch
+code without room for the tail: 1 failed, first: both refuse the same requests, and wrong sizes compile nothing
+mutants: all 61 noticed
+PASSED
+
+Compatibility check against the prior implementation, using private copies
+Old source SHA-256 for execute/run.blood and planner/main.blood
+f171588d783aeda4c03be3145d6e305659aae59f68b357af443cb3b61491ed15
+65c39f515063437e54cca7952cf228770bf786d6c242d7cbb0dfe2aa2a42bed1
+First set uses seed 37 and the rebuilt old planner. Second uses seed 208 and the installed planner before this change.
+The same run outcomes, calls with their data, and sleeps were required for 1,347 executor scenarios.
+99eb88e6a9ba55d081902e42edd71f80b5247c23d83b0a74ba7b3fe668a402d1  old
+b5863e840b13c0eae787cf252ee9da53467855ed984669a85e5284dce4575bce  verified
+3611d23b0f7feb56181d17487d34a6abf8f411842bce5df16031267b2a9cd92f  fitq37-plan
+planner binaries: 1897 plans and 503 refusals (5 different texts) are the same, sha256 of all plans a242ef3326286886d6e55d0ddbfc662672f400ea42a07e39448f9733294d5b74
+planner binaries: 1927 plans and 473 refusals (5 different texts) are the same, sha256 of all plans b4bb308bc8cd7deb4b5e640193a757414bf42f8625fb6e796a5676ea9e843b2d
+query-v2 test scope=reaching
+before.same calls for every sick EXEC, pace and patience (depth 0, Direct) native
+  pass cases=1
+()
+
+before/same_tests.blood:16: sick: 660 runs, 34594 calls and sleeps, 19 different ends
+
+before.same calls when all goes well (depth 0, Direct) native
+  pass cases=1
+()
+
+before/same_tests.blood:16: well: 54 runs, 4086 calls and sleeps, 2 different ends
+
+before.same calls when any one call goes wrong (depth 0, Direct) native
+  pass cases=1
+()
+
+before/same_tests.blood:16: fault: 450 runs, 24740 calls and sleeps, 135 different ends
+
+before.same refusals (depth 0, Direct) native
+  pass cases=1
+()
+
+before/same_tests.blood:16: refusals: 183 runs, 2637 calls and sleeps, 94 different ends
+
+before.the same mappings again (depth 0, Direct) native
+  pass cases=1
+()
+
+ok listed=0 picked=5 executed=5 passed=5 failed=0 skipped=0 refused=0
+
+fitq37/check-disassembly.sh
+ok: check
+ok: 0 lint findings
+ok listed=0 picked=6 executed=6 passed=6 failed=0 skipped=0 refused=0
+ok: built fitq37.main -> ./emit
+ok: check
+ok: built fitq37.main -> ./emit
+ok: built planner.main -> ./plan
+packed: nvdisasm matches 6 kernels, 1505 instructions and all control fields
+projection: nvdisasm matches 10 kernels, 4942 instructions and all control fields
+packed: cuobjdump matches 6 kernels, 1505 instructions and all control fields
+projection: cuobjdump matches 10 kernels, 4942 instructions and all control fields
+fq1p5 d0: 128 rows, relative L2 4.8804456e-07, displaced rows rejected
+fq1p5 d1: 128 rows, relative L2 4.1121465e-07, displaced rows rejected
+fq1p75 d0: 128 rows, relative L2 6.3354386e-07, displaced rows rejected
+fq1p75 d1: 256 rows, relative L2 5.6337394e-07, displaced rows rejected
+fq2 d0: 128 rows, relative L2 4.1519219e-07, displaced rows rejected
+fq2 d1: 128 rows, relative L2 5.7087129e-07, displaced rows rejected
+fq2p5 d0: 128 rows, relative L2 1.069157e-06, displaced rows rejected
+fq2p5 d1: 128 rows, relative L2 1.1997822e-06, displaced rows rejected
+planner: 81 invalid shapes, spans, masks, formats and lengths refused before output
+fq4 d0: 128 rows, relative L2 7.3354694e-07, displaced rows rejected
+fq4 d1: 128 rows, relative L2 7.6208391e-07, displaced rows rejected
+fq4p5 d0: 128 rows, relative L2 4.5330914e-07, displaced rows rejected
+fq4p5 d1: 128 rows, relative L2 4.4844282e-07, displaced rows rejected
+fq5 d0: 128 rows, relative L2 7.081289e-07, displaced rows rejected
+fq5 d1: 128 rows, relative L2 7.4120337e-07, displaced rows rejected
+fq5p5 d0: 128 rows, relative L2 6.4536932e-07, displaced rows rejected
+fq5p5 d1: 128 rows, relative L2 5.5670829e-07, displaced rows rejected
+fq6 d0: 128 rows, relative L2 5.2607952e-07, displaced rows rejected
+fq6 d1: 128 rows, relative L2 4.7469174e-07, displaced rows rejected
+native launch pairs: 18 bank and descriptor pairs agree bitwise with direct launches
+native launch pairs: unequal input and output grids verified for all nine formats
+packed2_affine: 512 FP32 outputs match scalar reference bitwise
+packed2_dot4: 128 FP32 outputs match scalar reference bitwise
+fq2_partial: 640 FP32 outputs match scalar reference bitwise
+fq2_affine: 512 FP32 outputs match scalar reference bitwise
+fq4_partial: 640 FP32 outputs match scalar reference bitwise
+fq4_affine: 512 FP32 outputs match scalar reference bitwise
+lm_head: 131072 x 3072 FQ6 per die, 301989888-byte sparse stream, one byte short refused
+lm_head: all 24 input blocks and projection block 1023 of 1024 match Blood scalar results bitwise
+fitq37: OK
+fitq37-packed: OK
+fitq37-plan: OK
+
+e0c4ecc8cb9e67f271d77cadfca7e041da830df01d615f0d1771a9198dab2a04  fitq37
+f790bbefdfb7c2d574d2a6591dc431219892f58e29187c5fef50bb6e0b58b3ce  fitq37-packed
+b5863e840b13c0eae787cf252ee9da53467855ed984669a85e5284dce4575bce  fitq37-plan
+d69e05f92a48e4ade1376504d29bcb96ed1c308b577a4b018214fb02b7b8f2d5  old-cubin
+d69e05f92a48e4ade1376504d29bcb96ed1c308b577a4b018214fb02b7b8f2d5  new-cubin
+All ten code sections and the combined cubin are byte-identical.

@@ -1,0 +1,842 @@
+namespace resident
+
+// The memory of one die, for as long as its file is open: weights that stay between launches, and whatever a launch writes.
+//
+// A bank owns memory and addresses. The file, the channel and every launch are the caller's. check-resident/README.md says who
+// has to do what, and in which order.
+//
+//   1. Weights that come in parts have no address before `commit` has read all of them back. A load that was interrupted has
+//      nothing that a launch could be pointed at.
+//   2. Nothing is taken away before `close`, and nothing then either while the kernel knows of work for any of it.
+//   3. An address is used once, and at least 128 KiB behind each buffer stay empty. So no two mappings can overlap, and a map or
+//      unmap that said yes and did nothing leaves an address that leads nowhere. Session has the same rule, in a file of its own.
+//   4. What counts, for the budget, the bounds and the next address, is the size that the kernel answered.
+//   5. A pooled weight is a run of whole pages in a block that it shares with others of its role and size. What the caller gets
+//      names the kernel's buffer, but address and length are the weight's own, and the bank takes it back only exactly like that.
+//      A block holds one role, so the weights of one launch are always in different buffers.
+//   6. Too much memory of the card is refused here, before the kernel hears of it. nouveau would not refuse: it moves other buffers
+//      out. So nothing here says that a buffer is on the card now, only that it was asked for there and that there was room.
+//   7. The CPU writes and reads only `System` and `Visible`. Whatever it writes comes back once before a launch may read it.
+//   8. The CPU reaches a buffer on the card as a whole or not at all, however small the parts are. So one that is too large for the
+//      card's aperture is refused as well, by the size that the kernel answered.
+//   9. After `start_copies` we map nothing of the card for the CPU, and 8 has no say. The card's copy engine takes everything there and
+//      back, through one buffer in `System` and at most a chunk in one job. A job is alone on the channel. It counts when the kernel is
+//      idle, the engine's own number is there, and no piece of the answer is still what stood there before: nouveau only logs a copy
+//      that the engine refuses. After any doubt about a job that was sent, the memory stays.
+
+/// The most that goes through the host at once. A call into the kernel has 30 seconds (drm_ffi.CALL_LIMIT_MS), and reading
+/// memory on the card through its window can be very slow. This much still arrives in time at 35 KB/s. A copy job stores twice as much
+/// in one call, but never on the card.
+pub const CHUNK: u64 = 0x100000
+
+/// The buffer that copies go through. Its first page has the commands, and the engine puts its number at the end of that. The answer
+/// comes behind it, and what goes to the card starts on the next page after the answer.
+const STAGE: u64 = BACK_AT + 2 * CHUNK
+const NUMBER_AT: u64 = 0xff0
+const BACK_AT: u64 = 0x1000
+/// An answer is looked at in pieces of so many bytes. None is by chance what stood there before.
+const PIECE: u64 = 16
+
+/// The planner takes nothing below 4 GiB.
+const FIRST_AT: u64 = 0x100000000
+/// What code and stacks have to start on, and the card's large pages.
+const STEP: u64 = 0x20000
+
+/// The weights that one launch reads: streams, row scales, input signs, output signs and mask, the first slots of `execute.run`.
+pub const ROLES: u64 = 5
+/// The most that is taken at once for weights that may still come. A weight that is larger has a buffer of its own.
+pub const BLOCK: u64 = 0x1000000
+/// The same on the card, where the kernel rounds a block up to 128 KiB. In this much, any size below 1 MiB ends on such a page.
+const VIDEO_BLOCK: u64 = 0x2000000
+/// What of the aperture is not for us. The driver has 2 MiB there for channels (nvkm_fifo_oneinit) and 64 KiB for fences
+/// (nv84_fence_create), and gives up neither. The rest is in case it has more.
+const DRIVER_APERTURE: u64 = 0x1000000
+
+/// Bytes of each memory, in sizes that the kernel answers.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub system: u64
+    /// `Video` and `Visible` together.
+    pub video: u64
+}
+
+priv const NOTHING: Limits = Limits { system: 0, video: 0 }
+
+priv fn Limits.of(l: Limits, place: submission.Place) -> u64 { if place is .System { l.system } else { l.video } }
+
+priv fn Limits.set(mut l: Limits, place: submission.Place, bytes: u64) { if place is .System { l.system = bytes } else { l.video = bytes } }
+
+priv fn Limits.sum(l: Limits) -> u64 { plus(l.system, l.video) }
+
+/// Both stop at the end of what a number can be. The caller says how much, and the kernel does.
+priv fn plus(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }
+
+priv fn minus(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// From `allocate`. Nobody knows what is in it, and the caller may write to it at any time.
+    Volatile
+    /// Some of it is written. A launch must not read it.
+    Loading
+    /// Every byte was read back: the caller's, then zeros to the end of the buffer.
+    Sealed
+    /// Given back.
+    Gone
+}
+
+@derive(Copy, Eq, Show)
+pub enum End {
+    /// A call or a check went wrong. Nothing works any more but `close`, which still gives the memory back.
+    Failed
+    /// The memory stays taken until the process ends, because the card may still use it or nobody knows. Leave the channel and
+    /// the file open too.
+    Kept
+    /// All of it was given back.
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step { Aperture, Allocate, Map, Store, Load, Idle, Unmap, Discard, Class, Push }
+
+/// `Mismatch`, `Busy`, `NotDone`, `NotCopied` and `Kernel` end the bank. The others say no before anything has changed.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No buffer has so many bytes.
+    Size(u64)
+    /// `need` is what the kernel makes of the request.
+    Budget { need: u64, left: u64 }
+    /// No addresses left for so many bytes.
+    NoAddresses(u64)
+    /// The generation has more than 32 bits, or 2^32 buffers were made.
+    NoNames
+    /// No launch reads weights in this place.
+    Role(u64)
+    /// The CPU has no way into `Video`. What it fills is `System` or `Visible`.
+    NoWindow
+    /// The CPU could not reach a buffer of this size on the card. `most` is 0 if the card shows it nothing at all.
+    Aperture { need: u64, most: u64 }
+    /// Weights of this role were announced already, or some have their room.
+    TooLate
+    /// Not a buffer of this bank, or not all of one weight.
+    Foreign
+    WrongState(State)
+    /// More bytes than there is room for.
+    TooLong { bytes: u64, left: u64 }
+    /// The rest of this load is missing.
+    Unfinished { written: u64, total: u64 }
+    /// What was read back is not what was written.
+    Mismatch
+    /// The kernel still had work for a buffer when patience ran out.
+    Busy
+    /// The kernel was done with a copy job, and the copy engine did not say that it was. This is what stood there instead of its number.
+    NotDone(u32)
+    /// The copy engine said that it was done, and a part of the answer never came.
+    NotCopied
+    /// The bank asked for a copy that cannot be.
+    Commands(submission.BadCopy)
+    Kernel(Step, queue.Trouble)
+    Ended(End)
+}
+
+/// Weights that are still coming in.
+@derive(Copy, Eq)
+pub struct Load {
+    priv name: u64
+    priv part: u64
+}
+
+/// A buffer of the kernel.
+priv struct Held {
+    mapping: buffers.Mapping
+    /// Said before the kernel is asked: a mapping that may exist has to be taken away like one that does.
+    mapped: bool
+    gone: bool
+    /// Length of every part, so the place of one says where it is.
+    each: u64
+    /// One for the whole buffer, or the weights in a block. Nothing is ever removed.
+    parts: Vec<Part>
+}
+
+/// What is filled, read back and named as one.
+priv struct Part {
+    state: State
+    /// Bytes that the caller announced, and how many of them came.
+    total: u64
+    written: u64
+    /// Of all that was written, the zeros behind it too.
+    hash: std.crypto.Sha256
+}
+
+/// The weights of one role and one size.
+@derive(Copy)
+priv struct Pool {
+    /// How many the caller has announced.
+    expected: u64
+    /// How many there has been room for, in all blocks.
+    made: u64
+    /// The block that is being filled, and how many more fit into it. Those before it are full.
+    block: u64
+    free: u64
+    /// How many blocks right behind it `admit` has taken as well. They are empty.
+    more: u64
+}
+
+/// How memory of the card is filled and read without mapping it for the CPU.
+@derive(Copy)
+priv struct Copier {
+    stage: buffers.Mapping
+    /// Of the last job. The next has another one, and none has 0.
+    number: u32
+}
+
+pub struct Bank {
+    /// How often to ask whether the kernel is done before giving up, with a `sleep` in between. With real calls this is twelve
+    /// seconds. The kernel gives a job ten. The copy engine's number is waited for as long.
+    pub patience: u64
+    priv driver: queue.Nouveau
+    priv limits: Limits
+    /// For both memories together.
+    priv budget: u64
+    priv generation: u64
+    priv used: Limits
+    /// The first address that nobody has used. It only goes up.
+    priv next: u64
+    /// In the order of their names, the first is 1. Nothing is ever removed.
+    priv held: Vec<Held>
+    /// By role and size in bytes.
+    priv pools: Map<(u64, u64), Pool>
+    /// Where the pools of each role are.
+    priv homes: [submission.Place; 5]
+    /// The room of announced weights is theirs.
+    priv admitted: bool
+    /// The most that one buffer in `Visible` may have. The kernel is asked once, when somebody wants the first.
+    priv aperture: Option<u64>
+    /// Only if somebody asked for copies.
+    priv copier: Option<Copier>
+    priv ended: Option<End>
+}
+
+/// `d` has its address space and channel already. `budget` is in bytes, for both places together. `generation` has to differ from
+/// that of every session and bank that shares a `submission.Host`, so take it from `Host.attach`.
+pub fn Bank.new(d: queue.Nouveau, budget: u64, generation: u64) -> Bank {
+    Bank { budget, ..Bank.with_limits(d, Limits { system: budget, video: budget }, generation) }
+}
+
+/// The same with a limit for each memory, so that neither takes what the other could have had.
+pub fn Bank.with_limits(d: queue.Nouveau, limits: Limits, generation: u64) -> Bank {
+    Bank {
+        patience: 120000, driver: d, limits, budget: limits.sum(), generation, used: NOTHING, next: FIRST_AT, held: [], pools: Map.new()
+        homes: [.System; 5], admitted: false, aperture: .None, copier: .None, ended: .None
+    }
+}
+
+/// From now on the card's copy engine fills `Visible` and reads it back, in place of the CPU. That is for a card whose memory the CPU
+/// cannot map, or not in one piece: the bank then maps none of it and does not ask for its aperture. (nouveau still has a small buffer
+/// there that it maps for itself, see nv84_fence.c.) Everything passes through one buffer of 2,101,248 bytes in `System`, which counts
+/// like any other.
+///
+/// Call it before the first buffer, before `admit` and before anything is pushed: the buffer for copies has to know of all work on the
+/// channel. If the channel has no copy engine, the bank has ended and no copy was ever sent. It never goes back to the CPU by itself.
+pub fn Bank.start_copies(mut b: Bank) needs { queue.Kernel } fails { Error } {
+    b.live()?
+    if !b.held.is_empty() || b.admitted { fail .TooLate }
+    let i = b.take(STAGE, .System, NOTHING)?
+    b.driver.start_copies() catch { why => fail b.trouble(.Class, why) }
+    b.copier = .Some(Copier { stage: b.held[i].mapping, number: 0 })
+}
+
+/// What the kernel gave and has not got back. 0 after a `close` that succeeded. A buffer that was refused for its real size is
+/// not in it, even if the kernel would not take it back.
+pub fn Bank.used(b: Bank) -> u64 { b.used.sum() }
+
+/// How much `allocate` could still take there. After `admit` that is without the room of weights that are still to come.
+pub fn Bank.left(b: Bank, place: submission.Place) -> u64 { b.room(place, b.kept()) }
+
+/// Memory at an address of its own, a multiple of 128 KiB. Its real size is `buffer.bytes`. On the card that is a multiple of 128 KiB
+/// as well.
+pub fn Bank.allocate(mut b: Bank, bytes: u64, place: submission.Place) -> buffers.Mapping needs { queue.Kernel } fails { Error } {
+    let i = b.take(bytes, place, b.kept())?
+    let _ = b.part(i, .Volatile, 0)
+    b.held[i].mapping
+}
+
+/// All of it at once, from the first byte on. After that the buffer is sealed, and no other upload may change it.
+pub fn Bank.upload(mut b: Bank, dest: buffers.Mapping, bytes: [u8]) needs { queue.Kernel } fails { Error } {
+    b.live()?
+    let (i, j) = b.find(dest)?
+    b.expect(i, j, .Volatile)?
+    if dest.buffer.place is .Video { fail .NoWindow }
+    if bytes.len() == 0 { fail .Size(0) }
+    if bytes.len() > dest.buffer.bytes { fail .TooLong { bytes: bytes.len(), left: dest.buffer.bytes } }
+    // Its address is known, so a launch that is still under way may be reading here.
+    b.quiet(dest.buffer)?
+    b.held[i].parts[j].state = .Loading
+    b.held[i].parts[j].total = bytes.len()
+    b.send(i, j, bytes)?
+    b.seal(i, j)?
+}
+
+/// Puts these bytes at the byte `from` of a buffer from `allocate` and reads them back. The rest of it stays as it is, and it can
+/// be written again and again. Waits until the kernel has no work for the buffer.
+///
+/// Memory of the card is written in the card's own time. Reading it back also makes sure that it arrived, so a launch that is sent
+/// afterwards finds it there. With copies, up to a chunk goes there and back in one job.
+pub fn Bank.write(mut b: Bank, dest: buffers.Mapping, from: u64, bytes: [u8]) needs { queue.Kernel } fails { Error } {
+    b.live()?
+    b.inside(dest, from, bytes.len())?
+    if bytes.len() == 0 { return }
+    b.quiet(dest.buffer)?
+    if b.copier_for(dest.buffer.place) is .Some(c) && bytes.len() <= CHUNK {
+        if b.job(c, dest.at + from, bytes, bytes.len())?.view_of() != bytes { fail b.wrong(dest.buffer.place) }
+        return
+    }
+    for at in 0..(bytes.len() + CHUNK - 1) / CHUNK {
+        b.put(dest, from + at * CHUNK, bytes[at * CHUNK..std.num.min((at + 1) * CHUNK, bytes.len())])?
+    }
+    // After the last one, as in `check`.
+    if b.fetch(dest, from, bytes.len())?.view_of() != bytes { fail b.wrong(dest.buffer.place) }
+}
+
+/// What is there, from a buffer of `allocate`, as soon as the kernel has no work for it.
+pub fn Bank.read(mut b: Bank, source: buffers.Mapping, from: u64, bytes: u64) -> Vec<u8> needs { queue.Kernel } fails { Error } {
+    b.live()?
+    b.inside(source, from, bytes)?
+    if bytes == 0 { return [] }
+    b.quiet(source.buffer)?
+    b.fetch(source, from, bytes)?
+}
+
+/// Room for weights that come in parts, `bytes` in all.
+pub fn Bank.begin(mut b: Bank, bytes: u64, place: submission.Place) -> Load needs { queue.Kernel } fails { Error } {
+    b.live()?
+    if place is .Video { fail .NoWindow }
+    let i = b.take(bytes, place, b.kept())?
+    b.part(i, .Loading, bytes)
+}
+
+/// Where the weights of a role live: in `System`, unless somebody says `Visible`. Say it before the first of them is announced.
+pub fn Bank.place_role(mut b: Bank, role: u64, place: submission.Place) fails { Error } {
+    b.live()?
+    if role >= ROLES { fail .Role(role) }
+    if place is .Video { fail .NoWindow }
+    for (of, _) in b.pools.keys_view() { if of == role { fail .TooLate } }
+    b.homes[role] = place
+}
+
+/// One more weight that `begin_weight` may be asked for, with the same role and length. Say it of all of them before the first is
+/// loaded. Then the blocks never take more than each weight in a buffer of its own would, whatever comes in which order.
+pub fn Bank.expect_weight(mut b: Bank, role: u64, bytes: u64) fails { Error } {
+    b.live()?
+    let key = (role, weight_bytes(role, bytes)?)
+    let p = b.pool(key)
+    p.expected += 1
+    b.pools.insert(key, p)
+}
+
+/// All announced weights fit, or none is taken. Call it once, after the last `expect_weight` and before the first `begin_weight`. `later`
+/// is what the caller will still `allocate`, in the sizes of the kernel. What it wants of the card has to be small enough for one
+/// buffer in `Visible`.
+///
+/// The blocks on the card are taken here, the largest first: each has to be one piece there, and now most of it still is. Blocks in
+/// `System` come with their weights as before, but from now on nobody else gets their room. If the kernel makes more of a block than it
+/// should, this can fail halfway. The blocks that are there then stay until `close`.
+pub fn Bank.admit(mut b: Bank, later: Limits) needs { queue.Kernel } fails { Error } {
+    b.live()?
+    if b.admitted { fail .TooLate }
+    let large: Vec<(u64, u64)> = []
+    // The largest buffer on the card. Of the blocks of one size that is the first, see `batch`.
+    let most = later.video
+    for key in b.pools.keys_view() {
+        if b.pool(key).made > 0 { fail .TooLate }
+        if b.homes[key.0] is .System { continue }
+        large.push(key)
+        most = std.num.max(most, whole_pages(batch(key.1, b.pool(key).expected, .Visible) * key.1, .Visible)?)
+    }
+    b.enough(later)?
+    if most > 0 { b.reachable(.Visible, most)? }
+    b.admitted = true
+    large.sort_by { x, y => y.1.cmp(x.1) }
+    for key in large {
+        let p = b.pool(key)
+        while p.made < p.expected {
+            let i = b.block(key, batch(key.1, p.expected - p.made, .Visible))?
+            if p.made == 0 {
+                p.block = i
+                p.free = b.capacity(i)
+            } else { p.more += 1 }
+            p.made += b.capacity(i)
+            b.pools.insert(key, p)
+        }
+    }
+    // Again, with the sizes that the kernel gave.
+    b.enough(later)?
+}
+
+/// Room for one weight, in a block with others and where its role lives. `append` and `commit` finish it like any other load. The
+/// mapping that `commit` returns has the length of the weight in whole pages. It is for `ready`, `verify` and launches. The driver
+/// must not get it: that counts from the start of the block.
+pub fn Bank.begin_weight(mut b: Bank, role: u64, bytes: u64) -> Load needs { queue.Kernel } fails { Error } {
+    b.live()?
+    let size = weight_bytes(role, bytes)?
+    let p = b.pool((role, size))
+    if p.free == 0 && p.more > 0 {
+        p.block += 1
+        p.more -= 1
+        p.free = b.capacity(p.block)
+    }
+    if p.free == 0 {
+        // As many as are still missing. If nobody has said how many, as many as there are.
+        let more = if p.expected > p.made { p.expected - p.made } else { p.made }
+        let count = batch(size, more, b.homes[role])
+        // Rather this one alone than none.
+        p.block = b.block((role, size), count) catch { Error.Budget { .. } if count > 1 => b.block((role, size), 1)?, why => fail why }
+        p.free = b.capacity(p.block)
+        p.made += p.free
+    }
+    p.free -= 1
+    b.pools.insert((role, size), p)
+    b.part(p.block, .Loading, bytes)
+}
+
+/// The next part, of any length.
+pub fn Bank.append(mut b: Bank, load: Load, bytes: [u8]) needs { queue.Kernel } fails { Error } {
+    b.live()?
+    let (i, j) = b.loading(load)?
+    let left = b.held[i].parts[j].total - b.held[i].parts[j].written
+    if bytes.len() > left { fail .TooLong { bytes: bytes.len(), left } }
+    b.send(i, j, bytes)?
+}
+
+/// Reads all of it back, up to the end of its last page. Only now does the caller learn where it is.
+pub fn Bank.commit(mut b: Bank, load: Load) -> buffers.Mapping needs { queue.Kernel } fails { Error } {
+    b.live()?
+    let (i, j) = b.loading(load)?
+    let (written, total) = (b.held[i].parts[j].written, b.held[i].parts[j].total)
+    if written != total { fail .Unfinished { written, total } }
+    b.seal(i, j)?
+    b.mapping_of(i, j)
+}
+
+/// Ask before every launch, with all the weights that it reads. Fails if one of them is not sealed or the bank has ended. The
+/// kernel hears nothing of it.
+pub fn Bank.ready(b: Bank, weights: [buffers.Mapping]) fails { Error } {
+    b.live()?
+    for w in weights {
+        let (i, j) = b.find(w)?
+        b.expect(i, j, .Sealed)?
+    }
+}
+
+/// Reads sealed weights once more, for whoever wants to know that no launch has written into them.
+pub fn Bank.verify(mut b: Bank, weights: buffers.Mapping) needs { queue.Kernel } fails { Error } {
+    b.live()?
+    let (i, j) = b.find(weights)?
+    b.expect(i, j, .Sealed)?
+    b.check(i, j)?
+}
+
+/// For any doubt about a launch: a fault, a fence that did not come, a call that failed. From here on the kernel's word that it is
+/// idle proves nothing, so the memory stays.
+pub fn Bank.poison(mut b: Bank) { b.end(.Kept) }
+
+/// Waits for the work that the kernel knows of, then gives everything back. Call it after the last launch and the last
+/// `Nouveau.health`, and before the channel is closed. If it fails, some memory was kept: leave channel and file as they are, and
+/// end the process.
+pub fn Bank.close(mut b: Bank) needs { queue.Kernel } fails { Error } {
+    if b.ended is .Some(why) && why != .Failed { fail .Ended(why) }
+    // All of them, before the first is taken away.
+    for i in 0..b.held.len() {
+        if b.held[i].gone { continue }
+        b.quiet(b.held[i].mapping.buffer) catch { why => {
+            b.end(.Kept)
+            fail why
+        } }
+    }
+    let first: Option<Error> = .None
+    for i in 0..b.held.len() {
+        if b.held[i].gone { continue }
+        // None is tried twice. Its handle may already stand for a buffer of somebody else.
+        let gone = try b.give_back(i)
+        if gone is .Err(why) {
+            if first.is_none() { first = .Some(why) }
+            if why is .Kernel(_, .Silent) { break }
+        }
+    }
+    if first is .Some(why) { fail why }
+    b.ended = .Some(.Closed)
+}
+
+/// Doubt never becomes less.
+priv fn Bank.end(mut b: Bank, how: End) {
+    if b.ended.is_none() || b.ended is .Some(.Failed) { b.ended = .Some(how) }
+}
+
+priv fn Bank.live(b: Bank) fails { Error } { if b.ended is .Some(why) { fail .Ended(why) } }
+
+priv fn Bank.expect(b: Bank, i: u64, j: u64, state: State) fails { Error } {
+    if b.held[i].parts[j].state != state { fail .WrongState(b.held[i].parts[j].state) }
+}
+
+/// After a call that is still under way, no other may follow.
+priv fn Bank.trouble(mut b: Bank, step: Step, why: queue.Trouble) -> Error {
+    b.end(if why is .Silent { .Kept } else { .Failed })
+    .Kernel(step, why)
+}
+
+priv fn Bank.index(b: Bank, name: u64) -> u64 fails { Error } {
+    let number = name & std.u32.MAX.to_u64()
+    if name >> 32 != b.generation || number == 0 || number > b.held.len() { fail .Foreign }
+    number - 1
+}
+
+/// The part that this load fills.
+priv fn Bank.loading(b: Bank, load: Load) -> (u64, u64) fails { Error } {
+    let i = b.index(load.name)?
+    if load.part >= b.held[i].parts.len() { fail .Foreign }
+    b.expect(i, load.part, .Loading)?
+    (i, load.part)
+}
+
+/// The part with this name, address and length. No search: the address says which one it has to be.
+priv fn Bank.find(b: Bank, m: buffers.Mapping) -> (u64, u64) fails { Error } {
+    let i = b.index(m.buffer.name)?
+    let start = b.held[i].mapping.at
+    if m.at < start { fail .Foreign }
+    let j = (m.at - start) / b.held[i].each
+    if j >= b.held[i].parts.len() || b.mapping_of(i, j) != m { fail .Foreign }
+    (i, j)
+}
+
+/// What the caller has of a part.
+priv fn Bank.mapping_of(b: Bank, i: u64, j: u64) -> buffers.Mapping {
+    let all = b.held[i].mapping
+    let bytes = b.held[i].each
+    buffers.Mapping { buffer: queue.Buffer { bytes, ..all.buffer }, at: all.at + j * bytes }
+}
+
+/// The next part of a buffer that has room for it.
+priv fn Bank.part(mut b: Bank, i: u64, state: State, total: u64) -> Load {
+    b.held[i].parts.push(Part { state, total, written: 0, hash: std.crypto.Sha256.new() })
+    Load { name: b.held[i].mapping.buffer.name, part: b.held[i].parts.len() - 1 }
+}
+
+priv fn Bank.pool(b: Bank, key: (u64, u64)) -> Pool { b.pools.lookup(key) ?? Pool { expected: 0, made: 0, block: 0, free: 0, more: 0 } }
+
+/// What a weight takes of a block. A launch wants whole pages of each.
+priv fn weight_bytes(role: u64, bytes: u64) -> u64 fails { Error } {
+    if role >= ROLES { fail .Role(role) }
+    whole_pages(bytes, .System)?
+}
+
+/// The least that we ask the kernel for. On the card it could do with less than 128 KiB, in small pages, and we never want that.
+priv fn whole_pages(bytes: u64, place: submission.Place) -> u64 fails { Error } {
+    // Rounding up must not overflow.
+    if bytes == 0 || bytes > queue.KERNEL_AT { fail .Size(bytes) }
+    let page = if place is .System { queue.PAGE } else { STEP }
+    (bytes + page - 1) / page * page
+}
+
+/// How many weights of `size` bytes the next block is for, if `missing` are still to come. On the card every block but the last of its
+/// size fills whole large pages, if that many fit into one. So all of a size together lose less than one such page. No block is larger
+/// than the first of its size.
+priv fn batch(size: u64, missing: u64, place: submission.Place) -> u64 {
+    let most = std.num.max((if place is .System { BLOCK } else { VIDEO_BLOCK }) / size, 1)
+    if !(place is .System) {
+        // A size is at least a page, so this ends at 32.
+        let even: u64 = 1
+        while even * size % STEP != 0 { even += 1 }
+        if even <= most { most = most / even * even }
+    }
+    std.num.clamp(missing, 1, most)
+}
+
+/// How many weights fit into this block.
+priv fn Bank.capacity(b: Bank, i: u64) -> u64 { b.held[i].mapping.buffer.bytes / b.held[i].each }
+
+/// A block for so many weights, where their role lives.
+priv fn Bank.block(mut b: Bank, key: (u64, u64), count: u64) -> u64 needs { queue.Kernel } fails { Error } {
+    let (role, size) = key
+    let p = b.pool(key)
+    // Announced ones come to have the room that is kept, and nobody else.
+    let kept = if p.expected > p.made { NOTHING } else { b.kept() }
+    let i = b.take(count * size, b.homes[role], kept)?
+    b.held[i].each = size
+    i
+}
+
+/// What the announced weights will still take, if the kernel rounds as it should.
+priv fn Bank.awaited(b: Bank) -> Limits {
+    let sum = NOTHING
+    for key in b.pools.keys_view() {
+        let (role, size) = key
+        let place = b.homes[role]
+        let missing = minus(b.pool(key).expected, b.pool(key).made)
+        while missing > 0 {
+            let bytes = whole_pages(batch(size, missing, place) * size, place) ?? std.u64.MAX
+            sum.set(place, plus(sum.of(place), bytes))
+            missing = minus(missing, bytes / size)
+        }
+    }
+    sum
+}
+
+/// What nobody but announced weights may have.
+priv fn Bank.kept(b: Bank) -> Limits { if b.admitted { b.awaited() } else { NOTHING } }
+
+/// What is left there if so much is kept.
+priv fn Bank.room(b: Bank, place: submission.Place, kept: Limits) -> u64 {
+    let here = minus(b.limits.of(place), plus(b.used.of(place), kept.of(place)))
+    std.num.min(here, minus(b.budget, plus(b.used(), kept.sum())))
+}
+
+/// Whether there is room for `later` beside the weights that are still to come. If not, it says how much both need and how much there is.
+priv fn Bank.enough(b: Bank, later: Limits) fails { Error } {
+    let kept = b.awaited()
+    for place in [submission.Place.System, .Visible] {
+        let (need, left) = (plus(kept.of(place), later.of(place)), b.room(place, NOTHING))
+        if need > left { fail .Budget { need, left } }
+    }
+    let (need, left) = (plus(kept.sum(), later.sum()), minus(b.budget, b.used()))
+    if need > left { fail .Budget { need, left } }
+}
+
+/// Whether so much more is allowed there and has addresses.
+priv fn Bank.fits(b: Bank, place: submission.Place, kept: Limits, bytes: u64) fails { Error } {
+    let left = b.room(place, kept)
+    if bytes > left { fail .Budget { need: bytes, left } }
+    if b.next >= queue.KERNEL_AT || bytes > queue.KERNEL_AT - b.next { fail .NoAddresses(bytes) }
+}
+
+/// Whether the CPU gets at a buffer of this size.
+priv fn Bank.reachable(mut b: Bank, place: submission.Place, bytes: u64) needs { queue.Kernel } fails { Error } {
+    if !(place is .Visible) || b.copier.is_some() { return }
+    if b.aperture.is_none() {
+        let there = b.driver.aperture() catch { why => fail b.trouble(.Aperture, why) }
+        b.aperture = .Some(minus(there, DRIVER_APERTURE))
+    }
+    let most = b.aperture ?? 0
+    if bytes > most { fail .Aperture { need: bytes, most } }
+}
+
+/// Whether the caller may write or read so many bytes there itself.
+priv fn Bank.inside(b: Bank, m: buffers.Mapping, from: u64, bytes: u64) fails { Error } {
+    let (i, j) = b.find(m)?
+    b.expect(i, j, .Volatile)?
+    if m.buffer.place is .Video { fail .NoWindow }
+    let left = minus(m.buffer.bytes, from)
+    // Not even nothing, if it starts behind the end.
+    if from > m.buffer.bytes || bytes > left { fail .TooLong { bytes, left } }
+}
+
+/// A new buffer at a new address, and its place in `held`. It has no parts yet. `kept` has to stay free beside it.
+priv fn Bank.take(mut b: Bank, bytes: u64, place: submission.Place, kept: Limits) -> u64 needs { queue.Kernel } fails { Error } {
+    b.live()?
+    let i = b.held.len()
+    if b.generation > std.u32.MAX.to_u64() || i >= std.u32.MAX.to_u64() { fail .NoNames }
+    // What is too much already, the kernel never hears of.
+    let size = whole_pages(bytes, place)?
+    b.fits(place, kept, size)?
+    b.reachable(place, size)?
+
+    let buffer = b.driver.buffer(size, place, b.generation << 32 | i + 1) catch { why => fail b.trouble(.Allocate, why) }
+    b.held.push(Held { mapping: buffers.Mapping { buffer, at: 0 }, mapped: false, gone: false, each: buffer.bytes, parts: [] })
+    // The size is whatever the kernel answered, so nothing is added to it before this.
+    let fine = try {
+        b.fits(place, kept, buffer.bytes)?
+        b.reachable(place, buffer.bytes)?
+    }
+    if fine is .Err(why) {
+        // It has no address yet, so the card cannot know of it.
+        b.give_back(i)?
+        fail why
+    }
+    let at = b.next
+    b.next = (at + buffer.bytes + STEP - 1) / STEP * STEP + STEP
+    b.used.set(place, b.used.of(place) + buffer.bytes)
+    b.held[i].mapping.at = at
+    b.held[i].mapped = true
+    b.driver.map(buffer, at) catch { why => fail b.trouble(.Map, why) }
+    i
+}
+
+priv fn Bank.quiet(mut b: Bank, buffer: queue.Buffer) needs { queue.Kernel } fails { Error } {
+    for _ in 0..b.patience {
+        if b.driver.idle(buffer) catch { why => fail b.trouble(.Idle, why) } { return }
+        queue.Kernel.sleep()
+    }
+    b.end(.Kept)
+    fail .Busy
+}
+
+/// Bytes that are not what they should be. If the card brought them, nobody knows what else it did.
+priv fn Bank.wrong(mut b: Bank, place: submission.Place) -> Error {
+    b.end(if b.copier_for(place).is_some() { .Kept } else { .Failed })
+    .Mismatch
+}
+
+/// Whoever fills and reads memory in this place, if it is not the CPU.
+priv fn Bank.copier_for(b: Bank, place: submission.Place) -> Option<Copier> { if place is .System { .None } else { b.copier } }
+
+/// At most a chunk, `from` bytes into this buffer of the kernel. Only reading it back shows whether it got there.
+priv fn Bank.put(mut b: Bank, m: buffers.Mapping, from: u64, bytes: [u8]) needs { queue.Kernel } fails { Error } {
+    if b.copier_for(m.buffer.place) is .Some(c) {
+        let _ = b.job(c, m.at + from, bytes, 0)?
+        return
+    }
+    b.driver.write(m.buffer, from, bytes) catch { why => fail b.trouble(.Store, why) }
+}
+
+/// At most a chunk from there. If the card copies, only whole pieces.
+priv fn Bank.get(mut b: Bank, m: buffers.Mapping, from: u64, bytes: u64) -> Vec<u8> needs { queue.Kernel } fails { Error } {
+    if b.copier_for(m.buffer.place) is .Some(c) { return b.job(c, m.at + from, [], bytes)? }
+    b.driver.read(m.buffer, from, bytes) catch { why => fail b.trouble(.Load, why) }
+}
+
+/// One job of the copy engine: `there` to this address, then `back` bytes from it, which are the answer. Either may be nothing. If neither
+/// is, both are the same length. None is more than a chunk.
+priv fn Bank.job(mut b: Bank, last: Copier, at: u64, there: [u8], back: u64) -> Vec<u8> needs { queue.Kernel } fails { Error } {
+    let c = Copier { number: last.number % std.u32.MAX + 1, ..last }
+    b.copier = .Some(c)
+    // Whatever was sent before this may still write what is read here, or read what is written.
+    b.quiet(c.stage.buffer)?
+    let before: Vec<u8> = if back == 0 { [] } else if there.is_empty() { noise(c.number, back) } else { [x ^ 0xff for x in there] }
+    let out = BACK_AT + (back + queue.PAGE - 1) / queue.PAGE * queue.PAGE
+    let list: Vec<submission.Blit> = []
+    if !there.is_empty() { list.push(submission.Blit { from: c.stage.at + out, to: at, bytes: there.len() }) }
+    if back > 0 { list.push(submission.Blit { from: at, to: c.stage.at + BACK_AT, bytes: back }) }
+    let commands = submission.copy_commands(list, c.stage.at + NUMBER_AT, c.number) catch { why => fail .Commands(why) }
+
+    let all = std.bytes.Bytes.with_capacity(out + there.len())
+    all.push_bytes(commands)
+    while all.len() < BACK_AT { all.push_byte(0) }
+    all.push_bytes(before)
+    while all.len() < out { all.push_byte(0) }
+    all.push_bytes(there)
+    b.driver.write(c.stage.buffer, 0, all.view_of()) catch { why => fail b.trouble(.Store, why) }
+    // The commands, and a number that says "not yet". The rest shows in the answer.
+    let first = b.driver.read(c.stage.buffer, 0, BACK_AT) catch { why => fail b.trouble(.Load, why) }
+    if first.view_of() != all.view_of()[..BACK_AT] {
+        b.end(.Failed)
+        fail .Mismatch
+    }
+    // From the push on, the card may be writing wherever it thinks that it should.
+    let answer = b.sent(c, commands.len(), back) catch { why => {
+        b.end(.Kept)
+        fail why
+    } }
+    for i in 0..(back + PIECE - 1) / PIECE {
+        let (from, to) = (i * PIECE, std.num.min((i + 1) * PIECE, back))
+        if answer.view_of()[from..to] == before.view_of()[from..to] {
+            b.end(.Kept)
+            fail .NotCopied
+        }
+    }
+    answer
+}
+
+/// From the push until everything is there.
+priv fn Bank.sent(mut b: Bank, c: Copier, commands: u64, back: u64) -> Vec<u8> needs { queue.Kernel } fails { Error } {
+    b.driver.push(c.stage.at, commands) catch { why => fail b.trouble(.Push, why) }
+    b.quiet(c.stage.buffer)?
+    // The kernel's own fence comes from the channel, and nothing says that the channel waits for the copy engine. This comes from the
+    // engine, behind the last copy.
+    let found: u32 = 0
+    for _ in 0..b.patience {
+        let word = b.driver.read(c.stage.buffer, NUMBER_AT, 4) catch { why => fail b.trouble(.Load, why) }
+        found = std.bytes.load_u32_le(word, 0)
+        if found != 0 { break }
+        queue.Kernel.sleep()
+    }
+    if found != c.number { fail .NotDone(found) }
+    if back == 0 { return [] }
+    b.driver.read(c.stage.buffer, BACK_AT, back) catch { why => fail b.trouble(.Load, why) }
+}
+
+/// Behind what is already there. The caller has checked that it fits.
+priv fn Bank.send(mut b: Bank, i: u64, j: u64, bytes: [u8]) needs { queue.Kernel } fails { Error } {
+    let buffer = b.held[i].mapping
+    let start = j * b.held[i].each
+    let from: u64 = 0
+    while from < bytes.len() {
+        let to = std.num.min(from + CHUNK, bytes.len())
+        b.put(buffer, start + b.held[i].parts[j].written, bytes[from..to])?
+        b.held[i].parts[j].hash.update(bytes[from..to])
+        b.held[i].parts[j].written += to - from
+        from = to
+    }
+}
+
+/// Zeros behind the last byte, for whatever the card reads ahead. Then all of it has to come back.
+priv fn Bank.seal(mut b: Bank, i: u64, j: u64) needs { queue.Kernel } fails { Error } {
+    let bytes = b.held[i].each
+    let zeros: Vec<u8> = [0 for _ in 0..std.num.min(CHUNK, bytes - b.held[i].parts[j].written)]
+    while b.held[i].parts[j].written < bytes {
+        b.send(i, j, zeros.view_of()[..std.num.min(CHUNK, bytes - b.held[i].parts[j].written)])?
+    }
+    b.check(i, j)?
+    b.held[i].parts[j].state = .Sealed
+}
+
+/// Reads after the last write, not after each. A part that landed on an earlier one shows only then.
+priv fn Bank.check(mut b: Bank, i: u64, j: u64) needs { queue.Kernel } fails { Error } {
+    let buffer = b.held[i].mapping
+    let bytes = b.held[i].each
+    let seen = std.crypto.Sha256.new()
+    let from: u64 = 0
+    while from < bytes {
+        let count = std.num.min(CHUNK, bytes - from)
+        let got = b.get(buffer, j * bytes + from, count)?
+        seen.update(got)
+        from += count
+    }
+    if digest(seen) != digest(b.held[i].parts[j].hash) { fail b.wrong(buffer.buffer.place) }
+}
+
+/// In parts, whatever is there.
+priv fn Bank.fetch(mut b: Bank, m: buffers.Mapping, from: u64, bytes: u64) -> Vec<u8> needs { queue.Kernel } fails { Error } {
+    let copied = b.copier_for(m.buffer.place).is_some()
+    // Whole pieces around it. A buffer ends with one.
+    let start = if copied { from / PIECE * PIECE } else { from }
+    let end = if copied { (from + bytes + PIECE - 1) / PIECE * PIECE } else { from + bytes }
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    while out.len() < end - start { out.append_move(b.get(m, start + out.len(), std.num.min(CHUNK, end - start - out.len()))?) }
+    if copied { out.view_of()[from - start..from - start + bytes].to_vec() } else { out }
+}
+
+/// Bytes for where an answer will be, others in each job (SplitMix64). `bytes` is a multiple of 8.
+priv fn noise(number: u32, bytes: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(bytes)
+    let state = number.to_u64() << 32
+    for _ in 0..bytes / 8 {
+        state = state.wrapping_add(0x9e3779b97f4a7c15)
+        let x = (state ^ state >> 30).wrapping_mul(0xbf58476d1ce4e5b9)
+        x = (x ^ x >> 27).wrapping_mul(0x94d049bb133111eb)
+        out.push_u64_le(x ^ x >> 31)
+    }
+    out.into_vec()
+}
+
+/// Of a copy, so that a buffer can be checked again.
+priv fn digest(hash: std.crypto.Sha256) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    hash.finish_into(mut out)
+    out
+}
+
+/// Nothing may still use it. If a call fails, nobody knows whether it was carried out.
+priv fn Bank.give_back(mut b: Bank, i: u64) needs { queue.Kernel } fails { Error } {
+    let (m, mapped) = (b.held[i].mapping, b.held[i].mapped)
+    let gone = try {
+        if mapped { b.driver.unmap(m.buffer, m.at) catch { why => fail Error.Kernel(.Unmap, why) } }
+        b.driver.discard(m.buffer) catch { why => fail Error.Kernel(.Discard, why) }
+    }
+    if gone is .Err(why) {
+        b.end(.Kept)
+        fail why
+    }
+    b.held[i].gone = true
+    for p in mut b.held[i].parts { p.state = .Gone }
+    // One that was too large was never counted.
+    if mapped { b.used.set(m.buffer.place, b.used.of(m.buffer.place) - m.buffer.bytes) }
+}

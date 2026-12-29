@@ -1,0 +1,147 @@
+namespace drm_ffi
+
+// There is only one set of these per model. The decoder owns its history, and
+// calls this path only between stages, while both projection queues are idle.
+priv struct MathWork {
+    programs: execute.Arithmetic
+    slots: Vec<buffers.Mapping>
+    // Tables that stay on the die, see kv.blood. None unless keep_rows has
+    // made them.
+    kept: Vec<Shelf>
+}
+
+fn MathWork.new() -> MathWork { MathWork { programs: execute.Arithmetic.new(), slots: [], kept: [] } }
+
+// The number of the next launch. The first one makes the buffers for A, B
+// and Y.
+priv fn next_math(mut m: MathWork, mut die: Die) -> u32 needs { queue.Kernel } fails { Stop } {
+    if die.next >= std.u32.MAX.to_u64() { fail .Lost }
+    if m.slots.is_empty() {
+        m.slots = die.work.clone()
+        for i in 0u64..5 { m.slots[i] = absent() }
+        for (slot, size) in [(0u64, execute.TILE_WORDS), (1, execute.VECTOR_WORDS), (6, execute.TILE_WORDS + 128)] {
+            m.slots[slot] = die.bank.allocate(size * 4, .System) catch { why => fail .Bank(why) }
+        }
+    }
+    let seq = die.next.to_u32()
+    die.next += 1
+    seq
+}
+
+priv fn MathWork.tile(mut m: MathWork, mut die: Die, op: fitq37.MathOp, rows: u64, width: u64,
+                      a: [u32], b: [u32], k: u32) -> Vec<u32> needs { queue.Kernel } fails { Stop } {
+    let seq = next_math(mut m, mut die)?
+    let y = m.programs.run(die.card, m.slots.view_of(), seq, PATIENCE, op, rows, width, a, b, k) catch {
+        why => fail .Launch(why)
+    }
+    words(y.view_of())
+}
+
+// Tile the table by source row, preserving the order and multiplicity of
+// selections. No row outside the causal bound goes into a transfer. Even an
+// unsorted request with repeated indices cannot exceed the output mapping.
+priv fn MathWork.gather(mut m: MathWork, mut die: Die, rows: u64, width: u64, a: [u32], b: [u32])
+    -> Vec<u32> needs { queue.Kernel } fails { Stop } {
+    if rows == 0 || rows > decode.MOST_CONTEXT || width == 0 || width > 16384 || width % 32 != 0 ||
+       a.len() != rows * width || b.is_empty() || b.len() > decode.MOST_CONTEXT { fail .Invalid(.Shape) }
+    for index in b { if index.to_u64() >= rows { fail .Invalid(.Shape) } }
+    let per = execute.TILE_WORDS / width
+    let result: Vec<u32> = Vec.with_capacity(b.len() * width)
+    let off: u64 = 0
+    while off < b.len() {
+        let base = b[off].to_u64() / per * per
+        let end = std.num.min(base + per, rows)
+        let ids: Vec<u32> = []
+        while off < b.len() && ids.len() < per {
+            let i = b[off].to_u64()
+            if i < base || i >= end { break }
+            ids.push((i - base).to_u32())
+            off += 1
+        }
+        let part = m.tile(mut die, .Gather, end - base, width, a[(base * width)..(end * width)], ids.view_of(), 0)?
+        result.append_move(move part)
+    }
+    result
+}
+
+// For QK one output belongs to one row. For weighted V one output belongs
+// to one column. Cutting a sum in half would change its FP32 rounding.
+priv fn MathWork.attention(mut m: MathWork, mut die: Die, op: fitq37.MathOp, rows: u64, width: u64,
+                          a: [u32], b: [u32]) -> Vec<u32> needs { queue.Kernel } fails { Stop } {
+    if a.len() <= execute.TILE_WORDS { return m.tile(mut die, op, rows, width, a, b, 0)? }
+    let result: Vec<u32> = []
+    let start: u64 = 0
+    if op is .Dot {
+        let step = execute.TILE_WORDS / width
+        while start < rows {
+            let end = std.num.min(start + step, rows)
+            let part = m.tile(mut die, op, end-start, width, a[(start*width)..(end*width)], b, 0)?
+            result.append_move(move part)
+            start = end
+        }
+    } else {
+        let step = execute.TILE_WORDS / rows / 32 * 32
+        if step == 0 { fail .Invalid(.Shape) }
+        let tile: Vec<u32> = Vec.with_capacity(step * rows)
+        while start < width {
+            let end = std.num.min(start + step, width)
+            tile.clear()
+            for row in 0..rows {
+                let base = row * width
+                for word in a[(base + start)..(base + end)] { tile.push(word) }
+            }
+            let part = m.tile(mut die, op, rows, end-start, tile.view_of(), b, 0)?
+            result.append_move(move part)
+            start = end
+        }
+    }
+    result
+}
+
+fn Native.arithmetic(mut n: Native, op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32)
+    -> Vec<u32> needs { queue.Kernel } fails { Stop } {
+    if n.board.lost { fail .Lost }
+    let y = if op is .Gather {
+        n.math_work.gather(mut n.board.dies[0], rows, width, a, b)?
+    } else if op is .Dot || op is .Mix {
+        n.math_work.attention(mut n.board.dies[0], op, rows, width, a, b)?
+    } else {
+        n.math_work.tile(mut n.board.dies[0], op, rows, width, a, b, k)?
+    }
+    check_math(op, rows, width, a, b, k, y)?
+    y
+}
+
+// A stale but finite answer can pass all the hardware checks. Never use
+// the replay as a substitute result. Compare after joining all tiles.
+priv fn check_math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32, y: [u32]) fails { Stop } {
+    let expected = decode.math_ref(op, rows, width, a, b, k) catch { _ => fail .Invalid(.Number) }
+    if y.len() != expected.len() { fail .Invalid(.Length) }
+    for i in 0..y.len() { if y[i] != expected[i] { fail .Invalid(.Mismatch(i)) } }
+}
+
+priv fn offload(state: std.sync.Mutex<Native>, op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32)
+    -> Vec<u32> needs { queue.Kernel } fails { decode.Fault } {
+    offload_from(state, .None, op, rows, width, a, b, k)?
+}
+
+// `from` names the table that A is the beginning of, if it is one.
+priv fn offload_from(state: std.sync.Mutex<Native>, from: Option<decode.Table>, op: fitq37.MathOp, rows: u64, width: u64,
+                     a: [u32], b: [u32], k: u32) -> Vec<u32> needs { queue.Kernel } fails { decode.Fault } {
+    if !decode.math_fits(op, rows, width, a, b, k) || rows == 0 || rows > decode.MOST_CONTEXT ||
+       width == 0 || width > 16384 || b.len() > execute.VECTOR_WORDS ||
+       op is .Rank && rows > 4096 || op is .Mix && rows > execute.TILE_WORDS / 32 ||
+       op is .Gather && b.len() > decode.MOST_CONTEXT {
+        if state.with({ mut n => n.board.lost }) { fail .Lost }
+        fail .Refused
+    }
+    let result = state.with { mut n =>
+        let r = if from is .Some(table) { try n.recall(table, op, rows, width, a, b) } else { try n.arithmetic(op, rows, width, a, b, k) }
+        if r is .Err(reason) {
+            n.board.poison()
+            if n.why.is_none() { n.why = .Some(reason) }
+        }
+        r
+    }
+    match move result { .Ok(v) => v, .Err(_) => fail .Lost }
+}

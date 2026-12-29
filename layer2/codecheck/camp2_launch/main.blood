@@ -1,0 +1,73 @@
+namespace camp2_launch
+
+// Construct a native Layer 2 submission for one of the four 256-lane Camp 2 pointwise
+// launches (using the exact q, x, and scale vectors from camp2/probe/pointwise.blood),
+// plan it through submission.plan, and emit one planned write buffer or rehearse output.
+//   camp2_launch code|code_8k|descriptor|bank|commands|q|x|rehearse KERNEL
+// Exit status 0 on success, 1 on stdout error, 2 on bad arguments or refusal.
+pub fn main() -> u8 {
+    provide { std.sys.Host } { emit(std.os.args().view_of()) }
+}
+
+priv fn emit(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let answered = try { answer(args)? } catch { e => {
+        std.sys.Stdio.eprintln("refused: $e")
+        return 2
+    } }
+    let .Some(bytes) = answered else {
+        std.sys.Stdio.eprintln("usage: camp2_launch code|code_8k|descriptor|bank|commands|q|x|rehearse KERNEL")
+        return 2
+    }
+    std.sys.Stdio.write_out(bytes.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn camp2_request(kernel: str, code_bytes: u64) -> Option<submission.Request> {
+    let .Some(r) = submission.camp2(kernel) else { return .None }
+    if code_bytes > r.code.len() {
+        // Matches queue/session.blood: BO rounding appends trailing zero bytes without shifting entry.
+        let rest: Vec<u8> = [0 for _ in r.code.len()..code_bytes]
+        r.code.append_move(move rest)
+        r.blocks.code = submission.Block { bytes: code_bytes, ..r.blocks.code }
+    }
+    .Some(r)
+}
+
+priv fn answer(args: [str]) -> Option<std.bytes.Bytes> fails { submission.Denied } {
+    if args.len() != 2 { return .None }
+    let what = args[0]
+    let kernel = args[1]
+    let code_bytes: u64 = if what == "code_8k" { 0x2000 } else { 0x1000 }
+    let .Some(req) = camp2_request(kernel, code_bytes) else { return .None }
+    if what == "rehearse" { return .Some(rehearse(req)?) }
+    let owner = submission.Owner { die: 0, context: 1, generation: 1 }
+    let p = submission.plan(owner, 1, req) catch { e => fail .Plan(e) }
+    let role: submission.Role = match what {
+        "code" | "code_8k" => .Code
+        "descriptor" => .Descriptor
+        "bank" => .Bank
+        "commands" => .Commands
+        "q" => .Q
+        "x" => .X
+        _ => return .None
+    }
+    let out = std.bytes.Bytes.new()
+    for w in p.writes { if w.role == role { out.push_bytes(w.bytes.view_of()) } }
+    .Some(out)
+}
+
+priv fn rehearse(req: submission.Request) -> std.bytes.Bytes fails { submission.Denied } {
+    let r = submission.Rehearsal.new(submission.Card {})
+    let owner = r.attach(0, 1)?
+    let t = r.admit(owner, req)?
+    r.fill(t, 7)?
+    r.arm(t)?
+    r.ring(t)?
+    r.settle()
+    assert r.poll(t)?
+    let out = r.publish(t)?
+    r.release(t)?
+    let b = std.bytes.Bytes.with_capacity(out.bytes.len())
+    b.push_bytes(out.bytes.view_of())
+    b
+}

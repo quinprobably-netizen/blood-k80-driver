@@ -1,0 +1,568 @@
+namespace resident
+
+// Memory of the card, a limit for each memory, and admission. The helpers are in bank_tests.blood and pool_tests.blood.
+
+/// The mock never had to take more of the card's memory than it has.
+priv fn within(m: std.sync.Mutex<queue.Mock>) -> bool { m.with { mut k => k.evicted.len() == 0 } }
+
+/// Sizes of the buffers in the order in which they were made.
+priv fn sizes_of(b: Bank) -> Vec<u64> { [h.mapping.buffer.bytes for h in b.held] }
+
+test "each memory has a limit" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.with_limits(d, Limits { system: 0x3000, video: 0x60000 }, 1)
+        assert b.left(.System) == 0x3000 && b.left(.Video) == 0x60000 && b.left(.Visible) == 0x60000
+        let _ = b.allocate(1, .Visible)?
+        let _ = b.allocate(0x20001, .Video)?
+        assert b.left(.Visible) == 0 && b.left(.System) == 0x3000 && b.used() == 0x60000
+        // One is full, the other goes on, and the kernel hears of neither refusal.
+        let before = calls(m)
+        for place in [submission.Place.Video, .Visible] { assert (try b.allocate(1, place)) is .Err(Error.Budget { need: 0x20000, left: 0 }) }
+        assert (try b.allocate(0x3001, .System)) is .Err(Error.Budget { need: 0x4000, left: 0x3000 }) && calls(m) == before
+        let _ = b.allocate(0x3000, .System)?
+        assert b.left(.System) == 0 && b.used() == 0x63000
+        assert (try b.allocate(1, .System)) is .Err(Error.Budget { need: 0x1000, left: 0 }) && calls(m) == before + 2
+        b.close()?
+        assert b.used() == 0 && b.left(.Visible) == 0x60000 && b.left(.System) == 0x3000 && left(m) == (0, 0) && within(m)
+        // With one budget each byte counts for both.
+        let one = Bank.new(d, 0x23000, 2)
+        let _ = one.allocate(1, .Visible)?
+        assert one.left(.System) == 0x3000 && one.left(.Visible) == 0x3000
+        assert (try one.allocate(1, .Visible)) is .Err(Error.Budget { need: 0x20000, left: 0x3000 })
+        let _ = one.allocate(0x3000, .System)?
+        assert one.left(.System) == 0 && one.left(.Video) == 0
+        one.close()?
+        // Limits that nobody can add up.
+        let all = Bank.with_limits(d, Limits { system: std.u64.MAX, video: std.u64.MAX }, 3)
+        assert all.left(.System) == std.u64.MAX
+        let _ = all.allocate(1, .System)?
+        assert all.left(.System) == std.u64.MAX - 0x1000
+        assert (try all.admit(Limits { system: std.u64.MAX, video: 0 })) is .Err(Error.Budget { need: std.u64.MAX, .. })
+        all.close()?
+    }
+}
+
+test "what the CPU fills" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 1)
+        let stack = b.allocate(13 * STEP, .Video)?
+        let before = calls(m)
+        assert (try b.upload(stack, [1])) is .Err(Error.NoWindow) && (try b.begin(1, .Video)) is .Err(Error.NoWindow)
+        assert (try b.write(stack, 0, [1])) is .Err(Error.NoWindow) && (try b.read(stack, 0, 1)) is .Err(Error.NoWindow)
+        assert (try b.place_role(0, .Video)) is .Err(Error.NoWindow) && (try b.place_role(ROLES, .Visible)) is .Err(Error.Role(5))
+        assert calls(m) == before
+        // All the ways of a weight, in memory of the card. The rest of the large page is zeros.
+        let whole = b.allocate(5000, .Visible)?
+        b.upload(whole, bytes(5000, 1))?
+        let load = b.begin(CHUNK + 5, .Visible)?
+        b.append(load, bytes(CHUNK + 5, 2).view_of()[..7])?
+        b.append(load, bytes(CHUNK + 5, 2).view_of()[7..])?
+        let parts = b.commit(load)?
+        assert whole.buffer == queue.Buffer { bytes: STEP, place: .Visible, ..whole.buffer } && parts.buffer.bytes == CHUNK + STEP
+        assert holds(d, whole, bytes(5000, 1))? && holds(d, parts, bytes(CHUNK + 5, 2))?
+        b.ready([whole, parts])?
+        b.verify(parts)?
+        // Sealed is sealed.
+        assert (try b.write(whole, 0, [1])) is .Err(Error.WrongState(.Sealed)) && (try b.read(whole, 0, 1)) is .Err(Error.WrongState(.Sealed))
+        d.write(parts.buffer, CHUNK + STEP - 1, [1])?
+        assert (try b.verify(parts)) is .Err(Error.Mismatch)
+        b.close()?
+        assert left(m) == (0, 0) && calm(m) && within(m)
+    }
+}
+
+test "written again and again" {
+    for place in [submission.Place.System, .Visible] {
+        let m = mock()
+        defer done(move m)
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let b = Bank.new(d, PLENTY, 1)
+            let size = 2 * CHUNK + STEP
+            let table = b.allocate(size, place)?
+            let want = [0xa5u8 for _ in 0..size]
+            // Across chunks, at both ends, over what is there, and nothing at all.
+            for (from, count, seed) in [
+                (0u64, 512u64, 1u64), (512, 512, 2), (CHUNK - 3, 7, 3), (5, 2 * CHUNK + 1, 4), (size - 1, 1, 5), (0, size, 6), (100, CHUNK, 7), (size, 0, 8), (0, 0, 9)
+            ] {
+                let before = calls(m)
+                b.write(table, from, bytes(count, seed))?
+                // One question, then every chunk there and back.
+                let chunks = (count + CHUNK - 1) / CHUNK
+                assert calls(m) == before + (if count == 0 { 0 } else { 1 + 2 * chunks })
+                for i in 0..count { want[from + i] = bytes(1, i + seed + i / 256 * 7 + i * 30)[0] }
+                assert b.read(table, from, count)?.view_of() == want.view_of()[from..from + count]
+                assert d.read(table.buffer, 0, size)? == want
+            }
+            let before = calls(m)
+            for (from, count) in [(size, 1u64), (size - 1, 2), (size + 1, 0), (0, size + 1), (std.u64.MAX, 1), (1, std.u64.MAX)] {
+                let room = if from > size { 0 } else { size - from }
+                if count <= size + 1 { assert (try b.write(table, from, bytes(count, 1))) is .Err(Error.TooLong { bytes: n, left: rest }) && n == count && rest == room }
+                assert (try b.read(table, from, count)) is .Err(Error.TooLong { bytes: n, left: rest }) && n == count && rest == room
+            }
+            // Only all of the buffer names it, and an address that belongs to somebody else does not.
+            for odd in [
+                buffers.Mapping { at: table.at + 0x1000, ..table }, buffers.Mapping { buffer: queue.Buffer { bytes: STEP, ..table.buffer }, ..table }
+                buffers.Mapping { buffer: queue.Buffer { name: table.buffer.name + 1, ..table.buffer }, ..table }
+            ] { assert (try b.write(odd, 0, [1])) is .Err(Error.Foreign) && (try b.read(odd, 0, 1)) is .Err(Error.Foreign) }
+            assert calls(m) == before && d.read(table.buffer, 0, size)? == want
+            // Not a weight, and it does not become one.
+            assert (try b.ready([table])) is .Err(Error.WrongState(.Volatile))
+            b.close()?
+            assert (try b.write(table, 0, [1])) is .Err(Error.Ended(.Closed)) && (try b.read(table, 0, 1)) is .Err(Error.Ended(.Closed)) && left(m) == (0, 0)
+        }
+    }
+}
+
+// The card reads what `write` put there, and writes where `read` looks. The commands themselves are in its memory.
+test "a table between two launches" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.new(d, PLENTY, 1)
+        let words = b.allocate(100, .Visible)?
+        let out = b.allocate(100, .Visible)?
+        for round in 0u32..3 {
+            m.with { mut k => k.pace = 7 }
+            let commands = std.bytes.Bytes.new()
+            for w in [0x20050004u32, (out.at >> 32).to_u32(), out.at.to_u32() + 16 * round, round + 1, 2, 0] { commands.push_u32_le(w) }
+            // The last launch may still be reading here, and then this waits.
+            b.write(words, 0, commands)?
+            d.push(words.at, commands.len())?
+            assert !d.idle(out.buffer)?
+            let got = b.read(out, 16 * round.to_u64(), 4)?
+            assert std.bytes.load_u32_le(got, 0) == round + 1 && d.idle(out.buffer)?
+            if round == 1 {
+                d.push(words.at, commands.len())?
+                b.write(words, 0, commands)?
+                assert d.idle(words.buffer)?
+            }
+        }
+        b.close()?
+        assert left(m) == (0, 0) && calm(m)
+    }
+    // A launch that does not end. Nothing is written, and nothing is given away.
+    for reading in [false, true] {
+        let m = mock()
+        defer done(move m)
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let b = Bank.new(d, PLENTY, 1)
+            b.patience = 5
+            let words = b.allocate(100, .System)?
+            let table = b.allocate(100, .Visible)?
+            m.with { mut k => k.pace = 1000 }
+            fence(d, words, table.at)?
+            let before = count(m, "store")
+            if reading { assert (try b.read(table, 0, 1)) is .Err(Error.Busy) } else { assert (try b.write(table, 0, [1])) is .Err(Error.Busy) }
+            assert count(m, "store") == before && (try b.close()) is .Err(Error.Ended(.Kept)) && left(m) == (2, 2) && calm(m)
+        }
+    }
+}
+
+test "a table that lost a byte" {
+    let m = mock()
+    defer done(move m)
+    // Which of the calls of a write over two chunks goes wrong without a word. Behind the question come two stores and two loads.
+    for skipped in 1u64..5 {
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let b = Bank.new(d, PLENTY, 1)
+            let table = b.allocate(2 * CHUNK, .Visible)?
+            let before = calls(m)
+            m.with { mut k => k.faults = [queue.Fault { at: before + skipped, how: .Hollow }] }
+            // The buffer is the one of the round before, with all that was in it.
+            assert (try b.write(table, 1, bytes(2 * CHUNK - 1, skipped))) is .Err(Error.Mismatch)
+            assert (try b.write(table, 0, [1])) is .Err(Error.Ended(.Failed)) && (try b.read(table, 0, 1)) is .Err(Error.Ended(.Failed))
+            b.close()?
+            d.close()?
+        }
+    }
+}
+
+/// Weights as they are in the published model: two sizes of experts and one large, then what goes with each.
+priv fn announce(mut b: Bank) fails { Error } {
+    for i in 0..240 { b.expect_weight(0, if i % 2 == 0 { 0x48000 } else { 0x54000 })? }
+    b.expect_weight(0, VIDEO_BLOCK + 0x1000)?
+    for role in 1..ROLES { for _ in 0..241 { b.expect_weight(role, 512)? } }
+}
+
+/// In blocks of 112 and 8, of 96 and 24, and alone.
+priv fn announced() -> Limits {
+    Limits { system: 4 * 241 * 0x1000, video: 120 * 0x48000 + (96 * 0x54000 + 0x7e0000) + VIDEO_BLOCK + STEP }
+}
+
+test "weights on the card" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        // Not one large page and not one page to spare.
+        let more = Limits { system: 0x3000, video: 2 * STEP }
+        let all = Limits { system: announced().system + more.system, video: announced().video + more.video }
+        let b = Bank.with_limits(d, all, 1)
+        b.place_role(0, .Visible)?
+        announce(mut b)?
+        assert made(b) == 0 && (try b.place_role(0, .System)) is .Err(Error.TooLate) && (try b.place_role(4, .Visible)) is .Err(Error.TooLate)
+        b.admit(more)?
+        // Every stream has its place, the largest first, and all blocks but the last of a size are whole large pages.
+        assert sizes_of(b) == [VIDEO_BLOCK + STEP, 96 * 0x54000, 0x7e0000, 112 * 0x48000, 8 * 0x48000]
+        for h in b.held { assert h.mapping.buffer.place is .Visible && h.mapping.buffer.bytes % STEP == 0 && h.mapping.at % STEP == 0 && h.parts.is_empty() }
+        assert b.used() == announced().video && b.left(.Visible) == more.video && b.left(.System) == more.system
+        assert (try b.admit(more)) is .Err(Error.TooLate)
+        // What the caller said is there, and no more. Nobody gets the room of weights that did not come yet.
+        let _ = b.allocate(2 * STEP, .Visible)?
+        let _ = b.allocate(0x2000, .System)?
+        assert (try b.allocate(0x2000, .System)) is .Err(Error.Budget { need: 0x2000, left: 0x1000 }) && (try b.begin(0x2000, .System)) is .Err(Error.Budget { .. })
+        assert (try b.allocate(1, .Visible)) is .Err(Error.Budget { left: 0, .. })
+        // Nor does a weight that nobody announced.
+        assert (try b.begin_weight(3, 0x1001)) is .Err(Error.Budget { need: 0x2000, left: 0x1000 })
+        let _ = b.allocate(1, .System)?
+        assert b.left(.System) == 0 && (try b.allocate(1, .System)) is .Err(Error.Budget { need: 0x1000, left: 0 })
+
+        let before = count(m, "drm_nouveau_gem_new")
+        let slots: Vec<buffers.Mapping> = []
+        let seen: Vec<u64> = []
+        for i in 0..240 {
+            // By turns from both ends, as experts come.
+            let n = if i % 2 == 0 { i } else { 240 - i }
+            let size: u64 = if n % 2 == 0 { 0x48000 } else { 0x54000 }
+            let load = b.begin_weight(0, size)?
+            if i % 40 != 0 && i < 235 { continue }
+            b.append(load, bytes(size - 100, i))?
+            assert (try b.commit(load)) is .Err(Error.Unfinished { .. })
+            b.append(load, bytes(100, i))?
+            slots.push(b.commit(load)?)
+            seen.push(i)
+        }
+        let _ = b.begin_weight(0, VIDEO_BLOCK + 0x1000)?
+        assert count(m, "drm_nouveau_gem_new") == before
+        for k in 0..slots.len() {
+            let w = slots[k]
+            let want = bytes(w.buffer.bytes - 100, seen[k])
+            want.append_move(bytes(100, seen[k]))
+            assert w.buffer.place is .Visible && keeps(b, d, w, want)?
+            b.verify(w)?
+        }
+        b.ready(slots)?
+        for role in 1..ROLES { for i in 0..241 {
+            if i % 60 == 0 { assert pooled(mut b, role, bytes(512, i))?.buffer.place is .System } else { let _ = b.begin_weight(role, 512)? }
+        } }
+        assert b.used() == all.system + all.video && count(m, "drm_nouveau_gem_new") == before + 4 && within(m)
+        // One more than was announced finds the blocks of its size full, and no room for another.
+        for size in [0x48000u64, 0x54000] { assert (try b.begin_weight(0, size)) is .Err(Error.Budget { need: n, left: 0 }) && n == whole_pages(size, .Visible)? }
+        // The kernel has as much of it as we think.
+        assert d.video()? == queue.VideoMemory { all: 12 << 30, used: all.video }
+        b.close()?
+        assert b.used() == 0 && left(m) == (0, 0) && calm(m) && d.video()?.used == 0
+    }
+}
+
+test "admission" {
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let need = announced()
+        let before = calls(m)
+        // One byte too few for the weights or for what comes later, in either memory. The kernel hears nothing, and nothing changes.
+        for (limits, later, want, room) in [
+            (Limits { video: need.video - 1, ..need }, NOTHING, need.video, need.video - 1), (Limits { system: need.system - 1, ..need }, NOTHING, need.system, need.system - 1)
+            (need, Limits { system: 0, video: 1 }, need.video + 1, need.video), (need, Limits { system: 1, video: 0 }, need.system + 1, need.system)
+            (need, Limits { system: 0, video: std.u64.MAX }, std.u64.MAX, need.video)
+        ] {
+            let b = Bank.with_limits(d, limits, 1)
+            b.place_role(0, .Visible)?
+            announce(mut b)?
+            for _ in 0..2 { assert (try b.admit(later)) is .Err(Error.Budget { need: n, left: r }) && n == want && r == room }
+            assert calls(m) == before && b.used() == 0 && made(b) == 0
+            // It is still the bank that it was.
+            assert b.left(.System) == limits.system && b.left(.Visible) == limits.video
+            b.close()?
+        }
+        // With one budget the two are added up.
+        let sum = need.system + need.video
+        for (budget, fits) in [(sum - 1, false), (sum, true)] {
+            let b = Bank.new(d, budget, 1)
+            b.place_role(0, .Visible)?
+            announce(mut b)?
+            let got = try b.admit(NOTHING)
+            if fits { assert got.is_ok() && b.left(.System) == 0 } else { assert got is .Err(Error.Budget { need: n, left: r }) && n == sum && r == budget }
+            b.close()?
+        }
+        // What is there already counts, and so does a weight that was not announced, after which it is too late.
+        let b = Bank.with_limits(d, need, 1)
+        announce(mut b)?
+        let _ = b.begin_weight(3, 512)?
+        assert (try b.admit(NOTHING)) is .Err(Error.TooLate)
+        b.close()?
+        assert left(m) == (0, 0) && within(m)
+    }
+    // Everything in `System`, as it is without `place_role`: only checked, and still taken as it comes.
+    let m = mock()
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.with_limits(d, Limits { system: 0x9000, video: STEP }, 1)
+        for _ in 0..3 { b.expect_weight(0, 0x2000)? }
+        assert (try b.admit(Limits { system: 0x4000, video: 0 })) is .Err(Error.Budget { need: 0xa000, left: 0x9000 })
+        let before = calls(m)
+        b.admit(Limits { system: 0x3000, video: STEP })?
+        // One question, how much of the card the CPU can reach, because the caller wants some of it.
+        assert calls(m) == before + 1 && b.used() == 0 && b.left(.System) == 0x3000
+        // Once is all, even if nothing was taken yet.
+        assert (try b.admit(NOTHING)) is .Err(Error.TooLate) && b.left(.System) == 0x3000
+        assert (try b.allocate(0x4000, .System)) is .Err(Error.Budget { need: 0x4000, left: 0x3000 })
+        let one = pooled(mut b, 0, bytes(0x2000, 1))?
+        assert made(b) == 1 && b.held[0].mapping.buffer.bytes == 0x6000 && one.buffer.place is .System && b.left(.System) == 0x3000
+        let _ = b.allocate(0x3000, .System)?
+        // Announced afterwards: there is no room for it, and none is kept either.
+        b.expect_weight(1, 0x1000)?
+        assert b.left(.System) == 0 && (try b.begin_weight(1, 0x1000)) is .Err(Error.Budget { need: 0x1000, left: 0 })
+        b.close()?
+        assert left(m) == (0, 0)
+    }
+}
+
+// nouveau shows the CPU a buffer on the card as a whole or not at all, so writing it in parts is no help.
+test "a buffer that the CPU cannot reach" {
+    // No aperture, one that is all the driver's, and one that is a byte short of a large page.
+    for (aperture, most) in [(0u64, 0u64), (1, 0), (DRIVER_APERTURE, 0), (DRIVER_APERTURE + STEP - 1, STEP - 1)] {
+        let m = mock()
+        defer done(move m)
+        m.with { mut k => k.aperture = .Some(aperture) }
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let b = Bank.with_limits(d, Limits { system: 0x2000, video: 4 * STEP }, 1)
+            let before = calls(m)
+            for _ in 0..2 {
+                assert (try b.allocate(1, .Visible)) is .Err(Error.Aperture { need: STEP, most: n }) && n == most
+                assert (try b.begin(1, .Visible)) is .Err(Error.Aperture { .. }) && (try b.admit(Limits { system: 0, video: STEP })) is .Err(Error.Aperture { .. })
+            }
+            // The kernel was asked once, and only asked. What the CPU does not touch is not concerned.
+            assert calls(m) == before + 1 && b.used() == 0
+            let _ = b.allocate(1, .Video)?
+            b.upload(b.allocate(5, .System)?, [1, 2, 3, 4, 5])?
+            b.admit(NOTHING)?
+            b.close()?
+            assert left(m) == (0, 0)
+        }
+    }
+
+    let m = mock()
+    defer done(move m)
+    // The third buffer gets a large page more than it needs, and that is one too many.
+    m.with { mut k =>
+        k.aperture = .Some(DRIVER_APERTURE + 3 * STEP)
+        k.grow = .Some((2, STEP))
+    }
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        // What it would be like without the look: the kernel gives the buffer, and the first byte fails.
+        let raw = d.buffer(DRIVER_APERTURE + 4 * STEP, .Visible, 9 << 32)?
+        assert (try d.write(raw, 0, [1])) is .Err(queue.Trouble.Refused(14)) && (try d.read(raw, 0, 1)) is .Err(queue.Trouble.Refused(14))
+        d.discard(raw)?
+
+        let b = Bank.with_limits(d, Limits { system: 0, video: 20 * STEP }, 1)
+        let table = b.allocate(3 * STEP, .Visible)?
+        b.write(table, 0, bytes(3 * STEP, 1))?
+        assert b.read(table, 0, 3 * STEP)? == bytes(3 * STEP, 1)
+        let before = calls(m)
+        assert (try b.allocate(3 * STEP + 1, .Visible)) is .Err(Error.Aperture { need: 0x80000, most: 0x60000 }) && calls(m) == before
+        assert (try b.allocate(3 * STEP, .Visible)) is .Err(Error.Aperture { need: 0x80000, most: 0x60000 })
+        assert calls(m) == before + 2 && b.used() == 3 * STEP && left(m) == (1, 1)
+
+        // Weights of which each could be reached, but not the block that they are planned in, then a table that is too large. All of it
+        // is refused before anything is taken.
+        let c = Bank.with_limits(d, Limits { system: 0, video: 20 * STEP }, 2)
+        c.place_role(0, .Visible)?
+        for _ in 0..3 { c.expect_weight(0, STEP)? }
+        assert (try c.admit(Limits { system: 0, video: 4 * STEP })) is .Err(Error.Aperture { need: 0x80000, most: 0x60000 }) && made(c) == 0
+        c.expect_weight(0, STEP)?
+        assert (try c.admit(NOTHING)) is .Err(Error.Aperture { need: 0x80000, most: 0x60000 }) && made(c) == 0 && c.used() == 0
+        c.close()?
+        // The same weights and a table that fits.
+        let c = Bank.with_limits(d, Limits { system: 0, video: 20 * STEP }, 3)
+        c.place_role(0, .Visible)?
+        for _ in 0..3 { c.expect_weight(0, STEP)? }
+        c.admit(Limits { system: 0, video: 3 * STEP })?
+        for i in 0..3 { assert keeps(c, d, pooled(mut c, 0, bytes(STEP, i))?, bytes(STEP, i))? }
+        assert made(c) == 1
+        c.close()?
+
+        // A kernel that does not know the question. That is no way to work, and nothing was taken.
+        let old = Bank.with_limits(d, Limits { system: STEP, video: 20 * STEP }, 4)
+        m.with { mut k => k.aperture = .None }
+        assert (try old.allocate(1, .Visible)) is .Err(Error.Kernel(.Aperture, .Refused(22))) && made(old) == 0
+        assert (try old.allocate(1, .System)) is .Err(Error.Ended(.Failed))
+        old.close()?
+        b.close()?
+        assert left(m) == (0, 0) && calm(m) && within(m)
+    }
+}
+
+// `admit` looks at the first block of a size alone, so none behind it may be larger. Here 2,720 weights fill whole large pages and 2,730
+// fit into a block, so the last 2,729 could go into one that is larger than the first.
+test "no block is larger than the first" {
+    let first: u64 = 2720 * 0x3000
+    for (short, fits) in [(0u64, true), (1, false)] {
+        let m = mock()
+        defer done(move m)
+        m.with { mut k => k.aperture = .Some(DRIVER_APERTURE + first - short) }
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let b = Bank.with_limits(d, Limits { system: 0, video: 4 * VIDEO_BLOCK }, 1)
+            b.place_role(0, .Visible)?
+            for _ in 0..5449 { b.expect_weight(0, 0x3000)? }
+            let got = try b.admit(NOTHING)
+            if fits { assert got.is_ok() && sizes_of(b) == [first, first, STEP] } else {
+                assert got is .Err(Error.Aperture { need: n, most: r }) && n == first && r == first - 1 && made(b) == 0 && count(m, "drm_nouveau_gem_new") == 0
+            }
+            b.close()?
+        }
+    }
+}
+
+// The arithmetic behind `batch`: for every size that a stream can have, a pool loses less than one large page.
+test "blocks on the card waste little" {
+    for pages in 1u64..600 {
+        let size = pages * 0x1000
+        for missing in [1u64, 7, 113, 1000, 5449] {
+            let lost: u64 = 0
+            let left_over = missing
+            let largest = whole_pages(batch(size, missing, .Visible) * size, .Visible)?
+            while left_over > 0 {
+                let count = batch(size, left_over, .Visible)
+                let real = whole_pages(count * size, .Visible)?
+                assert count > 0 && count <= left_over && (count == 1 || real <= VIDEO_BLOCK) && real <= largest
+                lost += real - count * size
+                left_over -= count
+            }
+            if size <= 0x100000 { assert lost < STEP }
+        }
+    }
+    // Memory of the CPU loses nothing, and its blocks are the ones that there always were.
+    assert batch(0x48000, 1000, .System) == BLOCK / 0x48000 && batch(0x48000, 3, .System) == 3 && batch(BLOCK + 0x1000, 9, .System) == 1 && batch(0x1000, 0, .System) == 1
+}
+
+test "blocks larger than planned" {
+    // The first of two blocks gets a large page more than it needs. That is room for another weight, or one page too many.
+    for (video, fits) in [(5 * STEP, true), (4 * STEP, false), (3 * STEP, false)] {
+        let m = mock()
+        defer done(move m)
+        m.with { mut k => k.grow = .Some((0, STEP)) }
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let b = Bank.with_limits(d, Limits { system: 0, video }, 1)
+            b.place_role(0, .Visible)?
+            b.place_role(1, .Visible)?
+            b.expect_weight(0, 2 * STEP)?
+            b.expect_weight(1, 0x1000)?
+            // Planned are three pages. The last of them is what the caller wants later, when there is room for that.
+            let later = Limits { system: 0, video: if video > 3 * STEP { STEP } else { 0 } }
+            let got = try b.admit(later)
+            if fits {
+                assert got.is_ok() && sizes_of(b) == [3 * STEP, STEP] && b.left(.Visible) == STEP
+                let w = pooled(mut b, 0, bytes(2 * STEP, 1))?
+                assert keeps(b, d, w, bytes(2 * STEP, 1))?
+            } else {
+                assert got is .Err(Error.Budget { .. }) && b.used() <= video && b.ended.is_none()
+            }
+            b.close()?
+            assert b.used() == 0 && left(m) == (0, 0) && within(m)
+        }
+    }
+}
+
+/// Limits with room for everything, two pools on the card and one beside them, then a table that is written twice. Also what `read`
+/// found in it at the end.
+priv fn video_scenario(mut b: Bank) -> (Went, Vec<u8>) needs { queue.Kernel } {
+    let went = Went { weights: [], error: .None }
+    let seen: Vec<u8> = []
+    let got = try {
+        b.place_role(0, .Visible)?
+        for size in [5000u64, 5000, 0x3000] { b.expect_weight(0, size)? }
+        b.expect_weight(1, 300)?
+        b.admit(Limits { system: 0, video: STEP })?
+        let table = b.allocate(STEP, .Visible)?
+        b.write(table, 100, bytes(700, 4))?
+        let load = b.begin_weight(0, 5000)?
+        b.append(load, bytes(5000, 1).view_of()[..4000])?
+        went.weights.push(pooled(mut b, 1, bytes(300, 2))?)
+        b.append(load, bytes(5000, 1).view_of()[4000..])?
+        went.weights.push(b.commit(load)?)
+        went.weights.push(pooled(mut b, 0, bytes(0x3000, 3))?)
+        b.write(table, 400, bytes(700, 5))?
+        seen = b.read(table, 100, 1000)?
+        b.verify(went.weights[1])?
+    }
+    if got is .Err(why) { went.error = .Some(why) }
+    (went, seen)
+}
+
+test "a fault in every call of video memory" {
+    let clean = mock()
+    defer done(move clean)
+    let from: u64 = 0
+    let to: u64 = 0
+    provide { queue.Kernel.Pretended(clean) } {
+        let d = started()?
+        from = calls(clean)
+        let b = Bank.with_limits(d, Limits { system: 0x1000, video: 3 * STEP }, 1)
+        assert video_scenario(mut b).0.error.is_none() && made(b) == 4 && b.left(.Visible) == 0 && b.left(.System) == 0
+        b.close()?
+        to = calls(clean)
+    }
+    // The load of `read`, before the look at a weight and what closing takes.
+    let looked = to - 4 * 3 - 2
+    // One question. Two blocks on the card, the table and a block beside them, each made and mapped. Two writes with a question, a store and a load,
+    // and one read without the store. Four parts and two runs of zeros, three looks and one more. Then four asked, unmapped, closed.
+    assert to - from == 1 + 4 * 2 + 2 * 3 + 2 + 4 + 2 + 4 + 4 * 3
+    let all_back: u64 = 0
+    let silent: u64 = 0
+    for how in [queue.How.Refuse(EIO), .Refuse(12), .Lie(EIO), .Vanish, .Mute, .Delay(3), .Slow(2), .Hollow] {
+        for at in from..to {
+            let m = mock()
+            defer done(move m)
+            m.with { mut k => k.faults.push(queue.Fault { at, how }) }
+            provide { queue.Kernel.Pretended(m) } {
+                let d = started()?
+                let b = Bank.with_limits(d, Limits { system: 0x1000, video: 3 * STEP }, 1)
+                let (went, seen) = video_scenario(mut b)
+                let usable = (try b.ready(went.weights)).is_ok()
+                // An answer that says nothing means a card that shows the CPU nothing. The bank goes on without it.
+                let blind = how is .Hollow && at == from
+                if blind { assert went.error is .Some(Error.Aperture { most: 0, .. }) && made(b) == 0 } else { assert usable == went.error.is_none() }
+                let quick = how is .Vanish | .Mute | .Delay(_)
+                if usable && !blind {
+                    // `write` compares, `read` has nothing to compare with. What it brings is only as good as the call.
+                    let right = seen.view_of()[..300] == bytes(700, 4).view_of()[..300] && seen.view_of()[300..] == bytes(700, 5)
+                    assert right || how is .Hollow && at == looked
+                    let before = calls(m)
+                    m.with { mut k => for f in mut k.faults { if f.at >= before { f.at += 3 } } }
+                    assert keeps(b, d, went.weights[0], bytes(300, 2))? && keeps(b, d, went.weights[1], bytes(5000, 1))? && keeps(b, d, went.weights[2], bytes(0x3000, 3))?
+                } else if quick { assert calls(m) == at + 1 }
+                let ended = try b.close()
+                let last = calls(m)
+                if quick {
+                    silent += 1
+                    assert last == at + (if usable { 4 } else { 1 }) && ended.is_err()
+                } else if ended.is_ok() {
+                    all_back += 1
+                    assert b.used() == 0
+                    if !(how is .Hollow) { assert left(m).1 == 0 }
+                } else { assert b.used() > 0 }
+                assert count(m, "drm_gem_close") <= made(b) && count(m, "drm_nouveau_vm_bind") <= 2 * made(b)
+                assert (try b.close()) is .Err(Error.Ended(_)) && calls(m) == last && calm(m) && within(m)
+            }
+        }
+    }
+    assert silent == 3 * (to - from) && all_back > 0
+}

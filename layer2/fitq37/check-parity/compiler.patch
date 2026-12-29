@@ -1,0 +1,840 @@
+diff --git a/layer2/fitq37/projection/compiler/compat_oracle.blood b/layer2/fitq37/projection/compiler/compat_oracle.blood
+new file mode 100644
+index 0000000..02c6702
+--- /dev/null
++++ b/layer2/fitq37/projection/compiler/compat_oracle.blood
+@@ -0,0 +1,63 @@
++namespace fitq37
++
++// What the kernels of build_compat have to give, bit for bit, computed on the CPU. They take the place of `rotate` and `project`
++// where a launch of those kernels is computed again. The weights come from oracle.blood.
++//
++// The order is that of the original engine's CPU code, but like the loop this multiplies the numbers of the scratch, which have
++// a scale. That code takes the scale off first. Both give the same bits as long as every rotated input is 0 or from 2^-41
++// up to 2^64 in size. Below that a product here is a subnormal and has fewer bits.
++
++/// What fitq_compat_input leaves in the scratch. Words that it does not write are 0.
++pub fn rotate_compat(signs: Vec<u32>, x: Vec<u32>) -> Vec<u32> fails { Refused } {
++    let out = rotate(signs, x)?
++    let n = x.len()
++    for b in 0..(n / 128) {
++        let v = [real(x[128 * b + i] ^ (if negative(signs, 128 * b + i) { 0x80000000 } else { 0 })) for i in 0..128]
++        transform(mut v, 1)
++        let sum: f64 = 0.0
++        for one in normed(v) { sum += one.to_f64() }
++        out[n + b] = sum.to_f32().to_bits()
++    }
++    out
++}
++
++/// y as FP32 bits, from the scratch of `rotate_compat`.
++pub fn project_compat(j: Job) -> Vec<u32> fails { Refused } {
++    let k = shape(j.code)
++    let words = k.tile / 4
++    if !fits(j) { fail .Input }
++    let total: f64 = 0.0
++    for b in 0..(j.inputs / 128) { total += real(j.scratch[j.inputs + b]).to_f64() }
++    let middle = total * real(k.centre.to_u32()).to_f64() // less than 0
++    let unscale = real(UNSCALE.to_u32()).to_f64()
++    let unit = real(k.unit.to_u32()).to_f64()
++
++    let out: Vec<u32> = []
++    for block in 0..(j.rows / 128) {
++        let plain = stored_block(j, block)
++        let v: Vec<f32> = []
++        for i in 0..128 {
++            let acc: f64 = 0.0
++            for c in 0..(j.inputs / 16) {
++                let at = (c * 8 + i / 16) * words
++                let tile = plain.view_of()[at..(at + words)]
++                // The second eight products are fused into the first eight, and these sums follow each other.
++                let eight = [real(j.scratch[16 * c + n]) * small_level(k, tile, i % 16, n) for n in 0..8]
++                for n in 0..8 { eight[n] = std.f32.fma(real(j.scratch[16 * c + 8 + n]), small_level(k, tile, i % 16, 8 + n), eight[n]) }
++                let sum = eight[0]
++                for n in 1..8 { sum += eight[n] }
++                acc += sum.to_f64()
++            }
++            v.push(((acc * unscale + middle) * unit * real(j.row_scales[128 * block + i]).to_f64()).to_f32())
++        }
++        transform(mut v, 1)
++        v = normed(v)
++        for i in 0..128 {
++            let row = 128 * block + i
++            let kept = j.mask.is_empty() || j.mask[row] != 0
++            let sign: u32 = if negative(j.output_signs, row) { 0x80000000 } else { 0 }
++            out.push(if kept { v[i].to_bits() ^ sign } else { 0 })
++        }
++    }
++    out
++}
+diff --git a/layer2/fitq37/projection/compiler/compat_tests.blood b/layer2/fitq37/projection/compiler/compat_tests.blood
+new file mode 100644
+index 0000000..e205f2e
+--- /dev/null
++++ b/layer2/fitq37/projection/compiler/compat_tests.blood
+@@ -0,0 +1,103 @@
++namespace fitq37
++
++// Observed words of NVIDIA's compiler for the forms that only the kernels in the order of the original engine have, from its
++// listing of ../../check-parity/fp64.cu.
++test "FP64 words are those of NVIDIA" {
++    let seen = [
++        (0xe5400000051c2c22u64, Inst { op: .Widen, d: 8, b: 10 }),
++        (0xe5400000071c385a, Inst { op: .Narrow, d: 22, b: 14 }),
++        (0xe3800000041c080a, Inst { op: .DAdd, d: 2, a: 2, b: 8 }),
++        (0xe3810000081c2042, Inst { op: .DSub, d: 16, a: 8, b: 16 }),
++        (0xe4000000051c7072, Inst { op: .DMul, d: 28, a: 28, b: 10 }),
++        (0x78b803e1819c1826, Inst { op: .Take, d: 9, a: 6, imm: 3 }),
++    ]
++    for (seen_word, i) in seen { assert pack(i)? == seen_word }
++}
++
++test "FP64 operands are pairs" {
++    let add = Inst { op: .DAdd, d: 4, a: 6, b: 8 }
++    assert !refused(add)
++    for r in [5u64, 254, 255, VIRTUAL] {
++        assert refused(Inst { d: r, ..add })
++        assert refused(Inst { a: r, ..add })
++        assert refused(Inst { b: r, ..add })
++    }
++    assert refused(Inst { op: .Widen, d: 5, b: 6 })
++    assert !refused(Inst { op: .Widen, d: 6, b: 5 })
++    assert refused(Inst { op: .Narrow, d: 6, b: 5 })
++    assert !refused(Inst { op: .Narrow, d: 5, b: 6 })
++    assert !refused(Inst { op: .Take, d: 1, a: 2, imm: 31 })
++    assert refused(Inst { op: .Take, d: 1, a: 2, imm: 32 })
++}
++
++test "waits cover FP64 and conversions" {
++    let add = Inst { op: .DAdd, d: 4, a: 6, b: 8 }
++    // Either half of a result, and either half of an operand.
++    for r in [4u64, 5] { assert apart(add, Inst { op: .MovReg, d: 20, b: r })? == 11 }
++    for r in [4u64, 5] { assert apart(add, Inst { op: .MovReg, d: r, b: 20 })? == 11 }
++    for r in 6u64..10 { assert apart(add, Inst { op: .MovReg, d: r, b: 20 })? == 2 }
++    assert apart(Inst { op: .DMul, ..add }, Inst { op: .Narrow, d: 20, b: 4 })? == 11
++    assert apart(Inst { op: .DMul, ..add }, Inst { op: .MovReg, d: 9, b: 20 })? == 4
++    assert apart(Inst { op: .Widen, d: 4, b: 9 }, add)? == 10
++    assert apart(Inst { op: .Widen, d: 4, b: 9 }, Inst { op: .MovReg, d: 9, b: 20 })? == 2
++    assert apart(Inst { op: .Take, d: 9, a: 3, imm: 7 }, Inst { op: .Widen, d: 4, b: 9 })? == 26
++    // Two conversions that have nothing to do with each other.
++    for first in [Inst { op: .Widen, d: 4, b: 9 }, Inst { op: .Narrow, d: 4, b: 10 }] {
++        for second in [Inst { op: .Widen, d: 12, b: 14 }, Inst { op: .Narrow, d: 12, b: 14 }] { assert apart(first, second)? == 4 }
++        assert apart(first, Inst { op: .MovReg, d: 20, b: 21 })? == 1
++    }
++}
++
++test "every kernel builds in the order of the original engine" {
++    for vectors in 1u64..=2 { for k in ALL {
++        let b = build_compat(k, vectors)?
++        assert b.kernel == k && b.vectors == vectors && b.order == .Compat
++        assert b.words != compile(k, vectors)?.words
++        assert b.words == program(b.name())?.words
++        assert b.registers <= 160
++        for block in source(k, vectors, .Compat).blocks { assert [i for i in arrange(block, REACH_FUSED) if i.op != .Idle].len() == block.len() }
++    } }
++    assert build_compat(.Input, 1)?.name() == "fitq_compat_input"
++    assert build_compat(.Project(.Fq5p5), 2)?.name() == "fitq_compat_project2_fq5p5"
++    for vectors in [0u64, 3] { assert (try build_compat(.Input, vectors)) is .Err(Refused.Name) }
++    assert build(.Input)?.order == .Card && build_pair(.Input)?.order == .Card
++}
++
++test "the CPU reference adds up like the original engine" {
++    // Behind the transform the first four numbers are 2^20, 1, 1 and -2^20 times the norm. In FP32 the ones lose most of their bits.
++    let x: Vec<f32> = Vec.filled(128, 0.0)
++    x[0] = 1048576.0
++    x[1] = 1.0
++    x[2] = 1.0
++    x[3] = -1048576.0
++    transform(mut x, 1)
++    let signs: Vec<u32> = Vec.filled(4, 0)
++    let words = [(v / 128.0).to_bits() for v in x]
++    let card = rotate(signs, words)?
++    let compat = rotate_compat(signs, words)?
++    assert card.view_of()[0..128] == compat.view_of()[0..128]
++    assert real(compat[128]) == 2.0 * real(0x3db504f3)
++    assert card[128] != compat[128]
++    assert compat.view_of()[129..256] == card.view_of()[129..256]
++    assert (try rotate_compat(signs, [0, 0])) is .Err(Refused.Input)
++}
++
++test "the CPU reference takes the jobs that the other one takes" {
++    let j = Job {
++        code: .Fq2, rows: 128, inputs: 128, streams: Vec.filled(1024, 0), row_scales: Vec.filled(128, 0x3f800000), output_signs: Vec.filled(4, 0)
++        mask: [], scratch: Vec.filled(256, 0),
++    }
++    assert project_compat(j)? == project(j)?
++    // A sum of inputs of 1 and levels of 0: each row is -22.5 times the unit, and the transform gives it all to the first one.
++    j.scratch[128] = 0x3f800000
++    let y = project_compat(j)?
++    assert [i for i in 0..128 if y[i] & 0x7fffffff != 0] == [0]
++    j.mask = Vec.filled(127, 1)
++    assert (try project_compat(j)) is .Err(Refused.Input)
++}
++
++test "the scale of the sums is a power of two" {
++    let one = std.f64.from_bits(SCALED)
++    for _ in 0..85 { one += one }
++    assert one == 1.0
++}
+diff --git a/layer2/fitq37/projection/compiler/isa.blood b/layer2/fitq37/projection/compiler/isa.blood
+index 3510b8c..8fde97f 100644
+--- a/layer2/fitq37/projection/compiler/isa.blood
++++ b/layer2/fitq37/projection/compiler/isa.blood
+@@ -54,6 +54,13 @@ priv enum Op {
+     FSub
+     FMul
+     FMulImm
++    /// F2F.F64.F32 and F2F.F32.F64, the second with one rounding to the nearest
++    Widen
++    Narrow
++    /// FP64 in pairs of registers, the lower word in the even one: a + b, a - b, a * b
++    DAdd
++    DSub
++    DMul
+     /// ICMP.NE: c != 0 ? a : b
+     Pick
+     /// ISETP p = a != b, and the two without a sign: a > b, a >= b
+@@ -72,6 +79,8 @@ priv enum Op {
+     Quad
+     /// SHFL.IDX with 0x1f: a of lane b & 31
+     Fetch
++    /// The same with the number of the lane as a literal
++    Take
+     /// MOV RZ, RZ. Takes a place and does nothing.
+     Idle
+     Branch
+@@ -94,7 +103,7 @@ priv struct Inst {
+ 
+ /// What the literal of a form may be. All but `Bank` and `Scale` sit at bit 23 as they are.
+ @derive(Copy, Eq)
+-priv enum Literal { Absent, Word, Shift, Selector, Special, Lane, Bank, Memory, Distance }
++priv enum Literal { Absent, Word, Shift, Selector, Special, Lane, AnyLane, Bank, Memory, Distance }
+ 
+ /// How many registers each position names, and every bit that is not an operand.
+ @derive(Copy)
+@@ -138,6 +147,11 @@ priv fn form(op: Op) -> Form {
+         .FSub => Form { base: 0xe2c1000000000002, d: 1, a: 1, b: 1 },
+         .FMul => Form { base: 0xe340000000000002, d: 1, a: 1, b: 1 },
+         .FMulImm => Form { base: 0x2000000000000002, d: 1, a: 1, literal: .Word },
++        .Widen => Form { base: 0xe540000000002c02, d: 2, b: 1 },
++        .Narrow => Form { base: 0xe540000000003802, d: 1, b: 2 },
++        .DAdd => Form { base: 0xe380000000000002, d: 2, a: 2, b: 2 },
++        .DSub => Form { base: 0xe381000000000002, d: 2, a: 2, b: 2 },
++        .DMul => Form { base: 0xe400000000000002, d: 2, a: 2, b: 2 },
+         .Pick => Form { base: 0xda58000000000002, d: 1, a: 1, b: 1, c: 1 },
+         .TestNe => Form { base: 0xdb581c000000001e, a: 1, b: 1 },
+         .TestGt => Form { base: 0xdb401c000000001e, a: 1, b: 1 },
+@@ -150,6 +164,7 @@ priv fn form(op: Op) -> Form {
+         .Swap => Form { base: 0x78b803e780000002, d: 1, a: 1, literal: .Lane },
+         .Quad => Form { base: 0x78bb83e100000002, d: 1, a: 1, b: 1 },
+         .Fetch => Form { base: 0x78b803e100000002, d: 1, a: 1, b: 1 },
++        .Take => Form { base: 0x78b803e180000002, d: 1, a: 1, literal: .AnyLane },
+         .Idle => Form { base: 0xe4c03c007f8003fe },
+         .Branch => Form { base: 0x120000000000003c, literal: .Distance },
+         .Exit => Form { base: 0x180000000000003c },
+@@ -159,7 +174,9 @@ priv fn form(op: Op) -> Form {
+ priv fn is_test(op: Op) -> bool { op is .TestNe | .TestGt | .TestGe }
+ priv fn is_load(op: Op) -> bool { op is .Load32 | .Load64 | .Load128 }
+ priv fn is_store(op: Op) -> bool { op is .Store32 | .Store128 }
+-priv fn is_exchange(op: Op) -> bool { op is .Swap | .Quad | .Fetch }
++priv fn is_exchange(op: Op) -> bool { op is .Swap | .Quad | .Fetch | .Take }
++priv fn is_wide(op: Op) -> bool { op is .DAdd | .DSub | .DMul }
++priv fn is_conversion(op: Op) -> bool { op is .Widen | .Narrow }
+ 
+ /// The request or the program is outside what this compiler covers. Nothing was emitted.
+ @derive(Copy, Eq, std.Show)
+@@ -193,6 +210,7 @@ priv fn literal_fits(kind: Literal, v: u64) -> bool {
+         .Selector => v & 0x7777 == v,
+         .Special => v == 0x21 || v == 0x25 || v == 0x26,
+         .Lane => v == 1 || v == 2 || v == 4 || v == 8 || v == 16,
++        .AnyLane => v < 32,
+         .Bank => v % 4 == 0 && v < 0x200,
+         // Larger offsets are in no listing.
+         .Memory => v % 4 == 0 && v <= 0x180,
+@@ -220,6 +238,8 @@ priv fn pack(i: Inst) -> u64 fails { Refused } {
+ /// Predicates and the carry flag as places behind the registers, for everything that follows values.
+ priv const FLAGS: u64 = 0x8000
+ priv const CARRY: u64 = 0x8008
++/// The unit of the conversions, which each of them takes. See CONVERSIONS_APART.
++priv const CONVERTER: u64 = 0x8009
+ 
+ @derive(Eq)
+ priv struct Touched { reads: Vec<u64>, writes: Vec<u64> }
+@@ -236,5 +256,6 @@ priv fn touches(i: Inst) -> Touched {
+     if f.reads_carry { reads.push(CARRY) }
+     if is_test(i.op) { writes.push(FLAGS + i.p) }
+     if f.writes_carry { writes.push(CARRY) }
++    if is_conversion(i.op) { writes.push(CONVERTER) }
+     Touched { reads, writes }
+ }
+diff --git a/layer2/fitq37/projection/compiler/kernel.blood b/layer2/fitq37/projection/compiler/kernel.blood
+index dbe7559..26a4ed1 100644
+--- a/layer2/fitq37/projection/compiler/kernel.blood
++++ b/layer2/fitq37/projection/compiler/kernel.blood
+@@ -32,8 +32,9 @@ pub fn kernel(name: str) -> Kernel fails { Refused } {
+ /// each 128 rows (or inputs) along x, and no shared memory. Any other shape ends without a store.
+ pub struct Built {
+     pub kernel: Kernel
+-    /// The vectors that a launch projects: 1, or 2 from `build_pair`. Kernel and vectors together name a program.
++    /// The vectors that a launch projects: 1, or 2 from `build_pair`. Kernel, vectors and order together name a program.
+     pub vectors: u64
++    pub order: Order
+     /// Control words, instructions and the ending, a multiple of 64 bytes.
+     pub words: Vec<u64>
+     pub registers: u64
+@@ -63,31 +64,42 @@ pub fn build(k: Kernel) -> Built fails { Refused } { compile(k, 1)? }
+ /// Streams, scales, signs and mask are there once, for both. Each vector gets the bits that `build(k)` gives it alone.
+ pub fn build_pair(k: Kernel) -> Built fails { Refused } { compile(k, 2)? }
+ 
+-priv fn compile(k: Kernel, vectors: u64) -> Built fails { Refused } {
+-    let d = source(k, vectors)
+-    let fused = vectors > 1
++/// The kernel for 1 or 2 vectors in the order of the original engine. It takes the launch of `build(k)`, or of `build_pair(k)`
++/// for two.
++pub fn build_compat(k: Kernel, vectors: u64) -> Built fails { Refused } {
++    if vectors != 1 && vectors != 2 { fail .Name }
++    compile(k, vectors, .Compat)?
++}
++
++priv fn compile(k: Kernel, vectors: u64, order: Order = .Card) -> Built fails { Refused } {
++    let d = source(k, vectors, order)
++    // More registers cost nothing with one warp a block. Only the kernels that came first keep to few.
++    let fused = vectors > 1 || order == .Compat
+     let blocks = [arrange(b, if fused { REACH_FUSED } else { REACH }) for b in d.blocks]
+     let registers = place_values(mut blocks, (d.next - VIRTUAL) / 4, fused)?
+     let b = finish(k, blocks, registers)?
+     b.vectors = vectors
++    b.order = order
+     b
+ }
+ 
+ /// The name of a program. A fused one has the number of its vectors behind the first word, as in fitq_project2_fq4.
+-priv fn name_of(k: Kernel, vectors: u64) -> str {
++priv fn name_of(k: Kernel, vectors: u64, order: Order = .Card) -> str {
+     let one = k.name()
++    if order == .Compat { return "fitq_compat${name_of(k, vectors)[4..]}" }
+     if vectors == 1 { return one }
+     let head: u64 = if k == .Input { "fitq_input".len() } else { "fitq_project".len() }
+     "${one[0..head]}$vectors${one[head..one.len()]}"
+ }
+ 
+-pub fn Built.name(b: Built) -> str { name_of(b.kernel, b.vectors) }
++pub fn Built.name(b: Built) -> str { name_of(b.kernel, b.vectors, b.order) }
+ 
+ /// The program of this name, for one vector or for two.
+ pub fn program(name: str) -> Built fails { Refused } {
+     for k in ALL {
+         if name_of(k, 1) == name { return build(k)? }
+         if name_of(k, 2) == name { return build_pair(k)? }
++        for vectors in 1..=2 { if name_of(k, vectors, .Compat) == name { return build_compat(k, vectors)? } }
+     }
+     fail .Name
+ }
+@@ -124,7 +136,7 @@ priv fn finish(k: Kernel, blocks: Vec<Vec<Inst>>, registers: u64) -> Built fails
+     if n % 7 == 0 { words.push(0x0800000000000000) }
+     words.push(SELF_BRANCH)
+     while words.len() % 8 != 0 { words.push(NOP) }
+-    Built { kernel: k, vectors: 1, words, registers, count, exits, block_reads, waits }
++    Built { kernel: k, vectors: 1, order: .Card, words, registers, count, exits, block_reads, waits }
+ }
+ 
+ priv fn waits_of(blocks: Vec<Vec<Inst>>) -> Vec<u64> fails { Refused } {
+diff --git a/layer2/fitq37/projection/compiler/main.blood b/layer2/fitq37/projection/compiler/main.blood
+index 88e0c83..7ec3801 100644
+--- a/layer2/fitq37/projection/compiler/main.blood
++++ b/layer2/fitq37/projection/compiler/main.blood
+@@ -5,6 +5,7 @@ namespace fitq37
+ priv const USAGE: str = """
+ usage: fitq37 kernels             names, one a line
+        fitq37 pairs               the names of the fused kernels for two vectors
++       fitq37 compat              the names of those that round like the CPU side of the original engine, for one and for two
+        fitq37 code KERNEL         the code section, 64-bit little-endian words
+        fitq37 cubin KERNEL...     an ELF image with these kernels, or with every one of `kernels` for `all`
+        fitq37 listing KERNEL      address, word and cycles to the next instruction
+@@ -23,7 +24,7 @@ priv fn take(input: std.bytes.Bytes, mut at: u64, n: u64) -> Vec<u32> fails { Re
+ /// Three words: rows, inputs, 1 with a mask and else 0. Then the arrays in the order of the arguments of the kernel, each
+ /// little-endian and without a gap: input signs and x for fitq_input (with 0 rows), and for the others streams, row
+ /// scales, output signs, mask (one byte a row) and scratch.
+-priv fn oracle(k: Kernel, input: std.bytes.Bytes) -> Vec<u32> fails { Refused } {
++priv fn oracle(k: Kernel, order: Order, input: std.bytes.Bytes) -> Vec<u32> fails { Refused } {
+     let at: u64 = 0
+     let head = take(input, mut at, 3)?
+     let rows = head[0].to_u64()
+@@ -40,13 +41,14 @@ priv fn oracle(k: Kernel, input: std.bytes.Bytes) -> Vec<u32> fails { Refused }
+         }
+         let scratch = take(input, mut at, inputs + 128)?
+         if at != input.len() { fail .Input }
+-        return project(Job { code, rows, inputs, streams, row_scales, output_signs, mask, scratch })?
++        let j = Job { code, rows, inputs, streams, row_scales, output_signs, mask, scratch }
++        return if order == .Compat { project_compat(j)? } else { project(j)? }
+     }
+     if rows != 0 || head[2] != 0 { fail .Input }
+     let signs = take(input, mut at, inputs / 32)?
+     let x = take(input, mut at, inputs)?
+     if at != input.len() { fail .Input }
+-    rotate(signs, x)?
++    if order == .Compat { rotate_compat(signs, x)? } else { rotate(signs, x)? }
+ }
+ 
+ priv fn hex(v: u64, digits: u64) -> str {
+@@ -84,6 +86,8 @@ pub fn main() -> u8 {
+                 for k in ALL { out.push_str("${k.name()}\n") }
+             } else if args.len() == 1 && args[0] == "pairs" {
+                 for k in ALL { out.push_str("${name_of(k, 2)}\n") }
++            } else if args.len() == 1 && args[0] == "compat" {
++                for vectors in 1..=2 { for k in ALL { out.push_str("${name_of(k, vectors, .Compat)}\n") } }
+             } else if args.len() == 2 && args[0] == "code" {
+                 out = program(args[1])?.bytes()
+             } else if args.len() == 2 && args[0] == "listing" {
+@@ -91,8 +95,9 @@ pub fn main() -> u8 {
+             } else if args.len() > 1 && args[0] == "cubin" {
+                 out = image(chosen(args.view_of()[1..args.len()])?)?
+             } else if args.len() == 2 && args[0] == "oracle" {
+-                let k = kernel(args[1])?
+-                for w in oracle(k, std.sys.Stdio.read_all_bytes(1 << 31)?)? { out.push_u32_le(w) }
++                let compat = args[1].starts_with("fitq_compat")
++                let k = kernel(if compat { "fitq${args[1]["fitq_compat".len()..args[1].len()]}" } else { args[1] })?
++                for w in oracle(k, if compat { .Compat } else { .Card }, std.sys.Stdio.read_all_bytes(1 << 31)?)? { out.push_u32_le(w) }
+             } else {
+                 std.sys.Stdio.eprintln(USAGE)
+                 return 2
+diff --git a/layer2/fitq37/projection/compiler/oracle.blood b/layer2/fitq37/projection/compiler/oracle.blood
+index 0f00b3a..27b3b0a 100644
+--- a/layer2/fitq37/projection/compiler/oracle.blood
++++ b/layer2/fitq37/projection/compiler/oracle.blood
+@@ -149,15 +149,37 @@ priv fn extra_bits(k: Shape, tile: [u32], step: u64, lane: u64) -> u32 {
+     (tile[ring + step / steps] >> (lane + k.fine * (step % steps)).to_u32()) & ((1 << k.fine) - 1).to_u32()
+ }
+ 
++priv fn fits(j: Job) -> bool {
++    whole(j.rows, MOST_ROWS) && whole(j.inputs, MOST_INPUTS)
++        && j.streams.len() == j.inputs / 16 * (j.rows / 16) * (shape(j.code).tile / 4) && j.row_scales.len() == j.rows
++        && j.output_signs.len() == j.rows / 32 && (j.mask.is_empty() || j.mask.len() == j.rows)
++        && j.scratch.len() == j.inputs + 128
++}
++
++/// The eight tiles of a block of 128 rows for all inputs, as they are stored.
++priv fn stored_block(j: Job, block: u64) -> Vec<u32> {
++    let k = shape(j.code)
++    let words = k.tile / 4
++    let plain: Vec<u32> = []
++    for c in 0..(j.inputs / 16) {
++        let at = (c * (j.rows / 16) + 8 * block) * words
++        let eight = j.streams.view_of()[at..(at + 8 * words)]
++        for t in 0..8 { for w in 0..words { plain.push(stored(k, eight, t, w)) } }
++    }
++    plain
++}
++
++/// The level of a weight as a subnormal: the scratch has the factor that makes up for it. Byte 3 is read from place 0.
++priv fn small_level(k: Shape, tile: [u32], row: u64, input: u64) -> f32 {
++    let place = if input % 4 == 3 { 0 } else { 8 * (input % 4) }
++    real(level(k, tile, row, input) << place.to_u32())
++}
++
+ /// y as FP32 bits.
+ pub fn project(j: Job) -> Vec<u32> fails { Refused } {
+     let k = shape(j.code)
+     let words = k.tile / 4
+-    let right = whole(j.rows, MOST_ROWS) && whole(j.inputs, MOST_INPUTS)
+-        && j.streams.len() == j.inputs / 16 * (j.rows / 16) * words && j.row_scales.len() == j.rows
+-        && j.output_signs.len() == j.rows / 32 && (j.mask.is_empty() || j.mask.len() == j.rows)
+-        && j.scratch.len() == j.inputs + 128
+-    if !right { fail .Input }
++    if !fits(j) { fail .Input }
+ 
+     let sums: Vec<f32> = [real(0) for _ in 0..128]
+     for b in 0..(j.inputs / 128) { sums[b] = real(j.scratch[j.inputs + b]) }
+@@ -169,13 +191,7 @@ pub fn project(j: Job) -> Vec<u32> fails { Refused } {
+ 
+     let out: Vec<u32> = []
+     for block in 0..(j.rows / 128) {
+-        // The eight tiles of the block for all inputs, as they are stored.
+-        let plain: Vec<u32> = []
+-        for c in 0..(j.inputs / 16) {
+-            let at = (c * (j.rows / 16) + 8 * block) * words
+-            let eight = j.streams.view_of()[at..(at + 8 * words)]
+-            for t in 0..8 { for w in 0..words { plain.push(stored(k, eight, t, w)) } }
+-        }
++        let plain = stored_block(j, block)
+         let v: Vec<f32> = []
+         let f: Vec<f32> = []
+         for i in 0..128 {
+@@ -184,12 +200,7 @@ pub fn project(j: Job) -> Vec<u32> fails { Refused } {
+             for c in 0..(j.inputs / 16) {
+                 let at = (c * 8 + i / 16) * words
+                 let tile = plain.view_of()[at..(at + words)]
+-                for input in 0..16 {
+-                    // As a subnormal: the scratch has the factor that makes up for it. Byte 3 is read from place 0.
+-                    let place = if input % 4 == 3 { 0 } else { 8 * (input % 4) }
+-                    let weight = real(level(k, tile, row % 16, input) << place.to_u32())
+-                    acc = std.f32.fma(real(j.scratch[16 * c + input]), weight, acc)
+-                }
++                for input in 0..16 { acc = std.f32.fma(real(j.scratch[16 * c + input]), small_level(k, tile, row % 16, input), acc) }
+             }
+             v.push(std.f32.fma(all, centre, acc * real(UNSCALE.to_u32())))
+             f.push(real(j.row_scales[row]) * real(k.unit.to_u32()))
+diff --git a/layer2/fitq37/projection/compiler/order.blood b/layer2/fitq37/projection/compiler/order.blood
+index 7bb373c..036e975 100644
+--- a/layer2/fitq37/projection/compiler/order.blood
++++ b/layer2/fitq37/projection/compiler/order.blood
+@@ -29,7 +29,9 @@ priv fn edges(block: Vec<Inst>) -> Vec<Vec<Edge>> {
+             }
+         }
+         for place in t.writes {
+-            if writer.lookup(place) is .Some(w) { out[w].push(Edge { to: n, cycles: latency(block[w].op) }) }
++            if writer.lookup(place) is .Some(w) {
++                out[w].push(Edge { to: n, cycles: if place == CONVERTER { CONVERSIONS_APART } else { latency(block[w].op) } })
++            }
+             for r in readers.lookup(place) ?? [] { if r != n { out[r].push(Edge { to: n, cycles: hold(block[r].op) }) } }
+         }
+         for r in t.reads {
+diff --git a/layer2/fitq37/projection/compiler/source.blood b/layer2/fitq37/projection/compiler/source.blood
+index c36d906..f87126e 100644
+--- a/layer2/fitq37/projection/compiler/source.blood
++++ b/layer2/fitq37/projection/compiler/source.blood
+@@ -27,6 +27,15 @@ pub enum Kernel {
+     Project(Code)
+ }
+ 
++/// Whose order of additions a kernel has.
++@derive(Copy, Eq, std.Show)
++pub enum Order {
++    /// That of the kernels that NVIDIA's compiler made: one FP32 sum a row
++    Card
++    /// That of the CPU side of the original engine
++    Compat
++}
++
+ /// What sets the codes apart.
+ @derive(Eq)
+ priv struct Shape {
+@@ -238,7 +247,7 @@ priv fn turned(mut d: Draft, bits: u64, r: u64) -> u64 {
+     if r == 0 { top } else { d.with(.AndImm, top, SIGN) }
+ }
+ 
+-priv fn input_source(vectors: u64) -> Draft {
++priv fn input_source(vectors: u64, order: Order) -> Draft {
+     let d = Draft.new()
+     let s = start(mut d, vectors)
+     d.refuse(.TestGe, s.block, d.with(.ShrImm, s.inputs, 7))
+@@ -277,8 +286,9 @@ priv fn input_source(vectors: u64) -> Draft {
+         for r in 0..4 { d.put(Inst { op: .FMulImm, d: out + r, a: v[t][r], imm: scales[r] }) }
+         d.put(Inst { op: .Store128, d: out, a: d.address(SCRATCH, scratch[t]) })
+     }
+-    let ones = [d.of(.FAdd, d.of(.FAdd, w[0], w[1]), d.of(.FAdd, w[2], w[3])) for w in v]
+-    let sum = totals(mut d, ones)
++    let sum = if order == .Compat { in_series(mut d, v) } else {
++        totals(mut d, [d.of(.FAdd, d.of(.FAdd, w[0], w[1]), d.of(.FAdd, w[2], w[3])) for w in v])
++    }
+     let sums = d.repeated(d.of(.Add, d.with(.ShlImm, s.inputs, 2), d.with(.ShlImm, s.block, 2)), apart, vectors)
+     let places = [d.address(SCRATCH, p) for p in sums]
+     // Lane 0 alone writes the sums.
+@@ -427,7 +437,7 @@ priv fn spread(mut d: Draft, theirs: u64, mine: u64, far: u64) -> u64 {
+     v
+ }
+ 
+-priv fn project_source(code: Code, vectors: u64) -> Draft {
++priv fn project_source(code: Code, vectors: u64, order: Order) -> Draft {
+     let k = shape(code)
+     let how = layout(k)
+     // The words of eight tiles, the rows of a block, lie among each other.
+@@ -486,9 +496,9 @@ priv fn project_source(code: Code, vectors: u64) -> Draft {
+         finder.half = d.with(.ShrImm, s.lane, 1)
+         finder.turn = d.with(.ShlImm, d.with(.AndImm, s.lane, 1), 4)
+     }
+-    // Four sums for each vector.
++    // Four sums for each vector, of one word or of two.
+     let acc: Vec<u64> = []
+-    for _ in 0..vectors {
++    for _ in 0..(if order == .Compat { 2 * vectors } else { vectors }) {
+         let zeros = d.value()
+         for r in 0..4 { d.put(Inst { op: .MovReg, d: zeros + r, b: ZERO }) }
+         acc.push(zeros)
+@@ -539,6 +549,7 @@ priv fn project_source(code: Code, vectors: u64) -> Draft {
+     }
+     d.put(Inst { op: .AddImm, d: left, a: left, imm: 0xffffffff })
+     let words = ring_words(mut d, finder, word, fifth)
++    let eight = [Eight.new() for _ in 0..(4 * vectors)]
+     // One state for each row, for as long as its step lasts.
+     let states: [u64; 4] = [0, 0, 0, 0]
+     for q in 0..4 { for r in 0..4 {
+@@ -554,12 +565,42 @@ priv fn project_source(code: Code, vectors: u64) -> Draft {
+                 v
+             } else { d.with(.AndImm, u, 0xff << (8 * i)) }
+             // One weight, and the same input of each vector.
+-            for t in 0..vectors { d.put(Inst { op: .Fma, d: acc[t] + r, a: x[t][q] + i, b: byte, c: acc[t] + r }) }
++            for t in 0..vectors {
++                if order == .Compat { eight[4 * t + r].weigh(mut d, 4 * q + i, x[t][q] + i, byte, wide_sum(acc, t, r)) }
++                else { d.put(Inst { op: .Fma, d: acc[t] + r, a: x[t][q] + i, b: byte, c: acc[t] + r }) }
++            }
+         }
+     } }
+     d.put(Inst { op: .TestNe, a: left, b: ZERO, p: 0 })
+     d.leave(Inst { op: .Branch, when: 0, imm: turn })
++    let sums = Sums { acc, apart, vectors }
++    if order == .Compat { compat_end(mut d, k, s, at, sums) } else { card_end(mut d, k, s, at, sums) }
++    d
++}
+ 
++/// What the loop leaves: the sums of every row, and the bytes from the inputs of one vector to those of the next.
++priv struct Sums { acc: Vec<u64>, apart: u64, vectors: u64 }
++
++/// What the four rows of a lane bring besides their weights. `bytes` is the place of the first one in `y`.
++@derive(Copy)
++priv struct Rows { bytes: u64, scale: u64, bits: u64, keep: u64 }
++
++priv fn row_facts(mut d: Draft, at: u64) -> Rows {
++    let scale = d.value()
++    let bytes = d.with(.ShlImm, at, 4)
++    d.put(Inst { op: .Load128, d: scale, a: d.address(ROW_SCALES, bytes) })
++    let bits = sign_word(mut d, OUTPUT_SIGNS, at)
++    // No mask is a mask of ones.
++    let keep = d.fresh(.MovImm, 0x01010101)
++    let mask = d.address(MASK, d.with(.ShlImm, at, 2))
++    d.put(Inst { op: .TestNe, a: d.of(.Or, d.fresh(.MovBank, MASK), d.fresh(.MovBank, MASK + 4)), b: ZERO, p: 4 })
++    d.put(Inst { op: .Load32, d: keep, a: mask, when: 4 })
++    Rows { bytes, scale, bits, keep }
++}
++
++/// The centre off, the scales on and the transform, in FP32.
++priv fn card_end(mut d: Draft, k: Shape, s: Start, at: u64, all_rows: Sums) {
++    let (acc, apart, vectors) = (all_rows.acc.clone(), all_rows.apart, all_rows.vectors)
+     // The centre: up to 128 sums of 128 inputs, four a lane.
+     let groups = d.with(.ShrImm, s.inputs, 7)
+     let first_sum = d.of(.Add, d.with(.ShlImm, s.inputs, 2), d.with(.ShlImm, s.lane, 2))
+@@ -579,15 +620,7 @@ priv fn project_source(code: Code, vectors: u64) -> Draft {
+             d.put(Inst { op: .FAdd, d: all[t], a: all[t], b: one, when: i, unless: true })
+         }
+     }
+-    let scale = d.value()
+-    let bytes = d.with(.ShlImm, at, 4)
+-    d.put(Inst { op: .Load128, d: scale, a: d.address(ROW_SCALES, bytes) })
+-    let bits = sign_word(mut d, OUTPUT_SIGNS, at)
+-    // No mask is a mask of ones.
+-    let keep = d.fresh(.MovImm, 0x01010101)
+-    let mask = d.address(MASK, d.with(.ShlImm, at, 2))
+-    d.put(Inst { op: .TestNe, a: d.of(.Or, d.fresh(.MovBank, MASK), d.fresh(.MovBank, MASK + 4)), b: ZERO, p: 4 })
+-    d.put(Inst { op: .Load32, d: keep, a: mask, when: 4 })
++    let own = row_facts(mut d, at)
+ 
+     let sum = totals(mut d, all)
+     let centre = d.fresh(.MovImm, k.centre)
+@@ -598,7 +631,7 @@ priv fn project_source(code: Code, vectors: u64) -> Draft {
+             raw[t][r] = d.value()
+             d.put(Inst { op: .Fma, d: raw[t][r], a: sum[t], b: centre, c: d.with(.FMulImm, acc[t] + r, UNSCALE) })
+         }
+-        f[r] = d.with(.FMulImm, scale + r, k.unit)
++        f[r] = d.with(.FMulImm, own.scale + r, k.unit)
+     }
+     // The first two steps of the transform, with the scaling of every second row inside.
+     let halves: Vec<[u64; 4]> = []
+@@ -616,23 +649,157 @@ priv fn project_source(code: Code, vectors: u64) -> Draft {
+             d.of(.FSub, pairs[0], pairs[2]), d.of(.FSub, pairs[1], pairs[3]),
+         ])
+     }
++    store_rows(mut d, s, own, halves)
++}
++
++/// The steps of the transform that cross lanes, signs and mask, and the last instructions of a projection.
++priv fn store_rows(mut d: Draft, s: Start, own: Rows, halves: Vec<[u64; 4]>) {
++    let vectors = halves.len()
+     let y = across(mut d, s.lane, halves)
+     let out = [d.value() for _ in 0..vectors]
+     for r in 0..4 {
+-        let kept = d.with(.AndImm, keep, 0xff << (8 * r))
+-        let sign = turned(mut d, bits, r)
++        let kept = d.with(.AndImm, own.keep, 0xff << (8 * r))
++        let sign = turned(mut d, own.bits, r)
+         for t in 0..vectors { d.put(Inst { op: .Pick, d: out[t] + r, a: d.of(.Xor, sign, y[t][r]), b: ZERO, c: kept }) }
+     }
+-    let rows = d.repeated(bytes, if vectors > 1 { d.with(.ShlImm, s.rows, 2) } else { ZERO }, vectors)
++    let rows = d.repeated(own.bytes, if vectors > 1 { d.with(.ShlImm, s.rows, 2) } else { ZERO }, vectors)
+     for t in 0..vectors { d.put(Inst { op: .Store128, d: out[t], a: d.address(Y, rows[t]) }) }
+     d.put(Inst { op: .Exit })
+-    d
++}
++
++// --- The order of the original engine
++//
++// Kernels that round like the CPU side of the original K80 engine, fitq_cpu.cpp as GCC builds it for x86-64-v3. That adds
++// each 16 products of a row as eight FP32 sums of two, those one after the other in FP32, and the results of all turns in
++// FP64. The centre goes off and the scales on in FP64, with one rounding to FP32 at the end. The transform has no fused step.
++//
++// Arguments, launch, streams and scratch are those of the other kernels. Only the last bits of the scratch differ, in the
++// sums behind the inputs, so an input kernel and its projections belong together in one order.
++//
++// The scratch holds inputs times 2^64 and more, and a byte is read as a subnormal, so every product and sum of the loop is
++// 2^-85 of the CPU's. That scales what is rounded and nothing else, as long as no product or sum of a turn is below 2^-41.
++
++/// 2^-85, what the scratch and a byte read as a subnormal leave on every sum. As the bits of an FP64 number.
++priv const SCALED: u64 = 0x3aa0000000000000
++
++/// An FP64 number in a pair of registers, the lower word first.
++priv fn Draft.number(mut d: Draft, v: f64) -> u64 {
++    let bits = v.to_bits()
++    let pair = d.value()
++    d.put(Inst { op: .MovImm, d: pair, imm: bits & 0xffffffff })
++    d.put(Inst { op: .MovImm, d: pair + 1, imm: bits >> 32 })
++    pair
++}
++
++priv fn Draft.nothing(mut d: Draft) -> u64 {
++    let pair = d.value()
++    for k in 0..2 { d.put(Inst { op: .MovReg, d: pair + k, b: ZERO }) }
++    pair
++}
++
++/// Adds one FP32 number to an FP64 sum.
++priv fn Draft.join(mut d: Draft, sum: u64, one: u64, when: u64 = ALWAYS) {
++    let wide = d.value()
++    d.put(Inst { op: .Widen, d: wide, b: one })
++    d.put(Inst { op: .DAdd, d: sum, a: sum, b: wide, when })
++}
++
++priv fn Draft.narrowed(mut d: Draft, pair: u64) -> u64 {
++    let v = d.value()
++    d.put(Inst { op: .Narrow, d: v, b: pair })
++    v
++}
++
++/// The FP64 sum of row r of a lane for vector t.
++priv fn wide_sum(acc: Vec<u64>, t: u64, r: u64) -> u64 { acc[2 * t + r / 2] + 2 * (r % 2) }
++
++/// One turn of one row: the eight sums of two products, and those that are finished added up in series.
++priv struct Eight { sums: [u64; 8], series: u64 }
++
++priv fn Eight.new() -> Eight { Eight { sums: [0; 8], series: 0 } }
++
++/// Weight n of the 16, times its input. The last one adds the turn to `total`.
++priv fn Eight.weigh(mut e: Eight, mut d: Draft, n: u64, x: u64, weight: u64, total: u64) {
++    if n < 8 {
++        e.sums[n] = d.of(.FMul, x, weight)
++        return
++    }
++    let one = e.sums[n - 8]
++    d.put(Inst { op: .Fma, d: one, a: x, b: weight, c: one })
++    e.series = if n == 8 { one } else { d.of(.FAdd, e.series, one) }
++    if n == 15 { d.join(total, e.series) }
++}
++
++/// The sum of the 128 values of a block for each vector, one after the other in FP64. Every lane adds them all up.
++priv fn in_series(mut d: Draft, v: Vec<[u64; 4]>) -> Vec<u64> {
++    let sums = [d.nothing() for _ in 0..v.len()]
++    for lane in 0u64..32 { for r in 0..4 { for t in 0..v.len() { d.join(sums[t], d.with(.Take, v[t][r], lane)) } } }
++    [d.narrowed(s) for s in sums]
++}
++
++/// The FP64 sum over all inputs of each vector, from the sums behind its inputs in the scratch, one after the other. Every
++/// lane loads and adds them all, four a turn.
++priv fn input_sums(mut d: Draft, s: Start, apart: u64, vectors: u64) -> Vec<u64> {
++    let left = d.with(.ShrImm, s.inputs, 7)
++    let turns = d.with(.ShrImm, d.with(.AddImm, left, 3), 2)
++    let places = [d.address(SCRATCH, p) for p in d.repeated(d.with(.ShlImm, s.inputs, 2), apart, vectors)]
++    let numbers = [ZERO, d.fresh(.MovImm, 1), d.fresh(.MovImm, 2), d.fresh(.MovImm, 3)]
++    let sums = [d.nothing() for _ in 0..vectors]
++    d.blocks.push([])
++
++    let turn = d.blocks.len() - 1
++    let four: Vec<u64> = []
++    for p in places {
++        let v = d.value()
++        d.put(Inst { op: .Load128, d: v, a: p })
++        d.put(Inst { op: .AddImmCarry, d: p, a: p, imm: 16 })
++        d.put(Inst { op: .AddHigh, d: p + 1, a: ZERO, b: p + 1 })
++        four.push(v)
++    }
++    // Behind the last sum there is whatever was there before.
++    for n in 1..4 { d.put(Inst { op: .TestGt, a: left, b: numbers[n], p: n }) }
++    for n in 0..4 { for t in 0..vectors { d.join(sums[t], four[t] + n, if n == 0 { ALWAYS } else { n }) } }
++    d.put(Inst { op: .AddImm, d: left, a: left, imm: 0xfffffffc })
++    d.put(Inst { op: .AddImm, d: turns, a: turns, imm: 0xffffffff })
++    d.put(Inst { op: .TestNe, a: turns, b: ZERO, p: 0 })
++    d.leave(Inst { op: .Branch, when: 0, imm: turn })
++    sums
++}
++
++/// What follows the loop: the centre off and the scales on in FP64, then the transform.
++priv fn compat_end(mut d: Draft, k: Shape, s: Start, at: u64, sums: Sums) {
++    let own = row_facts(mut d, at)
++    let inputs = input_sums(mut d, s, sums.apart, sums.vectors)
++    let scaled = std.f64.from_bits(SCALED)
++    let centre = d.number(-real(k.centre.to_u32()).to_f64() * scaled)
++    let unit = d.number(real(k.unit.to_u32()).to_f64() / scaled)
++    let middle = [d.of(.DMul, i, centre) for i in inputs]
++    let v: Vec<[u64; 4]> = Vec.filled(sums.vectors, [0, 0, 0, 0])
++    for r in 0..4 {
++        let scale = d.value()
++        d.put(Inst { op: .Widen, d: scale, b: own.scale + r })
++        for t in 0..sums.vectors {
++            let off = d.of(.DSub, wide_sum(sums.acc, t, r), middle[t])
++            v[t][r] = d.narrowed(d.of(.DMul, d.of(.DMul, off, unit), scale))
++        }
++    }
++    let halves = [within_lane(mut d, x) for x in v]
++    store_rows(mut d, s, own, halves)
++}
++
++/// The first two steps of the transform.
++priv fn within_lane(mut d: Draft, v: [u64; 4]) -> [u64; 4] {
++    let a = d.of(.FAdd, v[0], v[1])
++    let b = d.of(.FSub, v[0], v[1])
++    let c = d.of(.FAdd, v[2], v[3])
++    let e = d.of(.FSub, v[2], v[3])
++    [d.of(.FAdd, a, c), d.of(.FAdd, b, e), d.of(.FSub, a, c), d.of(.FSub, b, e)]
+ }
+ 
+ /// The kernel for one vector, or the fused one for two.
+-priv fn source(k: Kernel, vectors: u64) -> Draft {
++priv fn source(k: Kernel, vectors: u64, order: Order = .Card) -> Draft {
+     match k {
+-        .Input => input_source(vectors),
+-        .Project(code) => project_source(code, vectors),
++        .Input => input_source(vectors, order),
++        .Project(code) => project_source(code, vectors, order),
+     }
+ }
+diff --git a/layer2/fitq37/projection/compiler/waits.blood b/layer2/fitq37/projection/compiler/waits.blood
+index 4a54e1e..984e5fa 100644
+--- a/layer2/fitq37/projection/compiler/waits.blood
++++ b/layer2/fitq37/projection/compiler/waits.blood
+@@ -6,21 +6,27 @@ namespace fitq37
+ //
+ // Each number is the shortest distance that NVIDIA's compiler leaves in the v4c image (verify/floors.tsv), plus one
+ // cycle for arithmetic and predicates and one or two for memory and exchanges. One instruction at a time, never two
+-// together.
++// together. The FP64 forms and conversions are not in that image. Their numbers are from ../../check-parity/fp64.tsv.
+ 
+ /// More than one wait holds, so something has to stand between a load and its reader.
+ priv const LOAD_LATENCY: u64 = 42
+ 
+ /// Cycles from an instruction to the first one that may read what it writes.
+ priv fn latency(op: Op) -> u64 {
+-    if is_load(op) { LOAD_LATENCY } else if is_exchange(op) { 26 } else { 10 }
++    if is_load(op) { LOAD_LATENCY } else if is_exchange(op) { 26 } else if is_wide(op) { 11 } else { 10 }
+ }
+ 
+ /// A predicate or the carry flag.
+ priv const FLAG_LATENCY: u64 = 14
+ 
++/// NVIDIA never leaves fewer cycles between two conversions, whatever they read.
++priv const CONVERSIONS_APART: u64 = 4
++
+ /// Cycles until something that an instruction reads may be written. Memory and exchanges read late.
+-priv fn hold(op: Op) -> u64 { if is_load(op) || is_store(op) || is_exchange(op) { 25 } else { 1 } }
++priv fn hold(op: Op) -> u64 {
++    if is_load(op) || is_store(op) || is_exchange(op) { 25 }
++    else if op == .DMul { 4 } else if is_wide(op) || is_conversion(op) { 2 } else { 1 }
++}
+ 
+ /// NVIDIA leaves 32 cycles in one piece between a load and the first use of what it brings. One such gap serves every
+ /// load in front of it. How long a load really takes is up to the card.
+@@ -84,7 +90,7 @@ priv fn Board.start(mut b: Board, i: Inst) {
+     for r in t.reads { b.write[place_of(r)] = std.num.max(b.write[place_of(r)], hold(i.op)) }
+     for w in t.writes {
+         let k = place_of(w)
+-        let ready = if w >= FLAGS { FLAG_LATENCY } else { latency(i.op) }
++        let ready = if w == CONVERTER { CONVERSIONS_APART } else if w >= FLAGS { FLAG_LATENCY } else { latency(i.op) }
+         b.read[k] = ready
+         b.write[k] = std.num.max(b.write[k], ready)
+         b.fresh[k] = is_load(i.op)

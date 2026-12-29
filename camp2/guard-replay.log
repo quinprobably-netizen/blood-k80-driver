@@ -1,0 +1,70 @@
+frank_guard.py: OK
+e8d8cbdc284b3b714dc680a4fb41f33bdac4d4412321a9dac8e95a541c1d8578  frank_guard.py
+supervisor: OK
+k80: OK
+v4c.cubin: OK
+s30.cubin: OK
+vectors.bin: OK
+9be1255ce39b35888813c90d1378d0a64d14a1b81547d23c1f21bd00320c1515  supervisor
+e55a9716d885572f12ae4b8394b953285b626e207b05d69bf4ed1c59ce1bff45  k80
+a77f868dc6b5727e68828c4fffc01f98f9842cddd477c8fd82a0c3f7d9ae1ef3  v4c.cubin
+d4690718bad0eaffbf43a4f5aea160a7eae5d9f7aef2eb3338570a6f6d8d3076  s30.cubin
+15afe63a669387f7e5f67179b7507d39dfe4b71fbbd9712e0b72abea3e50865b  vectors.bin
+{"utc": 1798410364.370052, "event": "pace", "sample": 1, "pace": 30}
+{"utc": 1798410364.3700805, "event": "sample", "n": 1, "pace": 30, "maxima": [49, 42, 82000, 95000, 177000], "rows": [[49, 82000, 103000, 562, 2505, 0, 0, 0], [42, 95000, 117000, 562, 2505, 0, 0, 0]]}
+ok   duplicate guard timestamp cannot renew the revoked lease
+ok   vectors exit=2 CUDA calls=0  
+ok   no fd guard prevents CUDA initialization
+ok   vectors exit=3 CUDA calls=0  probe vectors fault Fault.LeaseExpired { pace: 0, age_ms: 7 } quarantine=false
+ok   revoked guard prevents CUDA initialization
+ok   vectors exit=3 CUDA calls=0  probe vectors fault Fault.LeaseExpired { pace: 30, age_ms: 486 } quarantine=false
+ok   stale guard prevents CUDA initialization
+ok   vectors exit=3 CUDA calls=0  probe vectors fault Fault.LeaseExpired { pace: 101, age_ms: 5 } quarantine=false
+ok   invalid guard prevents CUDA initialization
+{"utc": 1798410364.4193504, "event": "pace", "sample": 1, "pace": 30}
+{"utc": 1798410364.4193816, "event": "sample", "n": 1, "pace": 30, "maxima": [49, 42, 82000, 95000, 177000], "rows": [[49, 82000, 103000, 562, 2505, 0, 0, 0], [42, 95000, 117000, 562, 2505, 0, 0, 0]]}
+ok   eight validated samples, initial pace 30
+ok   vectors exit=2 CUDA calls=0  
+ok   refused vectors {'CUDA_AUTO_BOOST': '1'} before cuInit
+ok   vectors exit=2 CUDA calls=0  
+ok   refused vectors {'CUDA_DEVICE_ORDER': 'FASTEST_FIRST'} before cuInit
+ok   other exit=2 CUDA calls=0  
+ok   refused other {} before cuInit
+ok   reject-s30 exit=3 CUDA calls=0  probe reject-s30 fault Fault.Bounds { 0: unexpected digest s30.cubin } quarantine=false
+ok   wrong s30.cubin refused before cuInit
+ok   vectors exit=3 CUDA calls=0  probe vectors fault Fault.Bounds { 0: unexpected digest v4c.cubin } quarantine=false
+ok   wrong v4c.cubin refused before cuInit
+ok   vectors exit=3 CUDA calls=0  probe vectors fault Fault.Bounds { 0: unexpected digest vectors.bin } quarantine=false
+ok   wrong vectors.bin refused before cuInit
+ok   reject-s30 exit=0 CUDA calls=12 {"camp":2,"probe":"reject-s30","ok":true,"quarantined":false,"lookup":"fitq_input","cuda":500} 
+ok   only nonzero CUDA return was 500
+ok   S30 missing fitq_input, no allocations or launches, clean rollback ['cuInit', 'cuDeviceGetCount', 'cuDeviceGet', 'cuDeviceGetAttribute', 'cuDeviceGetAttribute', 'cuDeviceGetAttribute', 'cuCtxCreate_v2', 'cuModuleLoadData', 'cuModuleGetFunction', 'cuCtxSetCurrent', 'cuModuleUnload', 'cuCtxDestroy_v2']
+ok   reject-s30 exit=3 CUDA calls=12  probe reject-s30 fault Fault.Quarantined quarantine=true
+ok   cuModuleUnload rollback failure disqualifies CUDA 500
+ok   reject-s30 exit=3 CUDA calls=12  probe reject-s30 fault Fault.Quarantined quarantine=true
+ok   cuCtxDestroy_v2 rollback failure disqualifies CUDA 500
+ok   reject-s30 exit=3 CUDA calls=10  probe reject-s30 fault Fault.Driver { step: cuModuleLoadData, code: 500 } quarantine=false
+ok   refused unrelated error cuModuleLoadData 500
+ok   reject-s30 exit=3 CUDA calls=12  probe reject-s30 fault Fault.Driver { step: cuModuleGetFunction, code: 719 } quarantine=false
+ok   refused unrelated error cuModuleGetFunction 719
+ok   vectors exit=0 CUDA calls=922 {"camp":2,"probe":"vectors","ok":true,"quarantined":false,"relative_l2_squared":[[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0]],"halves":18,"rows":2432,"masked":215} 
+ok   9 vectors, two halves each
+ok   vectors exit=3 CUDA calls=162  probe vectors fault Fault.OutputInvalid { 0: relative L2 above 1e-4 } quarantine=false
+ok   finite but wrong CPU output detected
+ok   exchange exit=0 CUDA calls=530 {"camp":2,"probe":"exchange","ok":true,"quarantined":false,"dies":2,"rows":3,"scatter":true} 
+ok   pitched copies ['cuMemcpy2DAsync_v2 die=0 srcType=2 dstType=1 w=12288 h=3 sp=36864 dp=12288 stream=0x57ea000000000003', 'cuMemcpy2DAsync_v2 die=1 srcType=2 dstType=1 w=12288 h=3 sp=36864 dp=12288 stream=0x57ea00000000000a', 'cuMemcpy2DAsync_v2 die=1 srcType=1 dstType=2 w=12288 h=3 sp=12288 dp=36864 stream=0x57ea00000000000a', 'cuMemcpy2DAsync_v2 die=0 srcType=1 dstType=2 w=12288 h=3 sp=12288 dp=36864 stream=0x57ea000000000003', 'cuMemcpy2DAsync_v2 die=0 srcType=2 dstType=2 w=12288 h=3 sp=36864 dp=12800 stream=0x57ea000000000003', 'cuMemcpy2DAsync_v2 die=1 srcType=2 dstType=2 w=12288 h=3 sp=36864 dp=12800 stream=0x57ea00000000000a']
+ok   dequant exit=0 CUDA calls=96 {"camp":2,"probe":"dequant","ok":true,"quarantined":false,"dies":2,"words_per_die":256} 
+ok   both dies, dequant, exact results
+ok   offset exit=0 CUDA calls=96 {"camp":2,"probe":"offset","ok":true,"quarantined":false,"dies":2,"words_per_die":256} 
+ok   both dies, offset, exact results
+ok   unsigned_weight exit=0 CUDA calls=96 {"camp":2,"probe":"unsigned_weight","ok":true,"quarantined":false,"dies":2,"words_per_die":256} 
+ok   both dies, unsigned_weight, exact results
+ok   unsigned_offset exit=0 CUDA calls=96 {"camp":2,"probe":"unsigned_offset","ok":true,"quarantined":false,"dies":2,"words_per_die":256} 
+ok   both dies, unsigned_offset, exact results
+ok   unsigned_offset exit=3 CUDA calls=96  probe unsigned_offset fault Fault.Driver { step: teardown, code: 719 } quarantine=true
+ok   explicit close failure suppresses success
+ok   dequant exit=3 CUDA calls=92  probe dequant fault Fault.OutputInvalid { 0: pointwise 0 0 } quarantine=false
+ok   wrong pointwise operation detected
+ok   vectors exit=3 CUDA calls=0  probe vectors fault Fault.LeaseExpired { pace: 0, age_ms: 27 } quarantine=false
+ok   revoked lease after leave prevents cuInit
+ok   sense 10 + Guard, samples=100 exit=0 

@@ -1,0 +1,121 @@
+namespace resident_worker
+
+// Two banks over the real worker thread of drm_ffi, one for each die. check.py links drm_ffi/fake_drm.c into it instead of the
+// system's calls, so the two paths below lead to no device. A build without the fake finds no such files.
+//   resident_worker LIMIT_MS            the CPU fills memory of the card
+//   resident_worker LIMIT_MS copied     the card's copy engine does. The CPU gets at none of it, so only the bank says that it is there
+//   resident_worker LIMIT_MS seen       the same, and then the CPU looks. That is for a fake that shows it the card's memory
+// Exit status 0 if both banks loaded their weights and gave all of it back, 1 if not, 3 if a call never came back.
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, drm_ffi.DrmWorker } { start(std.os.args().view_of()) }
+}
+
+priv fn start(args: [str]) -> u8 needs { std.sys.Stdio, drm_ffi.DrmWorker } {
+    let limit = if args.len() == 1 || args.len() == 2 { std.num.parse_u64(args[0]) ?? 0 } else { 0 }
+    let way = if args.len() == 2 { args[1] } else { "mapped" }
+    if limit == 0 || limit > 30000 || args.len() == 2 && way != "copied" && way != "seen" {
+        std.sys.Stdio.eprintln("refused: resident_worker LIMIT_MS [copied|seen]")
+        return 2
+    }
+    let got = provide { drm_ffi.LinuxKernel("/fake/nouveau", limit.to_u32(), .Some("/fake/peer")) } { try both(way) }
+    let line = match got { .Ok(said) => said.clone(), .Err(why) => "no bank: $why" }
+    std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => return 1 }
+    if drm_ffi.DrmWorker.quarantined() != 0 { return 3 }
+    if line == "0: loaded, closed. 1: loaded, closed." { 0 } else { 1 }
+}
+
+priv fn both(way: str) -> str needs { queue.Kernel } fails { queue.Trouble } {
+    let said: Vec<str> = []
+    let files: Vec<queue.Nouveau> = []
+    for die in 0..2 {
+        let d = queue.Nouveau.open_on(die)?
+        d.start()?
+        files.push(d)
+    }
+    for die in 0..2 {
+        let b = resident.Bank.with_limits(files[die], resident.Limits { system: 0x800000, video: 0x400000 }, die + 1)
+        b.patience = 100
+        let got = try load(mut b, files[die], die, way)
+        let first = match got { .Ok(_) => "loaded", .Err(why) => "$why" }
+        let closed = try b.close()
+        // Only with all of its memory back may the channel go.
+        let second = if closed is .Err(why) { "$why" } else { match (try files[die].close()) { .Ok(_) => "closed", .Err(why) => "file: $why" } }
+        said.push("$die: $first, $second.")
+    }
+    std.text.join(said, " ")
+}
+
+priv fn bytes(count: u64, seed: u64) -> Vec<u8> { [((i * 31 + i / 256 * 7 + seed) % 251).to_u8() for i in 0..count] }
+
+/// More than a chunk, and no whole pages.
+const POOLED: u64 = resident.CHUNK + 5000
+
+priv fn load(mut b: resident.Bank, d: queue.Nouveau, die: u64, way: str) needs { queue.Kernel } fails { resident.Error } {
+    if way != "mapped" { b.start_copies()? }
+    let x = b.allocate(4096, .System)?
+    let signs = b.allocate(5000, .System)?
+    b.upload(signs, bytes(5000, die))?
+    // Two chunks and a little, in parts that keep to neither.
+    let total = 2 * resident.CHUNK + 5
+    let want = bytes(total, die + 7)
+    let load = b.begin(total, .System)?
+    let from: u64 = 0
+    while from < total {
+        let to = std.num.min(from + 700001, total)
+        b.append(load, want.view_of()[from..to])?
+        from = to
+    }
+    let streams = b.commit(load)?
+    // Two masks in one block, the second behind the first, and two of role 0 the same way on the card. Then two tables there.
+    b.place_role(0, .Visible)?
+    for role in [0u64, 4] { for _ in 0..2 { b.expect_weight(role, POOLED)? } }
+    b.admit(resident.Limits { system: 0, video: 0x140000 })?
+    let pooled: Vec<buffers.Mapping> = []
+    for i in 0u64..4 {
+        let one = b.begin_weight(i / 2 * 4, POOLED)?
+        b.append(one, bytes(POOLED, die + 20 + i))?
+        pooled.push(b.commit(one)?)
+    }
+    for i in [0u64, 2] {
+        assert pooled[i + 1].buffer == pooled[i].buffer && pooled[i + 1].at > pooled[i].at
+        assert pooled[i].buffer.place == (if i == 0 { submission.Place.Visible } else { .System })
+    }
+    let table = b.allocate(5000, .Visible)?
+    for round in 0..3 {
+        b.ready([signs, streams, pooled[round % 2], pooled[2 + round % 2]])?
+        // The launch's own memory, past the bank.
+        d.write(x.buffer, 0, bytes(4096, round)) catch { why => fail .Kernel(.Store, why) }
+        assert read(d, x, 4096)? == bytes(4096, round)
+        // A row more each time, and those before it are still there.
+        b.write(table, 700 * round, bytes(700, die + round))?
+        for r in 0..=round { assert b.read(table, 700 * r, 700)? == bytes(700, die + r) }
+    }
+    edit(mut b, d, die, way)?
+    // Past the bank too: what it calls loaded has to be there.
+    assert read(d, streams, total)? == want && read(d, signs, 5000)? == bytes(5000, die)
+    for i in (if way == "copied" { 2u64 } else { 0 })..4 {
+        let got = d.read(pooled[i].buffer, pooled[i].at - pooled[i / 2 * 2].at, POOLED) catch { why => fail .Kernel(.Load, why) }
+        assert got == bytes(POOLED, die + 20 + i)
+    }
+    b.verify(streams)?
+    b.verify(pooled[1])?
+    b.verify(pooled[3])?
+}
+
+/// More than a chunk into a table, from the last byte of its first page on. Whatever lies before and behind it stays as it was.
+priv fn edit(mut b: resident.Bank, d: queue.Nouveau, die: u64, way: str) needs { queue.Kernel } fails { resident.Error } {
+    let (from, count) = (4095u64, resident.CHUNK + 7)
+    let want = bytes(from + count + 3, die)
+    let table = b.allocate(want.len(), .Visible)?
+    b.write(table, 0, want)?
+    let changed = bytes(count, die + 151)
+    b.write(table, from, changed)?
+    want.copy_from_slice(from, changed, 0, count)
+    assert b.read(table, 0, want.len())? == want
+    if way != "copied" { assert read(d, table, want.len())? == want }
+}
+
+priv fn read(d: queue.Nouveau, m: buffers.Mapping, count: u64) -> Vec<u8> needs { queue.Kernel } fails { resident.Error } {
+    d.read(m.buffer, 0, count) catch { why => fail .Kernel(.Load, why) }
+}

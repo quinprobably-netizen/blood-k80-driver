@@ -1,0 +1,46 @@
+no /dev/dri, no /dev/nvidia*, no network
+dispatch/ and sm37/ are the frozen files
+blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1) --release
+blood check: ok. blood lint: 0 findings, besides 1 known advice in the frozen sm37/
+native worker: libc.so.6, no CUDA or NVML imports
+drm_ffi as it ships: no fake linked, open(2) reaches the real kernel, /dev/null is not taken for nouveau
+isolated lab: repeated addresses with original or replacement buffers, exact second output, faults on second use rejected
+tests: 126 of 126 passed, 69 in submission, 42 in queue, 15 in drm_ffi
+probes 1 to 5 of review-queue-v1: 5 of 5 passed, by themselves
+submission: 80 descriptors, banks, launch words, command streams and outputs have the digests they had before
+layout: 76 lines equal /usr/include/drm/nouveau_drm.h, sha256 caa14dca3538
+native Camp 2 replay: dequant 256 b8d5828edc19ab264902fa0b79423f812e971b021b082d3824a2dcb29e48b4bb
+verify: 476 errors, 8 busy retries with exact output, 468 refused with empty stdout
+native Camp 2 replay: offset 256 1c35a5cda40b3af2c9fdc33dcdabae5538a1ac17938f7c307663000ca4472522
+native Camp 2 replay: unsigned_weight 256 27bc54732a7976ad346c0192b8729ea04fc2fd7e280e1cb14bb40a3bc0f863ed
+native Camp 2 replay: unsigned_offset 256 11f189f16ea11c28a8456f78f42ccbf7df47f301ebea56bbb456e7ee5c34fcaf
+12 bit flips, 4 late close errors and 4 wrong card reports rejected without output
+sessions: 65 launches on one channel, two contexts and dual dies, data, routing, fence words and fresh addresses verified
+faults: early and foreign fences, immediate and delayed kill, alias and close failures rejected
+batch: all four programs, seven frames each, bad input rejected before open, late failures silent
+process exit: paused before fence, independent peer and fresh process verified, delayed release waited
+exchange: six layouts, both attention owners, 1/2/64 rows, complete peer matrices and padding checked
+router: ten alternating 640-lane launches with peer feedback verified
+pair: caller-supplied 640-lane frames on both dies, router exchange and final peer failure checked
+drm_ffi: 16 launches through Blood, the worker thread and the fake device, each output has its digest, 119 calls in one, nothing left over
+verify: 119 separate hangs, always exit 3, no stdout and no later GPU call
+drm_ffi: a hang in each of 119 calls: status 3 every time, no call behind the one that hung, right output or none (0 came after it)
+drm_ffi: errno 4, 5, 16 and 19 in each of 119 calls: 468 times nothing published, 8 times the right output, never a wrong one
+drm_ffi: with the limit as it ships a hang ends in status 3 after 30.0 s
+drm_worker.c: no data race and no memory error under Clang's sanitizers, a late answer included
+PATCH_SPEC.md: 73 lines of Linux 7.4-rc7 are where it says
+gk210-bringup.patch: applies without fuzz and comes off again
+stock nouveau, behaviour.c:
+interrupts: 1024 cases, 0 end the channel before PGRAPH goes on
+VM_BIND: map/remap/unmap errors answered with 0, 0, 0, 0, 0
+patched, behaviour.c:
+interrupts: 1024 cases, 244 end the channel before PGRAPH goes on
+VM_BIND: map/remap/unmap errors answered with -22, -12, -22, -5, -16
+stock nouveau, retire.c:
+fences: trap, timeout, page fault and close all signal or free while the card still has the channel
+patched, retire.c:
+fences: trap, timeout, page fault, close and failed preempts, none signals while the card has the channel
+patched nouveau: 116 files compile without a warning, Clang, x86-64. Not linked into a kernel, not loaded
+drm_ffi: OK
+drm_reuse_lab: OK
+PASSED

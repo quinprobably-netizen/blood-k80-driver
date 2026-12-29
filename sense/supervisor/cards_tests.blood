@@ -1,0 +1,47 @@
+namespace supervisor
+
+priv fn quiet(celsius: u32, milliwatts: u32) -> Card {
+    Card {
+        celsius, milliwatts, utilization: 0, used_mib: 0, state: 8, graphics_mhz: 324, memory_mhz: 324,
+        link_generation: 1, slowdowns: 0, corrected: 0, lifetime: 0
+    }
+}
+
+priv fn waits(c: Card, loaded: bool) -> bool { (try check_quiet((c, quiet(35, 71000)), loaded)) is .Err(_) }
+
+test "empty dies" {
+    let c = quiet(40, 57000)
+    assert !waits(c, false)
+    assert waits(Card { celsius: 61, ..c }, false)
+    assert waits(Card { celsius: 0, ..c }, false)
+    assert waits(Card { milliwatts: 70000, ..c }, false)
+    assert waits(Card { milliwatts: 0, ..c }, false)
+    assert waits(Card { utilization: 1, ..c }, false)
+    assert waits(Card { slowdowns: nvml.HW_SLOWDOWN, ..c }, false)
+    assert !waits(Card { used_mib: 200, ..c }, false)
+    assert waits(Card { used_mib: 201, ..c }, false)
+}
+
+test "loaded dies need full clocks" {
+    let c = Card { milliwatts: 60000, state: 0, graphics_mhz: 562, memory_mhz: 2505, link_generation: 3, used_mib: 11000, ..quiet(45, 0) }
+    let other = Card { milliwatts: 75000, ..c }
+    assert !((try check_quiet((c, other), true)) is .Err(_))
+    assert (try check_quiet((Card { state: 8, ..c }, other), true)) is .Err(_)
+    assert (try check_quiet((Card { graphics_mhz: 324, ..c }, other), true)) is .Err(_)
+    assert (try check_quiet((c, Card { link_generation: 2, ..other }), true)) is .Err(_)
+    assert (try check_quiet((c, Card { milliwatts: 106000, ..other }), true)) is .Err(_)
+}
+
+test "corrected counts" {
+    assert !((try check_unmoved([0, 0, 1, 1283], [0, 0, 1, 1283])) is .Err(_))
+    assert (try check_unmoved([0, 0, 1, 1283], [0, 0, 1, 1284])) is .Err(_)
+    assert numbers([0, 0, 1, 1283]) == "0,0,1,1283"
+}
+
+test "missing PIDs must vanish from both dies" {
+    assert still_present([4242], [4100], [4100]) == .None
+    assert still_present([4100, 4242], [], []) == .None
+    assert still_present([4242], [4100, 4242], [4100]) == .Some(4242)
+    assert still_present([4242], [4100], [4100, 4242]) == .Some(4242)
+    assert still_present([4100, 4242], [], [4242]) == .Some(4242)
+}

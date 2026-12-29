@@ -1,0 +1,301 @@
+/// Replays a capture through the guard: opens the inputs, merges both streams by time, reads every
+/// snapshot with the sensor reader and keeps the latch.
+///
+///   ROOT/trace.jsonl            times of the snapshots
+///   ROOT/samples/000000/DIE0    one PCI device directory per die, as `read` takes them
+///   ROOT/samples/000000/DIE1
+namespace hwmon
+
+const REPORT_SCHEMA: str = "k80-guard-report/1"
+
+@derive(Eq, Show)
+pub struct ReplayRequest {
+    pub root: str
+    pub config: str
+    pub latch: str
+    /// The memory-error capture. Separate, because no file of nouveau's has these numbers.
+    pub ecc: Option<str>
+    pub steps: bool
+    pub pretty: bool
+    /// Paths inside each snapshot, die 0 first.
+    pub die0: str
+    pub die1: str
+}
+
+@std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, std.Json)
+pub enum Verdict {
+    /// Nothing tripped. This is a statement about the recording, not a permission.
+    NoTrip,
+    Tripped,
+    /// An earlier trip still holds, so nothing was replayed.
+    Latched,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Step {
+    pub sample: u64
+    pub began_ns: u64
+    pub zone: Zone
+    pub pace_percent: u32
+}
+
+@std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, std.Json)
+pub enum EccStatus { Missing, Partial, Complete }
+
+@derive(Eq, Show, std.Json)
+pub struct EccReport {
+    pub status: EccStatus
+    pub claimed_source: Option<str>
+    pub records: u64
+    /// Counters without a value in the last accepted record.
+    pub missing: Vec<str>
+    pub last: Option<EccRecord>
+    /// How far each counter of that record is above the baseline.
+    pub die0_rise: Option<EccCounts>
+    pub die1_rise: Option<EccCounts>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GuardReport {
+    pub schema: str
+    pub verdict: Verdict
+    /// Always false, also without a trip.
+    pub authorized: bool
+    /// Always false. This program has no code that writes a lease.
+    pub lease_written: bool
+    pub trip: Option<Trip>
+    /// False if the result could not be written. The latch then stays in `replaying` and refuses.
+    pub latch_saved: bool
+    /// Advice at the last sample. Zero during the warm-up and after a trip.
+    pub last_pace_percent: u32
+    pub samples: u64
+    pub judged: u64
+    pub peak: Option<Peak>
+    /// Whether both dies had a `power1_cap` in the first snapshot, and false if that couldn't be read. It says nothing about later ones.
+    /// A cap that changes or goes away trips a config that relies on it, and is no matter to another.
+    pub power_cap_enforced: bool
+    /// What the hwmon of the first snapshot can't show, from the reader's own inventory. Empty if it couldn't be read.
+    pub hwmon_missing: Vec<str>
+    pub ecc: EccReport
+    pub limits: Option<GuardConfig>
+    pub steps: Option<Vec<Step>>
+}
+
+/// Everything that is checked before the first sample.
+priv struct Inputs {
+    root: str
+    config: GuardConfig
+    boot_id: str
+    source: Option<str>
+    trace: Stream
+    /// Without lines if there is no ECC capture.
+    ecc: Stream
+    ecc_given: bool
+    address0: str
+    address1: str
+}
+
+pub fn replay(req: ReplayRequest) -> GuardReport needs { std.sys.Fs } fails { InputError } {
+    demand_latch(req.latch)?
+    holding_latch(req.latch) { => replay_held(req)? }?
+}
+
+priv fn replay_held(req: ReplayRequest) -> GuardReport needs { std.sys.Fs } fails { InputError } {
+    // The latch comes first: once tripped, no other input matters.
+    if latched(req.latch) is .Some(trip) { return latched_report(trip) }
+    let inputs = open_inputs(req)?
+    let boot: Option<str> = .Some(inputs.boot_id.clone())
+    let source = inputs.source.clone()
+    write_latch(req.latch, .Replaying, boot, .None)?
+
+    let g = Guard.new(inputs.config.clone(), inputs.ecc_given)
+    let steps: Vec<Step> = []
+    let first: Option<SafetyCapabilities> = .None
+    play(mut g, mut inputs, req, mut steps, mut first) catch {
+        Fault { reason, detail } => g.capture_fault(reason, detail)
+    }
+
+    let state: LatchState = if g.trip is .Some(_) { .Tripped } else { .Armed }
+    let saved = (try write_latch(req.latch, state, boot, g.trip)) is .Ok(_)
+    GuardReport {
+        schema: REPORT_SCHEMA
+        verdict: if g.trip is .Some(_) { .Tripped } else { .NoTrip }
+        authorized: false
+        lease_written: false
+        trip: g.trip.clone()
+        latch_saved: saved
+        last_pace_percent: g.pace
+        samples: g.samples
+        judged: g.judged
+        peak: g.peak
+        power_cap_enforced: first is .Some(c) && c.power_cap_enforcement
+        hwmon_missing: if first is .Some(c) { c.missing_nvml_capabilities.clone() } else { [] }
+        ecc: ecc_report(g, source)
+        limits: .Some(g.config.clone())
+        steps: if req.steps { .Some(steps) } else { .None }
+    }
+}
+
+priv fn latched_report(trip: Trip) -> GuardReport {
+    GuardReport {
+        schema: REPORT_SCHEMA
+        verdict: .Latched
+        authorized: false
+        lease_written: false
+        trip: .Some(trip.clone())
+        latch_saved: true
+        last_pace_percent: 0
+        samples: 0
+        judged: 0
+        peak: .None
+        power_cap_enforced: false
+        hwmon_missing: []
+        ecc: EccReport {
+            status: .Missing, claimed_source: .None, records: 0, missing: [], last: .None, die0_rise: .None, die1_rise: .None
+        }
+        limits: .None
+        steps: .None
+    }
+}
+
+priv fn open_inputs(req: ReplayRequest) -> Inputs needs { std.sys.Fs } fails { InputError } {
+    let address0 = die_address("die0", req.die0)?
+    let address1 = die_address("die1", req.die1)?
+    demand(address0 < address1, "die0 has to be the lower PCI address, because each die has its own limits: got $address0 and $address1")?
+    let root = resolve_dir("--root", req.root) catch { e => fail InputError { detail: e.describe() } }
+    for live in ["/sys", "/proc", "/dev"] {
+        demand(root.path != "/" && root.path != live && !std.path.is_under_in(.Posix, root.path, live),
+            "--root: '${root.path}' is live, this command only takes a recording")?
+    }
+    let config = read_config(req.config)?
+    let trace = open_stream("trace", .TraceBroken, std.path.join_in(.Posix, root.path, "trace.jsonl"))?
+    let head = trace.header<TraceHeader>()?
+    demand(head.schema == TRACE_SCHEMA, "trace: schema is '${head.schema}', want '$TRACE_SCHEMA'")?
+    demand(is_boot_id(head.boot_id), "trace: boot_id '${head.boot_id}' is no lowercase UUID")?
+    demand(head.die0 == address0 && head.die1 == address1,
+        "trace: captured ${head.die0} and ${head.die1}, asked for $address0 and $address1")?
+    let ecc = Stream { which: "ecc", broken: .EccBroken, lines: [], next: 1 }
+    let source: Option<str> = .None
+    if req.ecc is .Some(path) {
+        demand(config.ecc_baseline is .Some(_), "config: an ECC capture needs an ecc_baseline to compare with")?
+        let stream = open_stream("ecc", .EccBroken, path)?
+        let h = stream.header<EccHeader>()?
+        demand(h.schema == ECC_SCHEMA, "ecc: schema is '${h.schema}', want '$ECC_SCHEMA'")?
+        demand(h.boot_id == head.boot_id, "ecc: boot_id is '${h.boot_id}', the trace has '${head.boot_id}'")?
+        demand(h.die0 == address0 && h.die1 == address1,
+            "ecc: captured ${h.die0} and ${h.die1}, asked for $address0 and $address1")?
+        demand(h.source.trim().len() > 0, "ecc: the header names no source")?
+        source = .Some(h.source.clone())
+        ecc = stream
+    }
+    Inputs { root: root.path, config, boot_id: head.boot_id.clone(), source, trace, ecc, ecc_given: req.ecc is .Some(_), address0, address1 }
+}
+
+/// Feeds the guard in the order of time. An ECC record counts before the sample that ended after it. `first` is what the first snapshot
+/// can show, if it can be read. If not, the guard has tripped and nobody reads another.
+priv fn play(mut g: Guard, mut in_: Inputs, req: ReplayRequest, mut steps: Vec<Step>, mut first: Option<SafetyCapabilities>)
+needs { std.sys.Fs } fails { Fault } {
+    let pending = in_.ecc.record<EccRecord>()?
+    while in_.trace.record<SampleLine>()? is .Some(line) {
+        if line.seq != g.samples {
+            fail Fault { reason: .TraceBroken, detail: "trace: sample ${line.seq} follows after ${g.samples} samples" }
+        }
+        while pending is .Some(r) && r.at_ns <= line.ended_ns {
+            g.ecc_record(r)
+            pending = in_.ecc.record<EccRecord>()?
+        }
+        // After a trip nothing reads another snapshot.
+        let pace = if g.trip is .Some(_) { g.pass_over() } else {
+            let reading = try read_snapshot(in_, req, line.seq)
+            if first is .None && reading is .Ok(board) { first = .Some(board.capabilities.clone()) }
+            g.sample(Stamp { began_ns: line.began_ns, ended_ns: line.ended_ns }, reading)
+        }
+        if req.steps { steps.push(Step { sample: line.seq, began_ns: line.began_ns, zone: g.zone, pace_percent: pace }) }
+    }
+    // A record after the trace may reveal a fault but cannot refresh
+    // the counters retroactively. Check age as of the trace boundary first.
+    let end_ns = in_.trace.end()?
+    while pending is .Some(r) && r.at_ns <= end_ns {
+        g.ecc_record(r)
+        pending = in_.ecc.record<EccRecord>()?
+    }
+    g.finish(end_ns)
+    while pending is .Some(r) {
+        g.ecc_record(r)
+        pending = in_.ecc.record<EccRecord>()?
+    }
+    if in_.ecc_given { let _ended = in_.ecc.end()? }
+}
+
+/// One snapshot, read by the same code as `read`. Links must not lead out of it or to another device.
+priv fn read_snapshot(in_: Inputs, req: ReplayRequest, seq: u64) -> BoardReport needs { std.sys.Fs } fails { ReadError } {
+    let digits = "$seq"
+    let name = "samples/"
+    for _i in digits.len()..6 { name.push("0") }
+    name.push(digits)
+    let want = std.path.join_in(.Posix, in_.root, name)
+    let dir = resolve_dir("snapshot", want)?
+    if dir.path != want { fail .OutsideRoot { which: "snapshot", path: dir.path, root: want } }
+    let board = read_board_under(want, req.die0, req.die1)?
+    check_address("die0", board.die0.pci_dir, in_.address0)?
+    check_address("die1", board.die1.pci_dir, in_.address1)?
+    board
+}
+
+priv fn check_address(which: str, dir: str, address: str) fails { ReadError } {
+    if !dir.ends_with("/$address") {
+        fail .InvalidPath { which: which.clone(), detail: "'$dir' is not device $address" }
+    }
+}
+
+priv fn ecc_report(g: Guard, source: Option<str>) -> EccReport {
+    let missing: Vec<str> = []
+    let none = EccCounts {
+        volatile_corrected: .None, volatile_uncorrected: .None, lifetime_dram_corrected: .None,
+        lifetime_dram_uncorrected: .None, retired_single_bit: .None, retired_double_bit: .None, retired_pending: .None
+    }
+    let rise0: Option<EccCounts> = .None
+    let rise1: Option<EccCounts> = .None
+    if g.ecc is .Some(r) && g.config.ecc_baseline is .Some(b) {
+        push_missing("die0", r.die0, mut missing)
+        push_missing("die1", r.die1, mut missing)
+        rise0 = .Some(rise(r.die0, b.die0.counts()))
+        rise1 = .Some(rise(r.die1, b.die1.counts()))
+    } else {
+        push_missing("die0", none, mut missing)
+        push_missing("die1", none, mut missing)
+    }
+    let status: EccStatus = if g.ecc is .None || missing.len() == 2 * ECC_COUNTERS { .Missing } else if missing.len() > 0 { .Partial } else { .Complete }
+    EccReport {
+        status, claimed_source: source.clone(), records: g.ecc_records, missing, last: g.ecc.clone(), die0_rise: rise0, die1_rise: rise1
+    }
+}
+
+priv fn push_missing(die: str, c: EccCounts, mut out: Vec<str>) {
+    for i in 0..ECC_COUNTERS {
+        let (name, value, _) = counter(c, i)
+        if value is .None { out.push("$die.$name") }
+    }
+}
+
+priv fn rise(now: EccCounts, base: EccCounts) -> EccCounts {
+    EccCounts {
+        volatile_corrected: above(now.volatile_corrected, base.volatile_corrected)
+        volatile_uncorrected: above(now.volatile_uncorrected, base.volatile_uncorrected)
+        lifetime_dram_corrected: above(now.lifetime_dram_corrected, base.lifetime_dram_corrected)
+        lifetime_dram_uncorrected: above(now.lifetime_dram_uncorrected, base.lifetime_dram_uncorrected)
+        retired_single_bit: above(now.retired_single_bit, base.retired_single_bit)
+        retired_double_bit: above(now.retired_double_bit, base.retired_double_bit)
+        retired_pending: above(now.retired_pending, base.retired_pending)
+    }
+}
+
+/// Only accepted records get here, and the guard refuses a count below its baseline.
+priv fn above(now: Option<u64>, base: Option<u64>) -> Option<u64> {
+    match now {
+        .Some(v) => .Some(v - (base ?? 0))
+        .None => .None
+    }
+}

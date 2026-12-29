@@ -1,0 +1,11 @@
+Package {
+    name: "drm_ffi"
+    entry: "drm_ffi.main"
+    ffi: Ffi {
+        // The second family belongs to fake_drm.c. Only the tests name it, and only check.sh links it, by replacing linux_ops.c in
+        // c_sources in its scratch copy. A plain build has the worker and linux_ops.c and calls the real kernel.
+        symbols: ["k80_drm_*", "fake_drm_*"]
+        linux: Link { c_sources: ["drm_worker.c", "linux_ops.c"], libs: ["pthread"] }
+    }
+    deps: [Dep { name: "queue", caps: [] }, Dep { name: "submission", caps: [] }]
+}

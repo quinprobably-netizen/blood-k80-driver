@@ -1,0 +1,7 @@
+ast 94208 1 - Live 0xffffffffc0200000
+drm_kms_helper 212992 1 ast, Live 0xffffffffc01c0000
+drm 671744 3 ast,drm_kms_helper, Live 0xffffffffc0100000
+e1000e 319488 0 - Live 0xffffffffc00a0000
+nvme 61440 2 - Live 0xffffffffc0080000
+nvme_core 196608 3 nvme, Live 0xffffffffc0040000
+ext4 995328 1 - Live 0xffffffffc0001000

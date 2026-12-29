@@ -1,0 +1,201 @@
+namespace submission
+
+// Copies: the words against NVIDIA's own driver, and what a card makes of them that does no more than it is told.
+
+/// Commands at its start, a number at the end of their page, then a page for what comes back and one for what goes there.
+const STAGING: Block = Block { at: 0x100000000, bytes: 0x3000, backing: 1, place: .System }
+const NUMBER: u64 = 0xff0
+/// It lies across a multiple of 4 GiB.
+const THERE: Block = Block { at: 0x22fffff000, bytes: 0x2000, backing: 2, place: .Visible }
+
+priv fn u32s(bytes: [u8]) -> Vec<u32> { [std.bytes.load_u32_le(bytes, 4 * i) for i in 0..bytes.len() / 4] }
+
+// Each line is one that reference/copy.sh prints, and it looks for it here.
+test "words of NVIDIA's driver" {
+    let want: Vec<Vec<u32>> = [
+        [0x20018000u32, 0xa0b5, 0x20048100, 0x1, 0x2000, 0x23, 0x456789ab, 0x20018106, 0x12345, 0x200180c0, 0x182, 0x20048100, 0x23, 0x456789ab, 0x1, 0x1000, 0x20018106, 0x12345, 0x200180c0, 0x182, 0x20038090, 0x1, 0xff0, 0xfedcba9b, 0x200180c0, 0xc]
+        [0x20018000u32, 0xa0b5, 0x20048100, 0x23, 0x456789ab, 0x1, 0x1000, 0x20018106, 0x12345, 0x200180c0, 0x182, 0x20038090, 0x1, 0xff0, 0xfedcba9a, 0x200180c0, 0xc]
+        [0x20018000u32, 0xa0b5, 0x20048100, 0x1, 0x2000, 0x23, 0x456789ab, 0x20018106, 0x12345, 0x200180c0, 0x182, 0x20038090, 0x1, 0xff0, 0xfedcba99, 0x200180c0, 0xc]
+    ]
+    let there = Blit { from: 0x100002000, to: 0x23456789ab, bytes: 0x12345 }
+    let back = Blit { from: 0x23456789ab, to: 0x100001000, bytes: 0x12345 }
+    assert u32s(copy_commands([there, back], 0x100000ff0, 0xfedcba9b)?) == want[0]
+    assert u32s(copy_commands([back], 0x100000ff0, 0xfedcba9a)?) == want[1]
+    assert u32s(copy_commands([there], 0x100000ff0, 0xfedcba99)?) == want[2]
+}
+
+test "refused copies" {
+    let good = Blit { from: 0x100002000, to: 0x2000000000, bytes: 0x100 }
+    let fence: u64 = 0x100000ff0
+    assert (try copy_commands([], fence, 1)).is_ok() && (try copy_commands([good, good], fence, std.u32.MAX)).is_ok()
+    assert (try copy_commands([good], fence, 0)) is .Err(BadCopy.Zero)
+    for at in [fence + 1, fence + 2, fence + 3] { assert (try copy_commands([good], at, 1)) is .Err(BadCopy.Misaligned(x)) && x == at }
+    for at in [0u64, FLOOR - 4, TOP, std.u64.MAX - 3] { assert (try copy_commands([good], at, 1)) is .Err(BadCopy.OutOfRange(x)) && x == at }
+    for (bad, why) in [
+        (Blit { bytes: 0, ..good }, BadCopy.Size(0)), (Blit { bytes: 1 << 32, ..good }, .Size(1 << 32)), (Blit { bytes: std.u64.MAX, ..good }, .Size(std.u64.MAX))
+        (Blit { from: FLOOR - 1, ..good }, .OutOfRange(FLOOR - 1)), (Blit { to: TOP - 0xff, ..good }, .OutOfRange(TOP - 0xff)), (Blit { from: std.u64.MAX, ..good }, .OutOfRange(std.u64.MAX))
+        // One byte of itself, at either end, and one of the number.
+        (Blit { to: good.from + 0xff, ..good }, .Overlap(good.from + 0xff)), (Blit { to: good.from - 0xff, ..good }, .Overlap(good.from - 0xff))
+        (Blit { to: fence + 3, ..good }, .Overlap(fence + 3)), (Blit { to: fence - 0xff, ..good }, .Overlap(fence - 0xff))
+    ] {
+        // Also behind one that is fine.
+        assert (try copy_commands([bad], fence, 1)) is .Err(a) && a == why
+        assert (try copy_commands([good, bad], fence, 1)) is .Err(b) && b == why
+    }
+    // Right beside each other, up to the last address, and as much as one command can say.
+    for fine in [
+        Blit { to: good.from + 0x100, ..good }, Blit { to: good.from - 0x100, ..good }, Blit { to: fence + 4, ..good }, Blit { to: fence - 0x100, ..good }
+        Blit { to: TOP - 0x100, ..good }, Blit { bytes: std.u32.MAX.to_u64(), ..good }
+    ] { assert (try copy_commands([fine], fence, 1)).is_ok() }
+}
+
+/// Both blocks for one context, with other bytes in each place, and an engine that knows the copy class.
+priv fn bench() -> (Memory, Engine) {
+    let m = Memory.new()
+    for b in [STAGING, THERE] {
+        m.back(b)
+        m.map(FIRST, b, true)
+        let all: Vec<u8> = [((i * 7 + i / 256 + b.backing) % 251).to_u8() for i in 0..b.bytes]
+        m.write(b.backing, 0, all)
+    }
+    m.write(STAGING.backing, NUMBER, [0, 0, 0, 0])
+    let e = Engine.new(FIRST)
+    e.copier = true
+    (m, e)
+}
+
+/// So many bytes from the last page of the staging block to `at` bytes into the other one, and from there to the page between.
+priv fn round_trip(at: u64, bytes: u64) -> Vec<Blit> {
+    [Blit { from: STAGING.at + 0x2000, to: THERE.at + at, bytes }, Blit { from: THERE.at + at, to: STAGING.at + 0x1000, bytes }]
+}
+
+priv fn send_words(mut m: Memory, mut e: Engine, words: [u32]) {
+    let b = std.bytes.Bytes.new()
+    for w in words { b.push_u32_le(w) }
+    m.write(STAGING.backing, 0, b.view_of())
+    e.ring(Doorbell { owner: FIRST, at: STAGING.at, words: words.len() })
+}
+
+/// What the front end can do alone.
+priv fn go(mut m: Memory, mut e: Engine, card: Card) { while e.advance(mut m, card, []) {} }
+
+priv fn number_in(m: Memory) -> u32 { std.bytes.load_u32_le(m.read(STAGING, NUMBER + 4), NUMBER) }
+
+test "there and back" {
+    for (at, bytes) in [(0u64, 1u64), (0, 0x1000), (0xfff, 2), (3, 0x9f1), (0x1fff, 1), (0x1000, 0x1000), (0xff0, 0x101)] {
+        let (m, e) = bench()
+        let before = (m.read(STAGING, STAGING.bytes), m.read(THERE, THERE.bytes))
+        let commands = copy_commands(round_trip(at, bytes), STAGING.at + NUMBER, 5)?
+        send_words(mut m, mut e, u32s(commands))
+        // The channel is done with the commands, and nothing has arrived. When the number does, all the rest is there.
+        go(mut m, mut e, Card {})
+        assert e.front == .Idle && m.read(STAGING, 0x2000).view_of()[NUMBER..] == before.0.view_of()[NUMBER..0x2000] && m.read(THERE, THERE.bytes) == before.1
+        while number_in(m) == 0 && e.settle(mut m) {}
+        assert number_in(m) == 5
+        let data = before.0.view_of()[0x2000..0x2000 + bytes]
+        let there = before.1.clone()
+        for i in 0..bytes { there[at + i] = data[i] }
+        assert m.read(THERE, THERE.bytes) == there
+        // No other byte of the staging block has changed.
+        let staging = before.0.clone()
+        for i in 0..commands.len() { staging[i] = commands[i] }
+        staging[NUMBER] = 5
+        for i in 0..bytes { staging[0x1000 + i] = data[i] }
+        assert m.read(STAGING, STAGING.bytes) == staging
+    }
+}
+
+// A number that comes too early, a copy that the engine refuses, and a kernel that nobody waited for.
+test "a number is no proof of a copy" {
+    let list = round_trip(0x10, 0x100)
+    let words = u32s(copy_commands(list, STAGING.at + NUMBER, 5)?)
+    let (m, e) = bench()
+    let before = m.read(STAGING, STAGING.bytes)
+    let data = before.view_of()[0x2000..0x2100]
+    send_words(mut m, mut e, words)
+    go(mut m, mut e, Card { ordered: false })
+    assert number_in(m) == 5 && m.read(STAGING, 0x1100).view_of()[0x1000..] == before.view_of()[0x1000..0x1100]
+    // The card itself knows better: the way back brings what is still on its way there.
+    while e.settle(mut m) {}
+    assert m.read(STAGING, 0x1100).view_of()[0x1000..] == data && m.read(THERE, 0x110).view_of()[0x10..] == data
+
+    // Only the way there refused, only the way back, and both.
+    for refuses in 1u64..4 {
+        let (m, e) = bench()
+        let card = Card { refuses }
+        let before = (m.read(STAGING, STAGING.bytes), m.read(THERE, THERE.bytes))
+        let (data, old) = (before.0.view_of()[0x2000..0x2100], before.1.view_of()[0x10..0x110])
+        send_words(mut m, mut e, words)
+        for _ in 0..(refuses & 1) + (refuses >> 1) {
+            go(mut m, mut e, card)
+            // Somebody has to pass over each, as nouveau does.
+            assert e.front == .Hung(.Copy(0x300)) && number_in(m) == 0 && e.unstall()
+        }
+        go(mut m, mut e, card)
+        while e.settle(mut m) {}
+        assert e.front == .Idle && number_in(m) == 5 && e.copies == 2
+        let back = m.read(STAGING, 0x1100)
+        let there = m.read(THERE, 0x110)
+        assert there.view_of()[0x10..] == (if refuses & 1 != 0 { old } else { data })
+        assert back.view_of()[0x1000..] == (if refuses & 2 != 0 { before.0.view_of()[0x1000..0x1100] } else { old })
+    }
+
+    let (m, e) = bench()
+    e.work = .Some(Work { lanes: 2, done: 0, scale: 0, q: 0, x: 0, out: 0, signed: false, add: false })
+    send_words(mut m, mut e, words)
+    go(mut m, mut e, Card {})
+    assert e.front == .Hung(.Copy(0x300)) && e.pending.is_empty()
+}
+
+/// Whether the number came, both copies are right and nothing else has changed.
+priv fn did(words: [u32], list: [Blit]) -> bool {
+    let (m, e) = bench()
+    let there = m.read(THERE, THERE.bytes)
+    let staging = m.read(STAGING, STAGING.bytes)
+    for i in 0..list[0].bytes {
+        there[list[0].to - THERE.at + i] = staging[0x2000 + i]
+        staging[0x1000 + i] = staging[0x2000 + i]
+    }
+    send_words(mut m, mut e, words)
+    go(mut m, mut e, Card {})
+    while e.settle(mut m) {}
+    number_in(m) == 5 && m.read(THERE, THERE.bytes) == there && m.read(STAGING, STAGING.bytes).view_of()[0x1000..] == staging.view_of()[0x1000..]
+}
+
+test "every wrong bit of a copy" {
+    let list = round_trip(0xf37, 0x101)
+    let words = u32s(copy_commands(list, STAGING.at + NUMBER, 5)?)
+    assert words.len() == 26 && did(words, list)
+    for i in 0..words.len() { for bit in 0u32..32 { assert !did(flipped(words, i, bit), list) } }
+    // Each command is needed but one: the engine still knows the length from the first copy. All of the words are.
+    let at: u64 = 0
+    while at < words.len() {
+        let next = at + 1 + (words[at] >> 16 & 0x1fff).to_u64()
+        assert did(without(words, at, next), list) == (at == 16)
+        at = next
+    }
+    for n in 0..words.len() { assert !did(words.view_of()[..n], list) }
+}
+
+// The channel never got an object of the class, or the addresses lead nowhere. Only the first can be passed over.
+test "a channel that cannot copy" {
+    let words = u32s(copy_commands(round_trip(0, 8), STAGING.at + NUMBER, 5)?)
+    let (m, e) = bench()
+    e.copier = false
+    send_words(mut m, mut e, words)
+    let refused: u64 = 0
+    loop {
+        go(mut m, mut e, Card {})
+        if !e.unstall() { break }
+        refused += 1
+    }
+    assert refused == 9 && e.front == .Idle && number_in(m) == 0 && e.pending.is_empty()
+    for (list, at) in [
+        ([Blit { from: THERE.at + 0x1ff9, to: STAGING.at + 0x1000, bytes: 8 }], THERE.at + 0x1ff9), ([Blit { from: STAGING.at + 0x1000, to: THERE.at - 1, bytes: 8 }], THERE.at - 1)
+    ] {
+        let (m, e) = bench()
+        send_words(mut m, mut e, u32s(copy_commands(list, STAGING.at + NUMBER, 5)?))
+        go(mut m, mut e, Card {})
+        assert e.front == .Hung(.NotMapped(at)) && !e.unstall() && number_in(m) == 0
+    }
+}

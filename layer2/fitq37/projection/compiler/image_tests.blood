@@ -1,0 +1,30 @@
+namespace fitq37
+
+fn word64(b: std.bytes.Bytes, at: u64) -> u64 {
+    std.bytes.load_u32_le(b.view_of(), at).to_u64() | (std.bytes.load_u32_le(b.view_of(), at + 4).to_u64() << 32)
+}
+
+// The writer of sm37/ made images that NVIDIA's loader took and a K80 ran. Given the same kernel, this one makes the same file.
+test "one kernel gives the file of the frozen writer" {
+    for (symbol, add) in [("dequant", false), ("unsigned_offset", true), ("k", true)] {
+        let p = sm37.Program { symbol: symbol.clone(), input: .Unsigned, steps: [.ScaleF32, if add { .AddF32 } else { .MulF32 }] }
+        let theirs = sm37.compile(p)?
+        assert theirs.len() > 64
+        // The code is the last of its nine sections.
+        let header = word64(theirs, 40) + 8 * 64
+        let code = std.bytes.Bytes.new()
+        code.push_bytes(theirs.view_of()[word64(theirs, header + 24)..(word64(theirs, header + 24) + word64(theirs, header + 32))])
+        let params: Vec<(u64, u32)> = [(0u64, 0x21f400u32), (8, 0x11f000), (16, 0x21f400), (24, 0x21f400)]
+        let part = Part { name: symbol.clone(), code, registers: 9, params, param_bytes: 32, block_reads: [], exits: [0x90] }
+        let parts: Vec<Part> = [part]
+        assert std.bytes.Bytes.into_vec(link(parts.view_of())) == std.bytes.Bytes.into_vec(theirs)
+    }
+}
+
+test "selections that make no image are refused" {
+    let twice: Vec<Built> = []
+    let none: Vec<Built> = []
+    for _ in 0..2 { twice.push(build(.Input)?) }
+    assert (try image(none)) is .Err(Refused.Selection)
+    assert (try image(twice)) is .Err(Refused.Selection)
+}

@@ -1,0 +1,493 @@
+namespace execute
+
+const PATIENCE: u64 = 20
+
+/// One projection with something in every input. `x` picks another x for the same weights.
+/// If `turned` it is a run without the input transform.
+priv struct Case { format: str, rows: u64, inputs: u64, masked: bool, salt: u64, x: u64, vectors: u64 = 1, turned: bool = false }
+
+priv fn case(format: str, rows: u64, inputs: u64, masked: bool) -> Case { Case { format: format.clone(), rows, inputs, masked, salt: 1, x: 0 } }
+
+priv fn small() -> Case { case("fq4", 128, 128, true) }
+
+/// The same for two tokens. The first has the x that the case has alone.
+priv fn twice(k: Case) -> Case { Case { vectors: 2, ..k.clone() } }
+
+/// Bytes that look like nothing in particular.
+priv fn noise(words: u64, salt: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let state = 0x9e3779b97f4a7c15 ^ salt
+    for _ in 0..words {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        out.push((state >> 16).to_u32())
+    }
+    out
+}
+
+/// Between 1/4 and 1, of either sign.
+priv fn numbers(words: u64, salt: u64) -> Vec<u32> { [w & 0x80ffffff | 0x3e800000 for w in noise(words, salt)] }
+
+priv fn code_of(k: Case) -> fitq37.Code {
+    for one in fitq37.ALL { if one is .Project(code) && one.name() == "fitq_project_${k.format}" { return code } }
+    assert false
+    .Fq2
+}
+
+/// Slots 0 to 5.
+priv fn filled(k: Case) -> Vec<Vec<u32>> {
+    [
+        noise(k.rows / 16 * (k.inputs / 16) * (fitq37.tile_bytes(code_of(k)) / 4), k.salt), numbers(k.rows, k.salt + 1), noise(k.inputs / 32, k.salt + 2)
+        noise(k.rows / 32, k.salt + 3), if k.masked { [w & 0x01010001 for w in noise(k.rows / 4, k.salt + 4)] } else { [] }
+        numbers(k.vectors * k.inputs, k.salt + 5 + 1000 * k.x)
+    ]
+}
+
+/// What y has to be, straight from the CPU reference: one token after the other, each from its own x.
+priv fn expected(k: Case) -> Vec<u8> fails { fitq37.Refused } {
+    let f = filled(k)
+    let mask: Vec<u8> = []
+    for w in f[4] { for b in 0u32..4 { mask.push((w >> (8 * b)).to_u8()) } }
+    let y: Vec<u32> = []
+    for v in 0..k.vectors {
+        y.append_move(fitq37.project(fitq37.Job {
+            code: code_of(k), rows: k.rows, inputs: k.inputs, streams: f[0].clone(), row_scales: f[1].clone(), output_signs: f[3].clone(), mask: mask.clone()
+            scratch: fitq37.rotate(f[2], f[5].view_of()[v * k.inputs..(v + 1) * k.inputs].to_vec())?
+        })?)
+    }
+    little(y)
+}
+
+priv fn little(words: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for w in words { b.push_u32_le(w) }
+    b.into_vec()
+}
+
+priv const NOTHING: buffers.Mapping = buffers.Mapping { buffer: queue.Buffer { handle: 0, window: 0, bytes: 0, name: 0, place: .System }, at: 0 }
+
+/// Something above bit 32, and never the same.
+priv fn address(slot: u64) -> u64 { 0x1200000000 + 0x100000000 * slot }
+
+/// Nineteen buffers of the least size.
+priv fn allocate(d: queue.Nouveau, k: Case) -> Vec<buffers.Mapping> needs { queue.Kernel } fails { queue.Trouble, fitq37.Refused } {
+    allocate_from(d, k, 0)?
+}
+
+/// The same so many bytes further up.
+priv fn allocate_from(d: queue.Nouveau, k: Case, up: u64) -> Vec<buffers.Mapping> needs { queue.Kernel } fails { queue.Trouble, fitq37.Refused } {
+    let sizes = [4 * f.len() for f in filled(k)]
+    let input = 8 * compiled(.Input, k.vectors)?.words.len() + CODE_TAIL
+    let project = 8 * compiled(.Project(code_of(k)), k.vectors)?.words.len() + CODE_TAIL
+    for bytes in [4 * k.vectors * k.rows, 4 * k.vectors * (k.inputs + 128), input, 512, 256, project, 512, 256, stack_bytes(), COMMAND_BYTES, COMMAND_BYTES, 16, 16] { sizes.push(bytes) }
+    let out: Vec<buffers.Mapping> = []
+    for i in 0..sizes.len() {
+        if sizes[i] == 0 {
+            out.push(NOTHING)
+            continue
+        }
+        let b = d.buffer(sizes[i], if i == STACK { .Video } else { .System }, up + 100 + i)?
+        d.map(b, address(i) + up)?
+        out.push(buffers.Mapping { buffer: b, at: address(i) + up })
+    }
+    out
+}
+
+priv fn fill(d: queue.Nouveau, slots: [buffers.Mapping], k: Case) needs { queue.Kernel } fails { queue.Trouble } {
+    let f = filled(k)
+    for i in 0..f.len() {
+        // Without the input transform nobody needs its signs and x.
+        if f[i].is_empty() || k.turned && (i == 2 || i == 5) { continue }
+        d.write(slots[i].buffer, 0, little(f[i]))?
+    }
+    if !k.turned { return }
+    let scratch: Vec<u32> = []
+    for v in 0..k.vectors { scratch.append_move(fitq37.rotate(f[2], f[5].view_of()[v * k.inputs..(v + 1) * k.inputs].to_vec()) ?? []) }
+    d.write(slots[SCRATCH].buffer, 0, little(scratch))?
+}
+
+/// `stage`, `stage_pair` or `stage_turned`.
+priv fn ready(
+    mut cache: Cache, d: queue.Nouveau, k: Case, slots: [buffers.Mapping], first: u32, patience: u64
+) -> Flight needs { queue.Kernel } fails { Error } {
+    if k.turned { return stage_turned(mut cache, d, k.format, k.rows, k.inputs, k.vectors, slots, first, patience)? }
+    if k.vectors == 1 { return stage(mut cache, d, k.format, k.rows, k.inputs, slots, first, patience)? }
+    stage_pair(mut cache, d, k.format, k.rows, k.inputs, slots, first, patience)?
+}
+
+/// From beginning to end. `run` and `run_cached` are for one token only, and for both launches.
+priv fn go(
+    mut cache: Cache, d: queue.Nouveau, k: Case, slots: [buffers.Mapping], first: u32, patience: u64
+) -> Vec<u8> needs { queue.Kernel } fails { Error } {
+    if k.vectors == 1 && !k.turned { return run_cached(mut cache, d, k.format, k.rows, k.inputs, slots, first, patience)? }
+    let f = ready(mut cache, d, k, slots, first, patience)?
+    f.begin()?
+    fly(mut f)?
+    f.finish()?
+}
+
+/// The same with programs compiled for it alone.
+priv fn alone(d: queue.Nouveau, k: Case, slots: [buffers.Mapping], first: u32, patience: u64) -> Vec<u8> needs { queue.Kernel } fails { Error } {
+    if k.vectors == 1 && !k.turned { return run(d, k.format, k.rows, k.inputs, slots, first, patience)? }
+    let cache = Cache.new()
+    go(mut cache, d, k, slots, first, patience)?
+}
+
+/// A card on which something goes wrong during the only run, what came of it, and the calls of that run.
+priv struct Outcome { got: Result<Vec<u8>, Error>, calls: Vec<str>, execs: u64 }
+
+/// `blank` is a `new_card`. Compiling every program for it takes longer than the run.
+priv fn attempt(blank: Card, k: Case, ill: Ill, sick: u64, fault: Option<(u64, How)>) -> Outcome fails { queue.Trouble, fitq37.Refused } {
+    let m = std.sync.Mutex.new(blank.clone())
+    defer drop_card(move m)
+    let got: Result<Vec<u8>, Error> = .Err(.Request)
+    let before: u64 = 0
+    provide { Bench(m) } {
+        let d = queue.Nouveau.open()?
+        d.start()?
+        let slots = allocate(d, k)?
+        fill(d, slots, k)?
+        m.with { mut c =>
+            before = c.calls.len()
+            c.ill = ill
+            c.sick = sick
+            if fault is .Some((at, how)) { c.fault = .Some((before + at, how)) }
+        }
+        got = try alone(d, k, slots, 7, PATIENCE)
+    }
+    let calls: Vec<str> = []
+    let execs: u64 = 0
+    m.with { mut c =>
+        calls = c.calls.view_of()[before..].to_vec()
+        execs = c.execs
+    }
+    Outcome { got: move got, calls: move calls, execs }
+}
+
+priv fn drop_card(move m: std.sync.Mutex<Card>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+priv fn why(o: Outcome) -> Option<Error> { if o.got is .Err(e) { .Some(e) } else { .None } }
+
+/// The card's launches: input, health, projection, health, health.
+const INPUT: u64 = 0
+const PROJECT: u64 = 2
+
+test "y is the CPU reference's" {
+    let cases: Vec<Case> = [case("fq6", 1024, 128, true), case("fq2", 128, 512, false)]
+    for one in fitq37.ALL {
+        if !(one is .Project(_)) { continue }
+        let format = one.name().replace("fitq_project_", "")
+        cases.push(case(format, 128, 256, false))
+        cases.push(case(format, 384, 128, true))
+    }
+    for k in cases.clone() { cases.push(twice(k)) }
+    let blank = new_card()?
+    for k in cases {
+        let o = attempt(blank, k, .None, 0, .None)?
+        assert o.got is .Ok(y) && y == expected(k)?
+        assert o.execs == 5
+        // Nothing but these. In particular no buffer or address is given back.
+        for name in o.calls { assert name is "store" | "load" | "drm_nouveau_exec" | "drm_nouveau_gem_cpu_prep" }
+        assert o.calls[o.calls.len() - 1] == "drm_nouveau_gem_cpu_prep"
+    }
+}
+
+test "the same mappings again" {
+    let blank = new_card()?
+    for k in [small(), twice(small())] {
+        let m = std.sync.Mutex.new(blank.clone())
+        defer drop_card(move m)
+        provide { Bench(m) } {
+            let d = queue.Nouveau.open()?
+            d.start()?
+            let slots = allocate(d, k)?
+            for first in [1u32, 3, 0xfffffffe] {
+                let now = Case { salt: first.to_u64(), ..k.clone() }
+                fill(d, slots, now)?
+                assert alone(d, now, slots, first, PATIENCE)? == expected(now)?
+                assert fence(d, slots, 17)? == first && fence(d, slots, 18)? == first + 1
+            }
+        }
+    }
+}
+
+// Our fence is there before the kernel's own, and either can come between any two calls.
+test "a launch may end at any moment" {
+    let blank = new_card()?
+    for k in [small(), twice(small())] {
+        let want = expected(k)?
+        for runs in 1u64..=7 { for tail in 0u64..=4 {
+            let m = std.sync.Mutex.new(blank.clone())
+            defer drop_card(move m)
+            m.with { mut c => c.pace = (runs, tail) }
+            provide { Bench(m) } {
+                let d = queue.Nouveau.open()?
+                d.start()?
+                let slots = allocate(d, k)?
+                fill(d, slots, k)?
+                assert alone(d, k, slots, 7, PATIENCE)? == want
+                // Whoever takes the mappings away now takes them from nobody.
+                m.with { mut c => assert !busy(c) }
+            }
+        } }
+    }
+}
+
+/// `prepare` makes no call, so this is what `run` answers before its first.
+priv fn refused(k: Case, slots: [buffers.Mapping], first: u32) -> Option<Error> {
+    let cache = Cache.new()
+    if (try prepare(mut cache, k.format, k.rows, k.inputs, k.vectors, slots, first)) is .Err(e) { .Some(e) } else { .None }
+}
+
+/// The mappings of `allocate`, without a card.
+priv fn paper(k: Case) -> Vec<buffers.Mapping> fails { queue.Trouble, fitq37.Refused } {
+    let m = std.sync.Mutex.new(new_card()?)
+    defer drop_card(move m)
+    provide { Bench(m) } { allocate(queue.Nouveau.open()?, k)? }
+}
+
+test "sizes, formats and numbers are refused before any call" {
+    for vectors in 1u64..=2 {
+        let k = Case { vectors, ..small() }
+        let slots = paper(k)?
+        assert refused(k, slots, 7) == .None
+        // The planner gets 32 bits of either size. 128 more than all of them must not become 128.
+        for (rows, inputs) in [(0u64, 128u64), (128, 0), (64, 128), (128, 192), (0x100000080, 128), (128, 0x100000080), (128, 16512), (1048704, 128)] {
+            assert refused(Case { rows, inputs, ..k.clone() }, slots, 7) is .Some(.Request | .Planner(_))
+        }
+        for format in ["", "fq1", "fq3", "FQ4", "fq4 ", "input"] { assert refused(Case { format: format.clone(), ..k.clone() }, slots, 7) == .Some(.Request) }
+        for first in [0u32, std.u32.MAX] { assert refused(k, slots, first) == .Some(.Request) }
+        assert refused(k, slots.view_of()[..18], 7) == .Some(.Request)
+        let more = slots.clone()
+        more.push(NOTHING)
+        assert refused(k, more, 7) == .Some(.Request)
+    }
+}
+
+test "no patience, no calls" {
+    let m = std.sync.Mutex.new(new_card()?)
+    defer drop_card(move m)
+    provide { Bench(m) } {
+        let d = queue.Nouveau.open()?
+        d.start()?
+        let k = small()
+        let slots = allocate(d, k)?
+        let before: u64 = 0
+        m.with { mut c => before = c.calls.len() }
+        assert (try run(d, k.format, k.rows, k.inputs, slots, 7, 0)) is .Err(Error.Request)
+        assert (try alone(d, twice(k), slots, 7, 0)) is .Err(Error.Request)
+        m.with { mut c => assert c.calls.len() == before }
+    }
+}
+
+priv fn changed(slots: [buffers.Mapping], i: u64, m: buffers.Mapping) -> Vec<buffers.Mapping> {
+    let out = slots.to_vec()
+    out[i] = m
+    out
+}
+
+test "every slot has whole pages of its own in the right place" {
+    let k = small()
+    let slots = paper(k)?
+    for i in 0..SLOTS {
+        let m = slots[i]
+        let b = m.buffer
+        for (one, want) in [
+            (buffers.Mapping { at: m.at + 256, ..m }, Bad.Misaligned)
+            (buffers.Mapping { at: 0xfffff000, ..m }, .OutOfRange), (buffers.Mapping { at: 0, ..m }, .OutOfRange)
+            (buffers.Mapping { at: queue.KERNEL_AT, ..m }, .OutOfRange)
+            (buffers.Mapping { at: queue.KERNEL_AT - b.bytes + 0x1000, ..m }, .OutOfRange)
+            (buffers.Mapping { buffer: queue.Buffer { bytes: b.bytes + 1, ..b }, ..m }, .Missing)
+            (buffers.Mapping { buffer: queue.Buffer { bytes: 0, ..b }, ..m }, .Missing)
+            (buffers.Mapping { buffer: queue.Buffer { handle: 0, ..b }, ..m }, .Missing)
+        ] { assert refused(k, changed(slots, i, one), 7) == .Some(Error.Slot(i, want)) }
+        // Only a mask may be missing, and only all of it.
+        if i != MASK { assert refused(k, changed(slots, i, NOTHING), 7) == .Some(Error.Slot(i, .Missing)) }
+        let other: submission.Place = if b.place is .Video { .System } else { .Video }
+        let moved = refused(k, changed(slots, i, buffers.Mapping { buffer: queue.Buffer { place: other, ..b }, ..m }), 7)
+        assert moved == (if i < Y { Option<Error>.None } else { .Some(.Slot(i, .WrongPlace)) })
+    }
+}
+
+test "no two slots share a page or a buffer" {
+    let k = small()
+    let slots = paper(k)?
+    for i in 1..SLOTS { for j in 0..i {
+        let m = slots[i]
+        let b = m.buffer
+        let e = slots[j]
+        let last = e.at + e.buffer.bytes - 0x1000
+        for one in [
+            buffers.Mapping { at: e.at, ..m }, buffers.Mapping { at: last, ..m }
+            buffers.Mapping { buffer: queue.Buffer { handle: e.buffer.handle, ..b }, ..m }
+            buffers.Mapping { buffer: queue.Buffer { name: e.buffer.name, ..b }, ..m }
+        ] { assert refused(k, changed(slots, i, one), 7) == .Some(Error.Slot(i, .Shared(j))) }
+        if i != STACK && j != STACK {
+            let one = buffers.Mapping { buffer: queue.Buffer { window: e.buffer.window, ..b }, ..m }
+            assert refused(k, changed(slots, i, one), 7) == .Some(Error.Slot(i, .Shared(j)))
+        }
+    } }
+}
+
+test "a slot has room for what goes there" {
+    // Sizes at which most roles need their last page.
+    for vectors in 1u64..=2 {
+        let k = Case { vectors, ..case("fq2", 16384, 1024, true) }
+        let slots = paper(k)?
+        assert refused(k, slots, 7) == .None
+        for i in 0..SLOTS {
+            let m = slots[i]
+            if m.buffer.bytes == 0x1000 { continue }
+            let got = refused(k, changed(slots, i, buffers.Mapping { buffer: queue.Buffer { bytes: m.buffer.bytes - 0x1000, ..m.buffer }, ..m }), 7)
+            assert got == .Some(if i == STACK { Error.Commands(.Input, .TooSmall(.Stack)) } else { .Planner(.OutOfRange) })
+        }
+    }
+}
+
+// 1,048,576 rows by 16,384 inputs of FQ6 are 12 GiB of streams. Only on paper, with y in no more than it needs.
+test "the largest shape" {
+    for v in 1u64..=2 {
+        let k = Case { vectors: v, ..case("fq6", fitq37.MOST_ROWS, fitq37.MOST_INPUTS, true) }
+        let slots = paper(Case { vectors: v, ..case("fq6", 128, 128, true) })?
+        let sizes = planner.layout(k.format, k.rows, k.inputs, true)?
+        for i in 0..8 {
+            slots[i].at = 0x3000000000 + 0x1000000000 * i
+            slots[i].buffer.bytes = ((if i < 5 { 1 } else { v }) * sizes[i] + 0xfff) / 0x1000 * 0x1000
+        }
+        let cache = Cache.new()
+        let writes = prepare(mut cache, k.format, k.rows, k.inputs, v, slots, 7)?
+        assert writes[0].slot == Y && writes[0].bytes.len() == 4 * v * k.rows
+        assert writes[1].slot == SCRATCH && writes[1].bytes.len() == 4 * v * (k.inputs + 128)
+        // Compat fq6 2-vector and input2 need 3 pages each, well inside the 32-page (0x20000) worker code buffers.
+        let compat_slots = slots.clone()
+        compat_slots[8].buffer.bytes = 0x20000
+        compat_slots[11].buffer.bytes = 0x20000
+        let compat_writes = prepare(mut cache, k.format, k.rows, k.inputs, v, compat_slots, 7, .Compat)?
+        let in_code = sent(compat_writes, 8)
+        let proj_code = sent(compat_writes, 11)
+        assert in_code.len() <= 0x20000 && proj_code.len() <= 0x20000
+        if v == 2 {
+            assert (in_code.len() + 0xfff) / 0x1000 == 3
+            assert (proj_code.len() + 0xfff) / 0x1000 == 3
+        }
+        assert sent(writes, 8) != in_code && sent(writes, 11) != proj_code
+        // With a page more there is room for one more block to go wrong in.
+        slots[Y].buffer.bytes += 0x1000
+        assert prepare(mut cache, k.format, k.rows, k.inputs, v, slots, 7)?[0].bytes.len() == 4 * (v * k.rows + 128)
+        slots[0].buffer.bytes -= 0x1000
+        assert refused(k, slots, 7) == .Some(.Planner(.OutOfRange))
+    }
+}
+
+/// What goes to this slot.
+priv fn sent(writes: [Write], slot: u64) -> Vec<u8> {
+    for w in writes { if w.slot == slot { return w.bytes.clone() } }
+    []
+}
+
+// `prepare` has compared the planner's record with these, so together they are that record.
+test "a record that is not of this launch" {
+    for k in [small(), twice(small())] {
+        let slots = paper(k)?
+        let cache = Cache.new()
+        let writes = prepare(mut cache, k.format, k.rows, k.inputs, k.vectors, slots, 7)?
+        for (s, kernel) in [(Stage.Input, fitq37.Kernel.Input), (.Project, .Project(.Fq4))] {
+            let at = place(s)
+            let registers = compiled(kernel, k.vectors)?.registers
+            let bank = arguments(k.rows, k.inputs, k.vectors, slots)
+            let commands = sent(writes, at.commands)
+            let record = sent(writes, at.descriptor)
+            for b in sent(writes, at.bank) { record.push(b) }
+            for b in commands.view_of()[LAUNCH_AT..LAUNCH_AT + 24] { record.push(b) }
+            assert record.len() == RECORD && exact(record, commands, registers, 1, slots[at.bank].at, bank)
+            assert !exact(record, commands, registers + 1, 1, slots[at.bank].at, bank) && !exact(record, commands, registers, 2, slots[at.bank].at, bank)
+            assert !exact(record, commands, registers, 1, slots[at.code].at, bank)
+            assert !exact(record, commands, registers, 1, slots[at.bank].at, arguments(k.rows, k.inputs, 3 - k.vectors, slots))
+            // Whichever bit it is.
+            for bit in 0..8 * RECORD {
+                record[bit / 8] ^= (1u64 << (bit % 8)).to_u8()
+                assert !exact(record, commands, registers, 1, slots[at.bank].at, bank)
+                record[bit / 8] ^= (1u64 << (bit % 8)).to_u8()
+            }
+        }
+    }
+}
+
+// Whatever call goes wrong, it is the last one, and there is no y. Only "busy" from GEM_CPU_PREP is an answer.
+test "the first trouble is the last call" {
+    let blank = new_card()?
+    for k in [small(), twice(small())] {
+        let whole = attempt(blank, k, .None, 0, .None)?
+        let want = expected(k)?
+        assert whole.got is .Ok(y) && y == want
+        for i in 0..whole.calls.len() {
+            for how in [How.Refuse(5), .Refuse(19), .Vanish, .Refuse(16)] {
+                let o = attempt(blank, k, .None, 0, .Some((i, how)))?
+                if how is .Refuse(16) && whole.calls[i] == "drm_nouveau_gem_cpu_prep" {
+                    assert o.got is .Ok(y) && y == want
+                    continue
+                }
+                assert o.calls.len() == i + 1
+                let trouble: queue.Trouble = match how { .Refuse(errno) => .Refused(errno), _ => .Silent }
+                assert why(o) is .Some(.At(_, t)) && t == trouble
+                    || how is .Refuse(19) && whole.calls[i] == "drm_nouveau_exec" && why(o) is .Some(.Faulted(_))
+            }
+        }
+    }
+}
+
+test "a write that did not arrive" {
+    let blank = new_card()?
+    for k in [small(), twice(small())] {
+        let whole = attempt(blank, k, .None, 0, .None)?
+        let stores: u64 = 0
+        for i in 0..whole.calls.len() {
+            if whole.calls[i] != "store" { continue }
+            stores += 1
+            let o = attempt(blank, k, .None, 0, .Some((i, .Hollow)))?
+            assert why(o) is .Some(.NotWritten(_)) && o.execs == 0
+        }
+        // Two outputs, and code, bank, descriptor, commands and fence of either stage.
+        assert stores == 12
+    }
+}
+
+test "a launch that went wrong" {
+    let blank = new_card()?
+    for k in [small(), twice(small())] { for (ill, sick, want) in [
+        (Ill.Trap, INPUT, Error.Unwritten(.Input, 64)), (.Trap, PROJECT, .Unwritten(.Project, 64))
+        (.Word(3, queue.UNWRITTEN), INPUT, .Unwritten(.Input, 3)), (.Word(127, queue.UNWRITTEN), PROJECT, .Unwritten(.Project, 127))
+        // The sum of the only block of inputs, and the first that is not there.
+        (.Word(128, queue.UNWRITTEN), INPUT, .Unwritten(.Input, 128)), (.Word(129, 0), INPUT, .Overrun(.Input, 129))
+        (.Word(255, 0), INPUT, .Overrun(.Input, 255))
+        (.Word(5, 0x7f800000), INPUT, .NotFinite(.Input, 5)), (.Word(5, 0xffc00000), PROJECT, .NotFinite(.Project, 5))
+        (.Lost, INPUT, .GivenUp(.Input)), (.Lost, PROJECT, .GivenUp(.Project)), (.Stuck, INPUT, .Late(.Input))
+        (.Hangs, INPUT, .Late(.Input)), (.Hangs, PROJECT, .Late(.Project))
+        // The kernel's fence behind a health question.
+        (.Stuck, 1, .Late(.Input)), (.Stuck, PROJECT, .Late(.Project)), (.Stuck, 3, .Late(.Project)), (.Stuck, 4, .Late(.Project))
+        // The other stage's number, and one from an earlier run.
+        (.Foreign(8), INPUT, .Foreign(.Input, 8)), (.Foreign(7), PROJECT, .Foreign(.Project, 7)), (.Foreign(6), INPUT, .Foreign(.Input, 6))
+        (.Dies, INPUT, .Faulted(.Input)), (.Dies, 1, .At(.Push(.Project), .Refused(19))), (.Dies, PROJECT, .Faulted(.Project))
+        // A fault that shows only once the first question is through.
+        (.Dies, 3, .Faulted(.Project))
+    ] {
+        let o = attempt(blank, k, ill, sick, .None)?
+        assert why(o) == .Some(want)
+        assert o.execs == sick + 1
+    } }
+    // Behind the y of one token, where two have their second. Those are in pair_tests.
+    for (word, number) in [(128u64, 0u32), (255, 0x3f800000)] {
+        let o = attempt(blank, small(), .Word(word, number), PROJECT, .None)?
+        assert why(o) == .Some(.Overrun(.Project, word)) && o.execs == PROJECT + 1
+    }
+}
+
+// The number that would end the projection before it has begun. Only the health question comes between.
+test "a fence that came too early" {
+    let blank = new_card()?
+    for k in [small(), twice(small())] {
+        let o = attempt(blank, k, .Stray(address(18), 8), INPUT, .None)?
+        assert why(o) == .Some(.NotWritten(18)) && o.execs == 2
+    }
+}

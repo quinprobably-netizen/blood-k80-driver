@@ -1,0 +1,74 @@
+ok: built fitq37.main -> ../out/fitq37
+d69e05f92a48e4ade1376504d29bcb96ed1c308b577a4b018214fb02b7b8f2d5  fitq37.cubin
+7f9d5f9f939a4f18bcac106b414783755603322f46f648df198abdbbdd946206  fitq37-compat.cubin
+f74eaf2aa889222f454f11184324eec788358ac94c196bd9a492b4eaf83b35a9  libcuda.so.1
+ok: check
+ok: 0 lint findings
+ok listed=0 picked=9 executed=9 passed=9 failed=0 skipped=0 refused=0
+ok listed=0 picked=11 executed=11 passed=11 failed=0 skipped=0 refused=0
+ok: built qmodel.main -> ../qmodel-run
+ok: built decode.main -> ../scalar
+image: 57896 bytes, the pinned digest, ten kernels
+image (exact): 65832 bytes, the pinned digest, ten kernels
+admission: 41 requests refused without a driver call
+published index: layers 40, vocabulary 262144, context 17920; packed matrices fq1p5:9748 fq1p75:9176 fq2:7168 fq2p5:2580 fq4:80 fq4p5:100 fq5:56 fq5p5:38 fq6:39; on both dies whole 0; bytes a die 12243672384 12243672384, largest half 303080320; bank a die 11274289152, older matrices make room for newer ones
+nine formats: 2 tokens, 134912 bytes equal the scalar decoder, dense reference within 3.8e-06, 84 projections, 46 of 62 matrices, formats fq1p5 fq1p75 fq2 fq2p5 fq4 fq4p5 fq5 fq5p5 fq6
+experts: 2 groups of 3, 12 launches before polling, 7296 rows checked, 132736 bytes identical to serial and scalar
+experts: either die corrupted and seven driver failures withheld output, delayed fences, eviction and sampling checked
+three feeds: 22 tokens, 158976 bytes equal the scalar decoder, dense reference within 5.3e-06, 905 projections, 62 of 62 matrices, formats fq1p5 fq1p75 fq2 fq2p5 fq4 fq4p5 fq5 fq5p5 fq6
+attention that picks one: 6 tokens, 139520 bytes equal the scalar decoder, dense reference within 4.1e-06, 248 projections, 60 of 62 matrices, formats fq1p5 fq1p75 fq2 fq2p5 fq4 fq4p5 fq5 fq5p5 fq6
+exact nine formats: 2 tokens, 134912 bytes equal the scalar compat decoder, dense reference within 1.3e-06, 84 projections, 46 of 62 matrices, formats fq1p5 fq1p75 fq2 fq2p5 fq4 fq4p5 fq5 fq5p5 fq6
+exact across 64-token boundary: 67 tokens, 209792 bytes equal the scalar compat decoder, dense reference within 1.3e-06, 2749 projections, 62 of 62 matrices, formats fq1p5 fq1p75 fq2 fq2p5 fq4 fq4p5 fq5 fq5p5 fq6
+exact attention that picks one: 6 tokens, 139520 bytes equal the scalar compat decoder, dense reference within 1.7e-06, 248 projections, 60 of 62 matrices, formats fq1p5 fq1p75 fq2 fq2p5 fq4 fq4p5 fq5 fq5p5 fq6
+experts (exact): 2 groups of 3, 12 launches before polling, 7296 rows checked, 132736 bytes identical to serial and scalar
+experts (exact): either die corrupted and seven driver failures withheld output, delayed fences, eviction and sampling checked
+exact mode: corrupted words on both dies withheld output, lease expiry stopped after 1760 launches
+parallel replay: matches serial (default, exact, grouped, 1 & 2 threads), catches flips on both dies, stops on lease expiry
+signs: 62 matrices with both sign arrays 2 bytes into a word, 20 of them masked
+generate: 21 tokens of prompt, temperature 0.85: [154, 211, 164, 85, 93, 90, 225, 102, 85, 161, 151, 146]
+generate: 21 tokens of prompt, temperature 1.7: [137, 249, 98, 13, 110, 147, 135, 67, 28, 223, 225, 242]
+generate: 21 tokens of prompt, temperature 0: [199, 36, 222, 70, 10, 95, 78, 106, 224, 201, 5, 17]
+bank of 28480 bytes a die (680384 for all): 142 loads, 140 displaced, same bytes
+bank of 56944 bytes a die (680384 for all): 107 loads, 104 displaced, same bytes
+bank of 340192 bytes a die (680384 for all): 96 loads, 66 displaced, same bytes
+bank of 680400 bytes a die (680384 for all): 58 loads, 0 displaced, same bytes
+one processor: the two threads still finish
+wrong bits: six places withheld, one shown to matter without the comparison, dies compared on 128 rows
+driver: 12 faults, from the first call to the last of the teardown, withhold the whole result
+lease: refused at pace 0 and 101, stopped after 1864 launches when it ran out, same bytes at half pace (0.4 s at 100)
+lease at the end: withheld when it ends before the teardown or after any of its 20 calls, for 4 commands with no pace, a wrong one or an old page, and when the page cannot be unmapped
+index: the same model from 7 other layouts of its text: tabs, CRLF, 00, 18 zeros, no last line end, one line, other control characters, all of it
+index: replaced while it was read, the first text counts for the card and for the decoder
+ok: all of it in 42 s
+pilot: one completion and two interrupted expert groups, diagnostics retained separately from output
+progress: same output, same messages and same driver calls with and without the option, for 5 requests
+progress: every record of 6 runs agrees with the driver's log and the decoder's order. 444 projections of routed experts in five of them, none named
+progress: one matrix of 65536 x 512, 48 looks at its replay and 4 at its loads, 25436288 bytes loaded as the driver counted them
+progress: a driver call that hangs is found in 8 places after SIGTERM, SIGKILL or SIGALRM: open upload upload project project project project close
+progress: killed at 6 records and in the middle of 18, and at 24 random times: always the last whole record. In flight then: {'project': 12, 'replay': 12}
+progress: a write that fails or stops halfway ends the records and nothing else. The very first one refuses the run
+progress: what failed is told after a driver fault, a wrong bit, a lost lease (project of layer 1), a failed opening or teardown and a refused request
+progress: at pace 100 0.000 s asleep, 0.000 s without CPU in project and -0.000 s in all other phases; at pace 10 0.200 s asleep, 0.200 s without CPU in project and 0.000 s in all other phases
+progress: 21 requests refused without a driver call and without a change to a file. A new file, an empty one and the memory of another process work
+progress: one processor gives a whole record as well
+progress: the reader takes no garbage, 3336 changed records fall back to the older one, 1208 odd but whole records stay bounded JSON, and it loads from its bare text
+ok: progress in 29 s
+ok   qmodel.main libcuda.so.1, libpthread.so.0, libc.so.6, newest GLIBC_2.17, 27 driver symbols
+ok   the pinned image from the released file b''
+ok   the pinned compat image from the released file b''
+ok   no lease, no output: exit 1
+ok   134912 bytes equal the scalar decoder on glibc 2.31: exit 0 qmodel: 84 projections, 14592 rows compared, 46 matrices loaded, 0 displaced
+ok   134912 exact bytes equal scalar compat on glibc 2.31: exit 0 qmodel: 84 projections, 14592 rows compared, 46 matrices loaded, 0 displaced
+ok   the same bytes and messages with --progress, whose record has 84 projections, 14592 rows compared, 46 matrices loaded, 0 displaced
+ok   no second run into the same file: exit 2
+ok: Debian 11 release, sha256 b8211a1168a83a87ebbae836da2ce4880f9016fb78497d7c2d3f09ea5cb47af4
+image: 57896 bytes, the pinned digest, ten kernels
+40 layers, 29664 tensors, synthetic weights, two feeds, default mode, CPU row checks enabled
+qmodel: 2618 projections, 7967744 rows compared, 2234 matrices loaded, 2233 displaced
+10472 launches, 33812480 trace bytes, SHA-256 5c1bf60585ac50c4991e6891f4dc38db179a906a6eeb21b37724db4bb611db6a
+PASS: emulated dual-die scores and caches match the saved scalar Blood trace
+seconds in each phase, with this machine as the host and the emulator as the card: load 0.0, compile 0.0, open 0.0, host 0.3, check 0.0, place 0.0, read 2.4, order 0.3, upload 1.5, project 41.6, replay 287.9, close 0.2, write 0.1
+PASS: progress recorded 2618 projections and 7967744 checked rows
+7e610697286f9661b458ef20d3d8938b226c8901e36b261d135fc878fcc81e69  decode
+1f6e606ebb2a3f3a122626de337e5937f8ae3e5cb154c78b0787c9ed17c9a379  qmodel
+b8211a1168a83a87ebbae836da2ce4880f9016fb78497d7c2d3f09ea5cb47af4  qmodel-bullseye

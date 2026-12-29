@@ -1,0 +1,4 @@
+Package {
+    name: "buffers"
+    deps: [Dep { name: "queue", caps: [] }]
+}

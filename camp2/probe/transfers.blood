@@ -1,0 +1,57 @@
+namespace probe
+
+// Distinct padding and sentinels catch partial writes and wrong pitch on
+// either side of both host bounces, plus the local DtoD scatter on each die.
+priv fn pattern(row: u64, col: u64) -> u32 {
+    if col < 3072 { return (0x10000000 + row * 10000 + col).to_u32() }
+    if col >= 4608 && col < 7680 { return (0x20000000 + row * 10000 + col).to_u32() }
+    0xdeadbeef
+}
+
+priv fn exchange(mut dev: k80.K80) needs { cuda.Api } fails { k80.Fault } {
+    let rows: u64 = 3
+    let pitch: u64 = 9216
+    let dst_pitch: u64 = 3200
+    let size = rows * pitch * 4
+    let dst_size = rows * dst_pitch * 4
+    let src = [dev.reserve_bank(.Zero, size)?, dev.reserve_bank(.One, size)?]
+    let dst = [dev.reserve_bank(.Zero, dst_size)?, dev.reserve_bank(.One, dst_size)?]
+    for die in [k80.Die.Zero, .One] {
+        let i = die.index()
+        let init = std.bytes.Bytes.with_capacity(size)
+        for row in 0..rows {
+            for col in 0..pitch {
+                let own = if i == 0 { col < 3072 } else { col >= 4608 && col < 7680 }
+                init.push_u32_le(if own { pattern(row, col) } else { 0xdeadbeef })
+            }
+        }
+        dev.upload_chunked(die, src[i].offset, init.view_of())?
+        dev.zero_bank(die, dst[i].offset, dst_size)?
+    }
+    dev.exchange_complete(.Mixer, rows, src)?
+    for die in [k80.Die.Zero, .One] {
+        let i = die.index()
+        let begin: u64 = if i == 0 { 4608 } else { 0 }
+        dev.scatter_2d(die, dst[i].offset, dst_pitch * 4, src[i].offset + begin * 4, pitch * 4, 3072 * 4, rows)?
+    }
+    dev.sync_both()?
+    for die in [k80.Die.Zero, .One] {
+        let i = die.index()
+        let begin: u64 = if i == 0 { 4608 } else { 0 }
+        let back = dev.download_chunked(die, src[i].offset, size)?
+        let scatter = dev.download_chunked(die, dst[i].offset, dst_size)?
+        for row in 0..rows {
+            for col in 0..pitch {
+                if word(back.view_of(), (row*pitch + col)*4) != pattern(row, col) {
+                    fail .OutputInvalid("exchange $i $row $col")
+                }
+            }
+            for col in 0..dst_pitch {
+                let want: u32 = if col < 3072 { pattern(row, begin + col) } else { 0 }
+                if word(scatter.view_of(), (row*dst_pitch + col)*4) != want {
+                    fail .OutputInvalid("scatter $i $row $col")
+                }
+            }
+        }
+    }
+}

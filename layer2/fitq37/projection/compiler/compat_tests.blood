@@ -1,0 +1,103 @@
+namespace fitq37
+
+// Observed words of NVIDIA's compiler for the forms that only the kernels in the order of the original engine have, from its
+// listing of ../../check-parity/fp64.cu.
+test "FP64 words are those of NVIDIA" {
+    let seen = [
+        (0xe5400000051c2c22u64, Inst { op: .Widen, d: 8, b: 10 }),
+        (0xe5400000071c385a, Inst { op: .Narrow, d: 22, b: 14 }),
+        (0xe3800000041c080a, Inst { op: .DAdd, d: 2, a: 2, b: 8 }),
+        (0xe3810000081c2042, Inst { op: .DSub, d: 16, a: 8, b: 16 }),
+        (0xe4000000051c7072, Inst { op: .DMul, d: 28, a: 28, b: 10 }),
+        (0x78b803e1819c1826, Inst { op: .Take, d: 9, a: 6, imm: 3 }),
+    ]
+    for (seen_word, i) in seen { assert pack(i)? == seen_word }
+}
+
+test "FP64 operands are pairs" {
+    let add = Inst { op: .DAdd, d: 4, a: 6, b: 8 }
+    assert !refused(add)
+    for r in [5u64, 254, 255, VIRTUAL] {
+        assert refused(Inst { d: r, ..add })
+        assert refused(Inst { a: r, ..add })
+        assert refused(Inst { b: r, ..add })
+    }
+    assert refused(Inst { op: .Widen, d: 5, b: 6 })
+    assert !refused(Inst { op: .Widen, d: 6, b: 5 })
+    assert refused(Inst { op: .Narrow, d: 6, b: 5 })
+    assert !refused(Inst { op: .Narrow, d: 5, b: 6 })
+    assert !refused(Inst { op: .Take, d: 1, a: 2, imm: 31 })
+    assert refused(Inst { op: .Take, d: 1, a: 2, imm: 32 })
+}
+
+test "waits cover FP64 and conversions" {
+    let add = Inst { op: .DAdd, d: 4, a: 6, b: 8 }
+    // Either half of a result, and either half of an operand.
+    for r in [4u64, 5] { assert apart(add, Inst { op: .MovReg, d: 20, b: r })? == 11 }
+    for r in [4u64, 5] { assert apart(add, Inst { op: .MovReg, d: r, b: 20 })? == 11 }
+    for r in 6u64..10 { assert apart(add, Inst { op: .MovReg, d: r, b: 20 })? == 2 }
+    assert apart(Inst { op: .DMul, ..add }, Inst { op: .Narrow, d: 20, b: 4 })? == 11
+    assert apart(Inst { op: .DMul, ..add }, Inst { op: .MovReg, d: 9, b: 20 })? == 4
+    assert apart(Inst { op: .Widen, d: 4, b: 9 }, add)? == 10
+    assert apart(Inst { op: .Widen, d: 4, b: 9 }, Inst { op: .MovReg, d: 9, b: 20 })? == 2
+    assert apart(Inst { op: .Take, d: 9, a: 3, imm: 7 }, Inst { op: .Widen, d: 4, b: 9 })? == 26
+    // Two conversions that have nothing to do with each other.
+    for first in [Inst { op: .Widen, d: 4, b: 9 }, Inst { op: .Narrow, d: 4, b: 10 }] {
+        for second in [Inst { op: .Widen, d: 12, b: 14 }, Inst { op: .Narrow, d: 12, b: 14 }] { assert apart(first, second)? == 4 }
+        assert apart(first, Inst { op: .MovReg, d: 20, b: 21 })? == 1
+    }
+}
+
+test "every kernel builds in the order of the original engine" {
+    for vectors in 1u64..=2 { for k in ALL {
+        let b = build_compat(k, vectors)?
+        assert b.kernel == k && b.vectors == vectors && b.order == .Compat
+        assert b.words != compile(k, vectors)?.words
+        assert b.words == program(b.name())?.words
+        assert b.registers <= 160
+        for block in source(k, vectors, .Compat).blocks { assert [i for i in arrange(block, REACH_FUSED) if i.op != .Idle].len() == block.len() }
+    } }
+    assert build_compat(.Input, 1)?.name() == "fitq_compat_input"
+    assert build_compat(.Project(.Fq5p5), 2)?.name() == "fitq_compat_project2_fq5p5"
+    for vectors in [0u64, 3] { assert (try build_compat(.Input, vectors)) is .Err(Refused.Name) }
+    assert build(.Input)?.order == .Card && build_pair(.Input)?.order == .Card
+}
+
+test "the CPU reference adds up like the original engine" {
+    // Behind the transform the first four numbers are 2^20, 1, 1 and -2^20 times the norm. In FP32 the ones lose most of their bits.
+    let x: Vec<f32> = Vec.filled(128, 0.0)
+    x[0] = 1048576.0
+    x[1] = 1.0
+    x[2] = 1.0
+    x[3] = -1048576.0
+    transform(mut x, 1)
+    let signs: Vec<u32> = Vec.filled(4, 0)
+    let words = [(v / 128.0).to_bits() for v in x]
+    let card = rotate(signs, words)?
+    let compat = rotate_compat(signs, words)?
+    assert card.view_of()[0..128] == compat.view_of()[0..128]
+    assert real(compat[128]) == 2.0 * real(0x3db504f3)
+    assert card[128] != compat[128]
+    assert compat.view_of()[129..256] == card.view_of()[129..256]
+    assert (try rotate_compat(signs, [0, 0])) is .Err(Refused.Input)
+}
+
+test "the CPU reference takes the jobs that the other one takes" {
+    let j = Job {
+        code: .Fq2, rows: 128, inputs: 128, streams: Vec.filled(1024, 0), row_scales: Vec.filled(128, 0x3f800000), output_signs: Vec.filled(4, 0)
+        mask: [], scratch: Vec.filled(256, 0),
+    }
+    assert project_compat(j)? == project(j)?
+    // A sum of inputs of 1 and levels of 0: each row is -22.5 times the unit, and the transform gives it all to the first one.
+    j.scratch[128] = 0x3f800000
+    let y = project_compat(j)?
+    assert [i for i in 0..128 if y[i] & 0x7fffffff != 0] == [0]
+    j.mask = Vec.filled(127, 1)
+    assert (try project_compat(j)) is .Err(Refused.Input)
+}
+
+test "the scale of the sums is a power of two" {
+    let one = std.f64.from_bits(SCALED)
+    for _ in 0..85 { one += one }
+    assert one == 1.0
+}

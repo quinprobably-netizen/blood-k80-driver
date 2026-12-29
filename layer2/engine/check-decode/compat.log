@@ -1,0 +1,55 @@
+Offline comparison of `decode compat` with the original engine, 2026-12-28. No checkpoint weights and no GPU.
+Published config and shapes, 40 layers, 29,664 tensors, pooled synthetic weights with seed 5, as in published.log.
+Feeds 5,262143 and 1000 in one session. Each trace is 33,812,480 bytes, FP32 little-endian.
+The C++ engine is unchanged. The limit is that of published.py: the same top token, and each relative L2 distance below 0.0001.
+Result PASS. The traces are the same bytes, so both score vectors and all 88 cache arrays are at distance 0.
+The C++ trace has the digest that it has in published.log, where the arithmetic of the kernels misses the limit.
+`compat` computes like the CPU side of the original engine. This says nothing about the arithmetic of the kernels.
+
+Command, in the box and without network, on an Intel Core i5-10400H
+./compat.sh config.json layout.txt 5,262143 1000
+
+Output
+ok: built decode -> libcompat.so
+exp: 0 of 4294967315 numbers differ
+log1p: 0 of 4294967315 numbers differ
+tanh: 0 of 4294967315 numbers differ
+ok: built decode.main -> ./decode-run
+g++ (GCC) 16.2.1 20260810, ldd (GNU libc) 2.44
+  fcbac4126ad85997ac27d9832a2e3a9c612daa5ba7e6d2a72ce7059022b64363  program
+  57f50b581f6effb1c833ead813d96c0d3de614444b5abbc03a3ad108c2efca04  config
+  8e9a41b70799e1eb3cc11b68ed90f2d1e54d3a087ca1a7c4b187d1721ac20b92  layout
+  1bae3c4660dc60851f593628008843f04cf4024caff8d9295bd191e8173ce738  index of the synthetic model
+40 layers, 32 of them recurrent, 29664 tensors, each with its place and its shape
+  original.bin: 50 s, 33812480 bytes, SHA-256 4fe7312660d05bcfbf96b0ad6030a9b929770a88c623a008c35eeb8f64b476ea
+decode: these are the bits of the original engine's CPU side, not those of the kernels
+  compat.bin: 53 s, 33812480 bytes, SHA-256 4fe7312660d05bcfbf96b0ad6030a9b929770a88c623a008c35eeb8f64b476ea
+Blood in the arithmetic of the original engine, against that engine
+  scores after run 1: distance 0, best token 224719 and 224719, best 20 the same
+  scores after run 2: distance 0, best token 38729 and 38729, best 20 the same
+  largest distance in scores: 0 (scores after run 2)
+  largest distance in state: 0 (layer 9 state)
+  largest distance in filter: 0 (layer 9 filter)
+  largest distance in keys: 0 (layer 7 keys)
+  largest distance in values: 0 (layer 7 values)
+  largest distance in index: 0 (layer 7 index)
+  identical bytes: yes
+PASS: the original comparison at the published size, for compat
+
+SHA-256 of what ran. published.py, reference.py and k80_engine.cc have the digests of published.log
+e8582810b71b27e7c0cbd034f3640ae9bd379dd1e5b79aaeebd5c1940d3376b2  compat.sh
+ca1e694021f6ef14d53fc4b58fe3d83b8fd4c21cd414811c23c4e4fad5fe13b6  compat.py
+8b63aa0180619cca9e3a8e69bc119b9716519b50188cb3e22528afd86632e914  published.py
+88e5acb7d5ed5e6e1f62c05bb0bf6e221273a5b839500cfed5f683f0aead0050  reference.py
+f7a008b0ab0d90ee920b6ef7ee8df4b0630bf8d551cd2ecc9910e19c342b2795  k80_engine.cc
+
+`trace` has not moved. published.py with these sources and the same model, on an AMD Ryzen 5 8500G
+4fe7312660d05bcfbf96b0ad6030a9b929770a88c623a008c35eeb8f64b476ea  original.bin
+5c1bf60585ac50c4991e6891f4dc38db179a906a6eeb21b37724db4bb611db6a  blood.bin
+Both digests and all distances are those of published.log. The engine gives the same bytes on both processors.
+
+compat.py against programs that change the trace of `compat`, with the single token 5, on an AMD Ryzen 5 8500G
+the best two scores swapped and the last cache array times 1.0002
+  AssertionError: compat against original C++: scores after run 1: different top token, scores after run 1: 0.000368064 >= 0.0001, layer 39 filter: 0.0002 >= 0.0001
+every number times 1.00005
+  largest distance 5.00065e-05, identical bytes: no, PASS

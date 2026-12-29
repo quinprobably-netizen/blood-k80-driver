@@ -1,0 +1,5 @@
+Package {
+    name: "decoder_math"
+    entry: "decoder_math.main"
+    deps: [Dep { name: "fitq37", caps: [] }, Dep { name: "decode", caps: [] }]
+}

@@ -1,0 +1,142 @@
+namespace decode
+
+// The shape of a NanoChonk decoder, read from the text_config of its config.json. Sizes are free, so that a test can be
+// small. What the engine does not implement is refused here instead of being ignored.
+
+/// A file that this engine cannot run, and why.
+pub struct Unusable { pub what: str }
+
+/// `M` in the layer pattern is a Gated DeltaProduct with a recurrent state, `*` attention over a cache.
+@derive(Copy, Eq, std.Show)
+pub enum Mixer { Recurrent, Attention }
+
+/// What follows the mixer: nothing, `-` two dense matrices, `E` routed experts beside a shared one.
+@derive(Copy, Eq, std.Show)
+pub enum After { Nothing, Dense, Experts }
+
+@derive(Copy, Eq, std.Show)
+pub struct Block { pub mixer: Mixer, pub after: After }
+
+pub struct Config {
+    pub blocks: Vec<Block>
+    pub hidden: u64
+    pub vocabulary: u64
+    /// Positions a session can hold.
+    pub context: u64
+    /// Recurrent mixer: heads, sizes of a key and of a value, updates a token, and the taps of its causal filter.
+    pub state_heads: u64
+    pub state_key: u64
+    pub state_value: u64
+    pub updates: u64
+    pub taps: u64
+    /// Attention: query heads that share one head of keys and values.
+    pub heads: u64
+    pub head: u64
+    /// Its index, which picks `nearest` positions once there are more.
+    pub index_heads: u64
+    pub index_head: u64
+    pub nearest: u64
+    pub experts: u64
+    pub chosen: u64
+    pub latent: u64
+    pub expert_hidden: u64
+    pub dense_hidden: u64
+    pub routed_scale: f64
+    /// Residual streams, and the most that a write takes away from one.
+    pub streams: u64
+    pub forget: f32
+    pub rms_eps: f32
+    pub index_eps: f32
+    pub clamp: f32
+}
+
+/// The window of the K80 engine that this one follows. A larger max_position_embeddings does not extend it.
+pub const MOST_CONTEXT: u64 = 17920
+
+priv fn count(c: std.json.Cursor, key: str) -> u64 fails { Unusable } {
+    let n = try { c.field(key)?.as_u64()? } catch { std.json.Bad { .. } => fail Unusable { what: "config: $key" } }
+    if n == 0 || n > 1 << 24 { fail Unusable { what: "config: $key is $n" } }
+    n
+}
+
+priv fn number(c: std.json.Cursor, key: str) -> f64 fails { Unusable } {
+    let x = try { c.field(key)?.as_f64()? } catch { std.json.Bad { .. } => fail Unusable { what: "config: $key" } }
+    if !std.f64.is_finite(x) || x <= 0.0 { fail Unusable { what: "config: $key" } }
+    x
+}
+
+priv fn word(c: std.json.Cursor, key: str) -> str fails { Unusable } {
+    try { c.field(key)?.as_str()? } catch { std.json.Bad { .. } => fail Unusable { what: "config: $key" } }
+}
+
+priv fn expect(right: bool, what: str) fails { Unusable } {
+    if !right { fail Unusable { what: what.clone() } }
+}
+
+/// `M`, `M-`, `ME`, `*`, `*-` or `*E` for each layer.
+priv fn blocks(pattern: str) -> Vec<Block> fails { Unusable } {
+    let out: Vec<Block> = []
+    let text: [u8] = pattern
+    let i: u64 = 0
+    while i < text.len() {
+        let mixer: Mixer = if text[i] == 'M' { .Recurrent } else if text[i] == '*' { .Attention } else {
+            fail Unusable { what: "config: hybrid_layer_pattern at $i" }
+        }
+        i += 1
+        let after: After = .Nothing
+        if i < text.len() && text[i] == '-' { after = .Dense }
+        if i < text.len() && text[i] == 'E' { after = .Experts }
+        if !(after is .Nothing) { i += 1 }
+        out.push(Block { mixer, after })
+    }
+    out
+}
+
+pub fn Config.parse(text: str) -> Config fails { Unusable } {
+    let root = std.json.Cursor.new(text)
+    let c = try { root.field("text_config")? } catch { std.json.Bad { .. } => fail Unusable { what: "config: text_config" } }
+    expect(word(c, "ffn_type")? == "squared_relu", "config: only squared_relu is implemented")?
+    expect(word(c, "moe_router_bias_space")? == "score", "config: router biases must be added to the scores")?
+    expect(count(c, "num_key_value_heads")? == 1, "config: only one head of keys and values is implemented")?
+    expect(count(c, "moe_num_shared_experts")? == 1, "config: only one shared expert is implemented")?
+    expect(count(c, "gdp_n_qk_heads")? == count(c, "gdp_n_v_heads")?, "config: key and value heads differ")?
+    let bounded = try { c.field("gdp_decay_lower_bound")?.kind()? } catch { std.json.Bad { .. } => fail Unusable { what: "config: gdp_decay_lower_bound" } }
+    expect(bounded is .Null, "config: a lower bound of the decay is not implemented")?
+    let pattern = word(c, "hybrid_layer_pattern")?
+    let out = Config {
+        blocks: blocks(pattern)?
+        hidden: count(c, "hidden_size")?
+        vocabulary: count(c, "vocab_size")?
+        context: std.num.min(count(c, "max_position_embeddings")?, MOST_CONTEXT)
+        state_heads: count(c, "gdp_n_qk_heads")?
+        state_key: count(c, "gdp_qk_head_dim")?
+        state_value: count(c, "gdp_v_head_dim")?
+        updates: count(c, "gdp_num_householder")?
+        taps: count(c, "gdp_conv_kernel_size")?
+        heads: count(c, "num_attention_heads")?
+        head: count(c, "head_dim")?
+        index_heads: count(c, "dsa_n_heads")?
+        index_head: count(c, "dsa_head_dim")?
+        nearest: count(c, "dsa_topk")?
+        experts: count(c, "moe_num_experts")?
+        chosen: count(c, "moe_num_experts_per_tok")?
+        latent: count(c, "moe_expert_latent_dim")?
+        expert_hidden: count(c, "moe_expert_hidden_dim")?
+        dense_hidden: count(c, "intermediate_size")?
+        routed_scale: number(c, "moe_routed_scale")?
+        streams: count(c, "wide_residual_num_streams")?
+        forget: number(c, "wide_residual_max_forget")?.to_f32()
+        rms_eps: number(c, "rms_norm_eps")?.to_f32()
+        index_eps: number(c, "dsa_norm_eps")?.to_f32()
+        clamp: number(c, "squared_relu_tanh_clamp_scale")?.to_f32()
+    }
+    expect(out.blocks.len() == count(c, "num_hidden_layers")?, "config: the pattern does not have num_hidden_layers")?
+    expect(out.taps == 4, "config: only a filter of four taps is implemented")?
+    expect(out.chosen <= out.experts, "config: more experts chosen than there are")?
+    out
+}
+
+/// Channels of the filter of a recurrent layer: queries, then keys, then values.
+pub fn Config.channels(c: Config) -> u64 {
+    c.state_heads * (c.state_key + c.updates * (c.state_key + c.state_value))
+}

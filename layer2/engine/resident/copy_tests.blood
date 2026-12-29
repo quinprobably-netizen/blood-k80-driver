@@ -1,0 +1,572 @@
+namespace resident
+
+// Copies by the card itself. The cards here show the CPU nothing of their memory, so what gets there went through the copy engine. The
+// other helpers are in bank_tests.blood, pool_tests.blood and video_tests.blood.
+
+const JOB: str = "drm_nouveau_exec"
+
+/// A card whose memory the CPU cannot map, and a kernel that does not say how much it could.
+priv fn blind(card: submission.Card) -> std.sync.Mutex<queue.Mock> {
+    let m = std.sync.Mutex.new(queue.Mock.new(card))
+    shown(m, false)
+    m
+}
+
+/// For a look at the card by a way that the bank does not have.
+priv fn shown(m: std.sync.Mutex<queue.Mock>, yes: bool) { m.with { mut k => k.aperture = if yes { .Some(16 << 30) } else { .None } } }
+
+/// A bank that copies. It soon gives up, because nothing here takes long.
+priv fn copying(d: queue.Nouveau, limits: Limits, generation: u64) -> Bank needs { queue.Kernel } fails { Error } {
+    let b = Bank.with_limits(d, limits, generation)
+    b.patience = 200
+    b.start_copies()?
+    b
+}
+
+const ROOM: Limits = Limits { system: PLENTY, video: PLENTY }
+
+test "filled by the card itself" {
+    let m = blind(submission.Card {})
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.with_limits(d, ROOM, 1)
+        let before = calls(m)
+        b.start_copies()?
+        // One buffer, its address and the class.
+        assert calls(m) == before + 3 && count(m, "drm_nouveau_grobj_alloc") == 2 && b.used() == STAGE && STAGE == 2101248
+        assert b.left(.System) == PLENTY - STAGE && b.left(.Visible) == PLENTY && left(m) == (1, 1)
+        // All the ways of a weight. The rest of the large page is zeros.
+        b.place_role(0, .Visible)?
+        for _ in 0..3 { b.expect_weight(0, 0x5000)? }
+        b.admit(NOTHING)?
+        let whole = b.allocate(5000, .Visible)?
+        b.upload(whole, bytes(5000, 1))?
+        let load = b.begin(CHUNK + 5, .Visible)?
+        b.append(load, bytes(CHUNK + 5, 2).view_of()[..7])?
+        b.append(load, bytes(CHUNK + 5, 2).view_of()[7..])?
+        let parts = b.commit(load)?
+        let some: Vec<buffers.Mapping> = [pooled(mut b, 0, bytes(0x5000 - 7 * i, 3 + i))? for i in 0..3]
+        b.verify(parts)?
+        for w in some { b.verify(w)? }
+        b.ready([whole, parts, some[0], some[1], some[2]])?
+        // Memory of the CPU still goes the short way.
+        let jobs = count(m, JOB)
+        let near = b.allocate(5000, .System)?
+        b.upload(near, bytes(5000, 9))?
+        assert count(m, JOB) == jobs && holds(d, near, bytes(5000, 9))?
+        // Nobody asked how much of the card the CPU sees, and it saw nothing.
+        assert count(m, "drm_nouveau_getparam") == 0 && (try d.read(whole.buffer, 0, 1)) is .Err(queue.Trouble.Refused(14))
+        shown(m, true)
+        assert holds(d, whole, bytes(5000, 1))? && holds(d, parts, bytes(CHUNK + 5, 2))?
+        for i in 0..3 { assert keeps(b, d, some[i], bytes(0x5000 - 7 * i, 3 + i))? }
+        // What was refused for the CPU's sake before still is, and an address of ours names nothing of the caller's.
+        assert (try b.write(b.allocate(1, .Video)?, 0, [1])) is .Err(Error.NoWindow) && (try b.write(b.held[0].mapping, 0, [1])) is .Err(Error.Foreign)
+        assert (try b.ready([b.held[0].mapping])) is .Err(Error.Foreign)
+        b.close()?
+        assert b.used() == 0 && left(m) == (0, 0) && calm(m) && within(m)
+    }
+    m.with { mut k => assert k.log.is_empty() }
+}
+
+test "a table that the card writes" {
+    let m = blind(submission.Card {})
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = copying(d, ROOM, 1)?
+        let size = 2 * CHUNK + STEP
+        let table = b.allocate(size, .Visible)?
+        let want = [0xa5u8 for _ in 0..size]
+        // Up to a chunk is one job, wherever it starts. More goes there in chunks and then comes back, in whole pieces of 16 bytes.
+        for (from, n, seed, jobs) in [
+            (0u64, 512u64, 1u64, 1u64), (512, 512, 2, 1), (CHUNK - 3, 7, 3, 1), (CHUNK - 256, 512, 4, 1), (5, 2 * CHUNK + 1, 5, 6), (size - 1, 1, 6, 1), (0, size, 7, 6)
+            (100, CHUNK, 8, 1), (CHUNK - 1, CHUNK + 2, 9, 4), (CHUNK, CHUNK + 1, 10, 4), (size, 0, 11, 0), (0, 0, 12, 0)
+        ] {
+            let (done_, data) = (count(m, JOB), bytes(n, seed))
+            b.write(table, from, data)?
+            assert count(m, JOB) == done_ + jobs
+            for i in 0..n { want[from + i] = data[i] }
+            assert b.read(table, from, n)? == data
+            shown(m, true)
+            assert d.read(table.buffer, 0, size)? == want
+            shown(m, false)
+        }
+        // Reads that start and end anywhere, also across the edge of a chunk.
+        for (from, n) in [(0u64, 1u64), (15, 2), (16, 16), (CHUNK - 1, 2), (CHUNK - 17, 34), (1, CHUNK), (size - 1, 1), (size - 17, 17), (3, size - 3)] {
+            assert b.read(table, from, n)?.view_of() == want.view_of()[from..from + n]
+        }
+        let jobs = count(m, JOB)
+        assert (try b.write(table, size, [1])) is .Err(Error.TooLong { bytes: 1, left: 0 }) && (try b.read(table, size - 1, 2)) is .Err(Error.TooLong { bytes: 2, left: 1 })
+        assert count(m, JOB) == jobs
+        b.close()?
+        assert left(m) == (0, 0) && calm(m)
+    }
+}
+
+// The card executes what the copy engine put there, and the copy engine takes what the card wrote.
+test "a copy waits for a launch, and a launch for a copy" {
+    let m = blind(submission.Card {})
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = copying(d, ROOM, 1)?
+        let words = b.allocate(100, .Visible)?
+        let out = b.allocate(100, .Visible)?
+        for round in 0u32..3 {
+            m.with { mut k => k.pace = 7 }
+            let commands = std.bytes.Bytes.new()
+            for w in [0x20050004u32, (out.at >> 32).to_u32(), out.at.to_u32() + 16 * round, round + 1, 2, 0] { commands.push_u32_le(w) }
+            b.write(words, 0, commands)?
+            d.push(words.at, commands.len())?
+            assert !d.idle(out.buffer)?
+            let got = b.read(out, 16 * round.to_u64(), 4)?
+            assert std.bytes.load_u32_le(got, 0) == round + 1 && d.idle(out.buffer)?
+            if round == 1 {
+                // The same words again, while the card may still be reading them.
+                d.push(words.at, commands.len())?
+                b.write(words, 0, commands)?
+                assert d.idle(words.buffer)?
+            }
+        }
+        b.close()?
+        assert left(m) == (0, 0) && calm(m)
+    }
+    // A launch that does not end. Nothing is stored for a copy, none is sent, and nothing is given away. Weights are no exception: they
+    // use the channel too.
+    for way in 0..3 {
+        let m = blind(submission.Card {})
+        defer done(move m)
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let b = copying(d, ROOM, 1)?
+            b.patience = 5
+            let words = b.allocate(100, .System)?
+            let table = b.allocate(100, .Visible)?
+            let load = b.begin(100, .Visible)?
+            m.with { mut k => k.pace = 1000 }
+            fence(d, words, words.at + 64)?
+            let before = (count(m, "store"), count(m, JOB))
+            let got: Result<(), Error> = match way {
+                0 => try b.write(table, 0, [1])
+                1 => try { let _ = b.read(table, 0, 1)? }
+                _ => try b.append(load, [1])
+            }
+            assert got is .Err(Error.Busy) && (count(m, "store"), count(m, JOB)) == before
+            assert (try b.close()) is .Err(Error.Ended(.Kept)) && left(m) == (4, 4) && calm(m)
+        }
+    }
+}
+
+/// `video_scenario` with copies, and room for no byte more than it takes.
+priv const EXACT: Limits = Limits { system: STAGE + 0x1000, video: 3 * STEP }
+
+/// Whether this copy of `video_scenario`, of twelve, is on its way back. There and back for the table, two parts and the zeros of a weight
+/// and its look, another weight and its look, the table again, a read and one more look.
+priv fn comes_back(n: u64) -> bool { match n { 1 | 5 | 7 | 9 | 10 | 11 => true, _ => false } }
+
+// nouveau writes a line into its log and carries on, so the number comes for a copy that never was.
+test "each copy refused once" {
+    for n in 0u64..13 {
+        let m = blind(submission.Card { refuses: 1 << n })
+        defer done(move m)
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let b = copying(d, EXACT, 1)?
+            let (went, _) = video_scenario(mut b)
+            let jobs = count(m, JOB)
+            if n == 12 {
+                assert went.error.is_none() && jobs == 10 && m.with { mut k => k.log.is_empty() }
+                b.close()?
+                assert left(m) == (0, 0) && b.used() == 0
+                continue
+            }
+            // On the way back what stood there before is still there. On the way there it is the card's old bytes that come back.
+            assert (if comes_back(n) { went.error is .Some(Error.NotCopied) } else { went.error is .Some(Error.Mismatch) })
+            assert m.with { mut k => k.log.len() == 1 && k.log[0].starts_with("ce: ") }
+            // Nobody knows what the engine did instead, so nothing is given back.
+            let before = (calls(m), left(m))
+            assert (try b.ready([])) is .Err(Error.Ended(.Kept)) && (try b.close()) is .Err(Error.Ended(.Kept)) && (calls(m), left(m)) == before
+        }
+    }
+}
+
+// The answer to one job lies where that to the next will be. If both are the same bytes, an engine that did nothing would seem right.
+test "an old answer is no answer" {
+    for (way, refused) in [(0u64, 3u64), (1, 3), (2, 6), (3, 3)] {
+        let m = blind(submission.Card { refuses: 1 << refused })
+        defer done(move m)
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let b = copying(d, ROOM, 1)?
+            let table = b.allocate(1, .Visible)?
+            let got: Result<(), Error> = try {
+                match way {
+                    // The same table twice, and the way back of the second is refused.
+                    0 => {
+                        b.write(table, 0, bytes(700, 1))?
+                        b.write(table, 0, bytes(700, 1))?
+                    }
+                    // Read twice behind it.
+                    1 => {
+                        b.write(table, 0, bytes(700, 1))?
+                        let _ = b.read(table, 0, 700)?
+                        let _ = b.read(table, 0, 700)?
+                    }
+                    // A weight of two chunks of zeros: three there, then a look at each chunk.
+                    2 => {
+                        let load = b.begin(2 * CHUNK + 1, .Visible)?
+                        let zeros: Vec<u8> = [0 for _ in 0..2 * CHUNK + 1]
+                        b.append(load, zeros)?
+                        let _ = b.commit(load)?
+                    }
+                    // A weight twice.
+                    _ => {
+                        let w = b.allocate(STEP, .Visible)?
+                        b.upload(w, bytes(STEP, 2))?
+                        b.verify(w)?
+                        b.verify(w)?
+                    }
+                }
+            }
+            assert got is .Err(Error.NotCopied) && (try b.close()) is .Err(Error.Ended(.Kept))
+        }
+    }
+}
+
+/// The mock, but with another number where the copy engine puts its own.
+priv layer queue.Kernel.Forged(at: view std.sync.Mutex<queue.Mock>, number: u32): queue.Kernel {
+    fn open_file(_die: u64) -> u64 fails { queue.Trouble } { taken(at.with { mut m => try m.open_file() })? }
+    fn ioctl(file: u64, p: queue.Packet) -> queue.Answer { at.with { mut m => m.ioctl(file, p) } }
+    fn store(file: u64, window: u64, from: u64, bytes: [u8]) fails { queue.Trouble } { taken(at.with { mut m => try m.store(file, window, from, bytes) })? }
+    fn load(file: u64, window: u64, from: u64, bytes: u64) -> Vec<u8> fails { queue.Trouble } {
+        let got = taken(at.with { mut m => try m.load(file, window, from, bytes) })?
+        if bytes == 4 && from == NUMBER_AT { [(number >> (8 * i) & 0xff).to_u8() for i in 0u32..4] } else { got }
+    }
+    fn close_file(file: u64) fails { queue.Trouble } { taken(at.with { mut m => try m.close_file(file) })? }
+    fn sleep() { at.with { mut m => m.tick() } }
+}
+
+priv fn taken<T>(move r: Result<T, queue.Trouble>) -> T fails { queue.Trouble } { match move r { .Ok(x) => x, .Err(e) => fail e } }
+
+test "a job that is not done" {
+    // The number comes before the bytes do.
+    let m = blind(submission.Card { ordered: false })
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = copying(d, ROOM, 1)?
+        let table = b.allocate(1, .Visible)?
+        assert (try b.write(table, 0, bytes(700, 1))) is .Err(Error.NotCopied) && (try b.close()) is .Err(Error.Ended(.Kept))
+    }
+    // The number of the job before, one that nobody gave, and none at all. The first two are there at once, and nothing gets better by
+    // waiting. For the last the bank waits as long as for the kernel.
+    for (number, looks) in [(1u32, 1u64), (3, 1), (std.u32.MAX, 1), (0, 200)] {
+        let m = blind(submission.Card {})
+        defer done(move m)
+        let b = provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let b = copying(d, ROOM, 1)?
+            let table = b.allocate(1, .Visible)?
+            b.write(table, 0, bytes(700, 1))?
+            b
+        }
+        let before = count(m, "load")
+        provide { queue.Kernel.Forged(m, number) } {
+            let table = b.held[1].mapping
+            assert (try b.write(table, 0, bytes(700, 2))) is .Err(Error.NotDone(n)) && n == number
+            // One look at the commands before it.
+            assert count(m, "load") == before + 1 + looks && (try b.close()) is .Err(Error.Ended(.Kept)) && left(m) == (2, 2)
+        }
+    }
+    // The kernel says yes to a job and forgets it.
+    let m = blind(submission.Card {})
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = copying(d, ROOM, 1)?
+        let table = b.allocate(1, .Visible)?
+        b.write(table, 0, bytes(700, 1))?
+        // A question about the table, one about the job before, a store and a look.
+        m.with { mut k => k.faults = [queue.Fault { at: k.calls.len() + 4, how: .Hollow }] }
+        assert (try b.write(table, 0, bytes(700, 1))) is .Err(Error.NotDone(0)) && (try b.close()) is .Err(Error.Ended(.Kept))
+    }
+}
+
+// The commands and the number of the job before are still there. Sent again, they would copy what lies there by now and say so with a
+// number that looks real.
+test "a job that was not stored" {
+    for behind in [2u64, 3] {
+        let m = blind(submission.Card {})
+        defer done(move m)
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            let b = copying(d, ROOM, 1)?
+            let table = b.allocate(1, .Visible)?
+            b.write(table, 0, bytes(700, 1))?
+            let jobs = count(m, JOB)
+            m.with { mut k => k.faults = [queue.Fault { at: k.calls.len() + behind, how: .Hollow }] }
+            assert (try b.write(table, 0, bytes(700, 1))) is .Err(Error.Mismatch) && count(m, JOB) == jobs
+            // The card never heard of it, so everything can go back.
+            assert (try b.write(table, 0, [1])) is .Err(Error.Ended(.Failed))
+            b.close()?
+            assert b.used() == 0 && left(m) == (0, 0)
+        }
+    }
+}
+
+// Three copy engines in the card do not mean that this channel reaches one.
+test "a channel without a copy engine" {
+    for number in [1u32, 2, 5, 12, 13, 16, 19, 22, 38] {
+        // Refused, and refused although it was done.
+        for how in [queue.How.Refuse(number), .Lie(number)] {
+            let m = mock()
+            defer done(move m)
+            provide { queue.Kernel.Pretended(m) } {
+                let d = started()?
+                let b = Bank.with_limits(d, ROOM, 1)
+                m.with { mut k => k.faults = [queue.Fault { at: k.calls.len() + 2, how }] }
+                assert (try b.start_copies()) is .Err(Error.Kernel(.Class, .Refused(n))) && n == number
+                // The CPU could reach this card, and the bank does not fall back to that. Nothing was sent, and nothing stays.
+                let before = calls(m)
+                for place in [submission.Place.System, .Visible] { assert (try b.allocate(1, place)) is .Err(Error.Ended(.Failed)) }
+                assert (try b.start_copies()) is .Err(Error.Ended(.Failed)) && (try b.admit(NOTHING)) is .Err(Error.Ended(.Failed)) && calls(m) == before
+                b.close()?
+                assert b.used() == 0 && left(m) == (0, 0) && count(m, JOB) == 0 && count(m, "store") == 0
+            }
+        }
+    }
+    // A kernel that says yes, on a channel that then knows nothing of the class. It passes over each command, and no number comes.
+    for patched in [false, true] {
+        let m = blind(submission.Card {})
+        defer done(move m)
+        provide { queue.Kernel.Pretended(m) } {
+            let d = started()?
+            m.with { mut k =>
+                k.patched_fault_kill = patched
+                k.faults = [queue.Fault { at: k.calls.len() + 2, how: .Hollow }]
+            }
+            let b = copying(d, ROOM, 1)?
+            let table = b.allocate(1, .Visible)?
+            assert (try b.write(table, 0, [1])) is .Err(Error.NotDone(0)) && (try b.close()) is .Err(Error.Ended(.Kept)) && count(m, JOB) == 1
+        }
+    }
+}
+
+test "room for the copies" {
+    let m = blind(submission.Card {})
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        // One byte short, and the kernel hears nothing.
+        let before = calls(m)
+        let small = Bank.with_limits(d, Limits { system: STAGE - 1, video: PLENTY }, 1)
+        assert (try small.start_copies()) is .Err(Error.Budget { need: n, left: r }) && n == STAGE && r == STAGE - 1 && calls(m) == before && made(small) == 0
+        small.close()?
+        // Everything else that is wanted of `System` is admitted beside it: the scales of the weights, and what comes later.
+        let need = announced()
+        let later = Limits { system: 0x3000, video: 2 * STEP }
+        for (short, fits) in [(1u64, false), (0, true)] {
+            let b = copying(d, Limits { system: STAGE + need.system + later.system - short, video: need.video + later.video }, 2)?
+            b.place_role(0, .Visible)?
+            announce(mut b)?
+            let got = try b.admit(later)
+            if fits {
+                assert got.is_ok() && b.left(.System) == later.system && b.left(.Visible) == later.video && b.used() == STAGE + need.video
+                // None of the announced room is for anybody else, as without copies.
+                assert (try b.allocate(later.system + 1, .System)) is .Err(Error.Budget { need: 0x4000, left: 0x3000 })
+            } else {
+                assert got is .Err(Error.Budget { need: n, left: r }) && n == need.system + later.system && r == n - 1 && b.used() == STAGE
+            }
+            b.close()?
+        }
+        // The buffer has to be there before all others and before anything is promised.
+        let late = Bank.with_limits(d, ROOM, 3)
+        let _ = late.allocate(1, .System)?
+        assert (try late.start_copies()) is .Err(Error.TooLate)
+        late.close()?
+        let promised = Bank.with_limits(d, Limits { system: STAGE, video: 0 }, 4)
+        promised.expect_weight(1, 1)?
+        promised.admit(NOTHING)?
+        assert (try promised.start_copies()) is .Err(Error.TooLate) && made(promised) == 0
+        promised.close()?
+        assert (try promised.start_copies()) is .Err(Error.Ended(.Closed))
+        let twice = copying(d, ROOM, 5)?
+        assert (try twice.start_copies()) is .Err(Error.TooLate) && made(twice) == 1
+        twice.close()?
+        assert left(m) == (0, 0) && calm(m) && within(m)
+    }
+    // The kernel makes it a page larger, and that is one too many.
+    let m = blind(submission.Card {})
+    defer done(move m)
+    m.with { mut k => k.grow = .Some((0, 0x1000)) }
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.with_limits(d, Limits { system: STAGE, video: 0 }, 1)
+        assert (try b.start_copies()) is .Err(Error.Budget { need: n, left: r }) && n == STAGE + 0x1000 && r == STAGE
+        assert b.used() == 0 && left(m) == (0, 0) && count(m, "drm_nouveau_grobj_alloc") == 1
+        b.close()?
+    }
+}
+
+/// Which calls are between a push and the last look at what became of it, and for each job the last of them.
+priv fn under_way(names: [str]) -> (Vec<bool>, Vec<u64>) {
+    let sent: Vec<bool> = []
+    let last: Vec<u64> = []
+    let state = 0u8
+    for i in 0..names.len() {
+        if names[i] == JOB {
+            state = 1
+            last.push(i)
+        } else if names[i] == "load" && state > 0 {
+            state = 2
+            last[last.len() - 1] = i
+        } else if state == 2 { state = 0 }
+        sent.push(state > 0)
+    }
+    (sent, last)
+}
+
+/// `video_scenario` with copies and nothing wrong: the first of its calls, and the names of all.
+priv fn smooth(m: std.sync.Mutex<queue.Mock>) -> (u64, Vec<str>) fails { queue.Trouble, Error } {
+    let from: u64 = 0
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        from = calls(m)
+        let b = copying(d, EXACT, 1)?
+        assert video_scenario(mut b).0.error.is_none() && b.left(.Visible) == 0 && b.left(.System) == 0
+        b.close()?
+    }
+    (from, m.with { mut k => k.calls.clone() })
+}
+
+/// The same, and the call `at` goes wrong. `doubt` says that the card has heard of a job then and the bank has not seen the end of it,
+/// `looked` that this call brings the answer to `read`.
+priv fn wrong_once(m: std.sync.Mutex<queue.Mock>, at: u64, how: queue.How, doubt: bool, looked: bool) fails { queue.Trouble } {
+    let (quick, hollow) = (how is .Vanish | .Mute | .Delay(_), how is .Hollow)
+    m.with { mut k => k.faults.push(queue.Fault { at, how }) }
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = Bank.with_limits(d, EXACT, 1)
+        b.patience = 200
+        let first = try b.start_copies()
+        let (went, seen) = if first is .Err(why) { (Went { weights: [], error: .Some(why) }, std.bytes.of_str("")) } else { video_scenario(mut b) }
+        let after = calls(m)
+        let usable = went.error.is_none()
+        assert (try b.ready(went.weights)).is_ok() == usable
+        if usable {
+            // `read` has nothing to compare with, so what it brings is only as good as the last call.
+            assert seen.view_of()[..300] == bytes(700, 4).view_of()[..300] && seen.view_of()[300..] == bytes(700, 5) || hollow && looked
+            if !quick {
+                m.with { mut k => k.faults.clear() }
+                shown(m, true)
+                assert keeps(b, d, went.weights[0], bytes(300, 2))? && keeps(b, d, went.weights[1], bytes(5000, 1))? && keeps(b, d, went.weights[2], bytes(0x3000, 3))?
+                shown(m, false)
+                // As if nobody had looked.
+                m.with { mut k => k.faults.push(queue.Fault { at: at + 3, how }) }
+            }
+        }
+        let shift = if usable && !quick { 3u64 } else { 0 }
+        let ended = try b.close()
+        let last = calls(m)
+        assert (try b.close()) is .Err(Error.Ended(_)) && calls(m) == last
+        if quick {
+            // Nothing follows a call that never came back.
+            assert ended.is_err() && last == at + 1
+        } else if usable {
+            // The fault, if there was one, is in `close`.
+            if ended.is_ok() { assert b.used() == 0 } else { assert at + shift >= after && b.used() > 0 }
+        } else {
+            // A refusal is the last call. Only a yes that was none shows later, and then as whatever it did.
+            assert hollow || after == at + 1
+            let kept = doubt || went.error is .Some(Error.NotDone(_) | Error.NotCopied)
+            if kept { assert ended is .Err(Error.Ended(.Kept)) && last == after && b.used() > 0 } else { assert ended.is_ok() && b.used() == 0 && (hollow || left(m).1 == 0) }
+        }
+        assert calm(m) && within(m) && count(m, "drm_gem_close") <= made(b) && count(m, "drm_nouveau_vm_bind") <= 2 * made(b)
+    }
+}
+
+priv fn sweep(hows: [queue.How]) {
+    let clean = blind(submission.Card {})
+    let run: Option<(u64, Vec<str>)> = try smooth(clean)
+    done(move clean)
+    let .Some((from, names)) = run else {
+        assert false
+        return
+    }
+    let (sent, last) = under_way(names)
+    // As many as in "each copy refused once". The ninth is the one that `read` sends.
+    assert last.len() == 10
+    for how in hows {
+        for at in from..names.len() {
+            let m = blind(submission.Card {})
+            let fine = (try wrong_once(m, at, how, sent[at], at == last[8])).is_ok()
+            done(move m)
+            assert fine
+        }
+    }
+}
+
+test "a fault in every call of a copy" { sweep([queue.How.Refuse(EIO), .Refuse(12), .Lie(EIO), .Hollow]) }
+
+test "every call of a copy late or lost" { sweep([queue.How.Vanish, .Mute, .Delay(3), .Slow(2)]) }
+
+test "copies on both dies" {
+    let m = blind(submission.Card {})
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let files: Vec<queue.Nouveau> = []
+        let banks: Vec<Bank> = []
+        for die in 0u64..2 {
+            let d = queue.Nouveau.open_on(die)?
+            d.start()?
+            banks.push(copying(d, ROOM, die + 1)?)
+            files.push(d)
+        }
+        // Both have the same addresses, each in a context of its own.
+        let tables: Vec<buffers.Mapping> = [banks[die].allocate(CHUNK + STEP, .Visible)? for die in 0..2]
+        assert tables[0].at == tables[1].at && banks[0].held[0].mapping.at == banks[1].held[0].mapping.at
+        for round in 0u64..3 {
+            for die in 0u64..2 { banks[die].write(tables[die], 1000 * round, bytes(CHUNK + 9, 2 * round + die))? }
+            for die in 0u64..2 { assert banks[die].read(tables[die], 1000 * round, CHUNK + 9)? == bytes(CHUNK + 9, 2 * round + die) }
+        }
+        // One of them ends, and the other goes on.
+        banks[0].poison()
+        assert (try banks[0].write(tables[0], 0, [1])) is .Err(Error.Ended(.Kept))
+        banks[1].write(tables[1], 0, bytes(100, 7))?
+        assert (try banks[1].write(tables[0], 0, [1])) is .Err(Error.Foreign)
+        banks[1].close()?
+        assert left(m) == (2, 2) && calm(m)
+    }
+}
+
+test "a new number and other noise for each job" {
+    let m = blind(submission.Card {})
+    defer done(move m)
+    provide { queue.Kernel.Pretended(m) } {
+        let d = started()?
+        let b = copying(d, ROOM, 1)?
+        let table = b.allocate(1, .Visible)?
+        let .Some(c) = b.copier else {
+            assert false
+            return
+        }
+        b.copier = .Some(Copier { number: std.u32.MAX - 2, ..c })
+        let seen: Vec<u32> = []
+        for i in 0u64..4 {
+            b.write(table, 0, bytes(20, i))?
+            seen.push(std.bytes.load_u32_le(d.read(c.stage.buffer, NUMBER_AT, 4)?, 0))
+        }
+        // 0 would say that the job is not done.
+        assert seen == [std.u32.MAX - 1, std.u32.MAX, 1, 2]
+        b.close()?
+    }
+    // The first number that SplitMix64 gives for the seed 0.
+    assert std.bytes.load_u64_le(noise(0, 8), 0) == 0xe220a8397b1dcdaf && noise(7, 0).is_empty()
+    let pieces: Set<u64> = Set.new()
+    for number in [1u32, 2, 3, std.u32.MAX] {
+        let all = noise(number, 0x1000)
+        assert all.len() == 0x1000 && noise(number, 16).view_of() == all.view_of()[..16]
+        for i in 0u64..0x200 { assert pieces.insert(std.bytes.load_u64_le(all, 8 * i)) }
+    }
+}

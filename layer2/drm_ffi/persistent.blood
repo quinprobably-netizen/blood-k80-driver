@@ -1,0 +1,259 @@
+namespace drm_ffi
+
+// All sessions of a job live under one Host. Every launch gets a new
+// ticket, memory and GPU addresses, including after GEM handle reuse.
+@derive(Copy, Eq, Show)
+priv enum Route { Single, SameDie, Both }
+
+priv struct Board {
+    host: submission.Host
+    left: queue.Session
+    right: queue.Session
+    route: Route
+    // Latched before every sequence that could leave either die uncertain.
+    stopped: bool
+}
+
+priv fn Board.start(route: Route) -> Board needs { queue.Kernel } fails { queue.Stopped } {
+    let b = Board {
+        host: submission.Host.new(), left: queue.Session.probe(PATIENCE)
+        right: queue.Session.probe(PATIENCE), route, stopped: true
+    }
+    b.left.open(mut b.host, 0, 1)?
+    if route != .Single {
+        let d: u64 = if route == .Both { 1 } else { 0 }
+        let second = try b.right.open(mut b.host, d, 2)
+        if second is .Err(why) {
+            // No launch yet. A timed-out worker must never receive another call.
+            if !(why is .At(_, .Silent)) { b.left.close(mut b.host)? }
+            fail why
+        }
+    }
+    b.stopped = false
+    b
+}
+
+priv fn Board.finish(mut b: Board) needs { queue.Kernel } fails { queue.Stopped } {
+    if b.stopped { fail .Over }
+    b.stopped = true
+    if b.route != .Single { b.right.close(mut b.host)? }
+    b.left.close(mut b.host)?
+}
+
+priv fn Board.checked(mut b: Board, second: bool, name: str, move r: submission.Request) -> Vec<u8> needs { queue.Kernel } fails { queue.Stopped } {
+    if b.stopped || (second && b.route == .Single) { fail .Over }
+    b.stopped = true
+    let expected = submission.expected(name, r)
+    let result = if second { b.right.run(mut b.host, move r)? } else { b.left.run(mut b.host, move r)? }
+    let owner = result.ticket.owner
+    if owner.die != (if second && b.route == .Both { 1 } else { 0 }) ||
+        owner.context != (if second { 2 } else { 1 }) || result.bytes != expected {
+        fail .Host(.Faulted)
+    }
+    b.host.prune()
+    b.stopped = false
+    result.bytes.clone()
+}
+
+// New q and x values every round. On two streams, each consumes its peer's
+// previous verified output as x. Refresh from a new vector every fourth round
+// so repeated multiplies cannot underflow into architecture-dependent FTZ.
+priv fn vector(name: str, lanes: u64, round: u64, side: u64, peer: [u8]) -> submission.Request fails { queue.Stopped } {
+    let q: Vec<u8> = [((253 + 37*i + 19*round + 83*side) % 256).to_u8() for i in 0..lanes]
+    let x: Vec<f32> = []
+    for i in 0..lanes {
+        if peer.len() != 0 && round % 4 != 0 { x.push(f32.from_bits(std.bytes.load_u32_le(peer, i*4))) }
+        else { x.push(2.0 - 0.25 * ((i + round + 3*side) % 32).to_f32()) }
+    }
+    let .Some(r) = submission.pointwise(name, 0.5, q, x) else { fail .Host(.WrongSource) }
+    r
+}
+
+priv fn sweep(route: Route, name: str, lanes: u64, rounds: u64) -> str needs { queue.Kernel } fails { queue.Stopped } {
+    let b = Board.start(route)?
+    let hash = std.crypto.Sha256.new()
+    let a: Vec<u8> = []
+    let z: Vec<u8> = []
+    for i in 0..rounds {
+        let next = b.checked(false, name, vector(name, lanes, i, 0, z)?)?
+        hash.update(next.view_of())
+        if route != .Single {
+            z = b.checked(true, name, vector(name, lanes, i, 1, a)?)?
+            hash.update(z.view_of())
+            if route == .Both && lanes == 640 {
+                let (new_a, new_z) = router(mut b, next, z)?
+                a = move new_a
+                z = move new_z
+            } else { a = move next }
+        }
+    }
+    b.finish()?
+    let sum: [u8; 32] = [0; 32]
+    hash.finish_into(mut sum)
+    let left = b.left.fence_words
+    let right = b.right.fence_words
+    "$name $lanes $rounds ${left[0]},${left[1]},${left[2]},${left[3]} ${right[0]},${right[1]},${right[2]},${right[3]} ${std.enc.hex_str(sum)}"
+}
+
+priv fn probe_cli(route: Route, name: str, lanes: u64, rounds: u64) -> u8 needs { std.sys.Stdio, queue.Kernel, DrmWorker } {
+    match (try sweep(route, name, lanes, rounds)) {
+        .Ok(line) => say(line)
+        .Err(why) => {
+            std.sys.Stdio.eprintln("native probe failed: $why")
+            stuck()
+        }
+    }
+}
+
+priv fn bounded(s: str, limit: u64) -> bool {
+    let n = std.num.parse_u64(s) ?? 0
+    n > 0 && n <= limit && "$n" == s
+}
+
+/// Strict, bounded framing. Consume and validate all input before opening any
+/// device. Output is retained until both the last check and close succeed.
+priv fn read_exact(n: u64) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    let input = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Stdio.read_in(mut input) catch { std.sys.IoError { .. } => return .None }
+        if input.len() > n { return .None }
+        if got == 0 { break }
+    }
+    if input.len() != n { return .None }
+    .Some(input.into_vec())
+}
+
+priv fn finite(v: [u8]) -> bool {
+    for i in 0..v.len()/4 {
+        if !f32.from_bits(std.bytes.load_u32_le(v, i*4)).is_finite() { return false }
+    }
+    true
+}
+
+priv fn frame(mut board: Board, second: bool, name: str, lanes: u64, data: [u8]) -> Vec<u8> needs { queue.Kernel } fails { queue.Stopped } {
+    let scale = f32.from_bits(std.bytes.load_u32_le(data, 0))
+    let x: Vec<f32> = [f32.from_bits(std.bytes.load_u32_le(data, 4+4*i)) for i in 0..lanes]
+    let .Some(r) = submission.pointwise(name, scale, data[4+lanes*4..], x) else { fail .Host(.WrongSource) }
+    let bytes = board.checked(second, name, move r)?
+    if !finite(bytes) { fail .Host(.Faulted) }
+    bytes
+}
+
+priv fn frames(route: Route, name: str, lanes: u64, data: [u8]) -> Vec<u8> needs { queue.Kernel } fails { queue.Stopped } {
+    let width = 4 + 5 * lanes
+    let board = Board.start(route)?
+    let out: Vec<u8> = Vec.with_capacity(4 * lanes * (data.len()/width))
+    let step = if route == .Both { 2*width } else { width }
+    for j in 0..data.len()/step {
+        let start = j * step
+        let mid = start + width
+        let a = frame(mut board, false, name, lanes, data[start..mid])?
+        if route == .Both {
+            let z = frame(mut board, true, name, lanes, data[mid..mid+width])?
+            let (l, r) = router(mut board, a, z)?
+            out.append_move(move l)
+            out.append_move(move r)
+        } else { out.append_move(move a) }
+    }
+    board.finish()?
+    out
+}
+
+priv fn batch_cli(route: Route, name: str, lanes: u64, rounds: u64) -> u8 needs { std.sys.Stdio, queue.Kernel, DrmWorker } {
+    let width = 4 + 5 * lanes
+    let count = if route == .Both { rounds*2 } else { rounds }
+    let .Some(data) = read_exact(count * width) else {
+        std.sys.Stdio.eprintln("expected exactly ${count*width} input bytes")
+        return 2
+    }
+    for j in 0..count {
+        if !finite(data[j*width..j*width+4+4*lanes]) {
+            std.sys.Stdio.eprintln("nonfinite input in frame $j")
+            return 2
+        }
+    }
+    match (try frames(route, name, lanes, data)) {
+        .Ok(results) => {
+            std.sys.Stdio.write_out(results.view_of()) catch { std.sys.IoError { .. } => return 1 }
+            0
+        }
+        .Err(why) => {
+            std.sys.Stdio.eprintln("batch failed: $why")
+            stuck()
+        }
+    }
+}
+
+priv fn edge_name(name: str) -> Option<queue.Edge> {
+    match name {
+        "router" => .Some(.Router)
+        "mixer" => .Some(.Mixer)
+        "experts" => .Some(.MixerExperts)
+        "attention0" => .Some(.AttentionZero)
+        "attention1" => .Some(.AttentionOne)
+        "dense" => .Some(.Dense)
+        "shared" => .Some(.Shared)
+        _ => .None
+    }
+}
+
+priv fn Board.transfer(mut b: Board, edge: queue.Edge, rows: u64, a: [u8], z: [u8]) -> (Vec<u8>, Vec<u8>) needs { queue.Kernel } fails { queue.Stopped } {
+    if b.stopped || b.route != .Both { fail .Over }
+    b.stopped = true
+    let back = queue.exchange(mut b.left, mut b.right, edge, rows, a, z)?
+    b.stopped = false
+    back
+}
+
+priv fn exchange_frames(edge: queue.Edge, rows: u64, data: [u8]) -> Vec<u8> needs { queue.Kernel } fails { queue.Stopped } {
+    let b = Board.start(.Both)?
+    let n = data.len()/2
+    let (x, y) = b.transfer(edge, rows, data[..n], data[n..])?
+    b.finish()?
+    x.append_move(move y)
+    x
+}
+
+priv fn exchange_cli(edge: queue.Edge, rows: u64) -> u8 needs { std.sys.Stdio, queue.Kernel, DrmWorker } {
+    let (_, _, pitch) = edge.layout(0, rows)
+    let .Some(data) = read_exact(rows * pitch * 8) else {
+        std.sys.Stdio.eprintln("expected two full matrices of ${rows*pitch} FP32 words each")
+        return 2
+    }
+    for die in 0..2 {
+        let (first, count, stride) = edge.layout(die, rows)
+        for row in 0..rows {
+            let start = 4 * ((die * rows + row) * stride + first)
+            if !finite(data[start..start + 4 * count]) {
+                std.sys.Stdio.eprintln("nonfinite exchange source on die $die, row $row")
+                return 2
+            }
+        }
+    }
+    match (try exchange_frames(edge, rows, data)) {
+        .Ok(results) => {
+            std.sys.Stdio.write_out(results.view_of()) catch { std.sys.IoError { .. } => return 1 }
+            0
+        }
+        .Err(why) => {
+            std.sys.Stdio.eprintln("exchange failed: $why")
+            stuck()
+        }
+    }
+}
+
+// Route one 640-word output from each die through the actual Router slots.
+// The peer result becomes the next launch's x input without passing through
+// a text codec or a second process.
+priv fn router(mut b: Board, a: [u8], z: [u8]) -> (Vec<u8>, Vec<u8>) needs { queue.Kernel } fails { queue.Stopped } {
+    let left = a.to_vec()
+    let right: Vec<u8> = [0 for _ in 0..2560]
+    for i in 0..2560 {
+        left.push(0)
+        right.push(z[i])
+    }
+    let (l, r) = b.transfer(.Router, 1, left, right)?
+    if l != r || l.view_of()[..2560] != a || r.view_of()[2560..] != z { fail .Host(.WrongSource) }
+    (r[..2560].to_vec(), l[2560..].to_vec())
+}
+

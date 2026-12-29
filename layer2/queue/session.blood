@@ -1,0 +1,355 @@
+namespace queue
+
+// One submission after the other through a driver, under the rules of `submission.Host`. Nothing here knows an ioctl.
+//
+// The first trouble ends a session. What the card cannot have heard of is given back. Everything else stays as it is until
+// the process ends: buffers, mappings, the channel. A new session is a new address space with new memory.
+//
+// Three rules keep one launch from reading or writing the memory of another, whatever the kernel says about its mappings:
+//   1. An address is used once in a session. An unmap or a map that said yes and did nothing leaves the card with an address
+//      that leads nowhere, never with one that leads to older memory.
+//   2. What a block is, for the planner, the host and the next address, is what the kernel made of it, not what was asked for.
+//   3. Before memory is taken away, the kernel must know of no work for it, and that is asked after the last work was queued.
+
+@derive(Copy, Eq, Show)
+pub enum Step { Open, Buffer(submission.Role), Map(submission.Role), Write(submission.Role), Read(submission.Role), Push, Idle, Health }
+
+@derive(Copy, Eq, Show)
+pub enum Stopped {
+    At(Step, Trouble)
+    Host(submission.Denied)
+    /// Not a K80, or a driver that takes it for something we have no reason to trust.
+    WrongCard(Facts)
+    /// No addresses left for this block. A new session has them all again.
+    NoAddresses(submission.Role)
+    /// Our fence did not come in time, or the kernel's own behind it.
+    Late
+    /// The kernel has no work left, and our fence never came. It gave the job up.
+    GivenUp
+    /// The output changed between the observed semaphore and kernel idle.
+    Visibility
+    /// An earlier trouble ended this session.
+    Over
+}
+
+@derive(Copy)
+priv struct Held {
+    role: submission.Role
+    buffer: Buffer
+    /// Where its first page is, once it has an address.
+    at: u64
+    mapped: bool
+}
+
+pub struct Session {
+    /// How often to look for something before giving up. A `sleep` of the kernel lies between two looks.
+    pub patience: u64
+    /// Memory that was not given back. It stays taken until the process ends.
+    pub lost: Vec<Buffer>
+    priv driver: Option<Nouveau>
+    priv owner: Option<submission.Owner>
+    priv units: u64
+    /// The first address that nobody has used. It only goes up.
+    priv next: u64
+    /// How many buffers have a name.
+    priv names: u64
+    priv over: bool
+    /// One call never came back. No other call into the kernel follows.
+    priv silent: bool
+    priv observe: bool
+    /// NV906F releases 16 bytes. Only the first u32 is our sequence number.
+    pub fence_words: [u32; 4]
+}
+
+/// Every word of the output before the card runs. A signalling NaN, which no arithmetic yields. Each lane writes its word
+/// once and as its last act, so a word that still holds this belongs to a lane that did not end or whose write has not
+/// arrived. That is how a trap shows, which nouveau does not report, and output that comes after the fence.
+pub const UNWRITTEN: u32 = 0xffa5a5a5
+
+/// The planner takes nothing below 4 GiB.
+const FIRST_AT: u64 = 0x100000000
+/// What a stack and code have to start on, and the card's large pages.
+const STEP: u64 = 0x20000
+
+pub fn Session.new(patience: u64) -> Session {
+    Session { patience, lost: [], driver: .None, owner: .None, units: 0, next: FIRST_AT, names: 0, over: false, silent: false, observe: false, fence_words: [0; 4] }
+}
+
+/// Extra observations for the spare probes. A second health question
+/// exercises delayed error delivery. It cannot prove IRQ ordering.
+pub fn Session.probe(patience: u64) -> Session {
+    let s = Session.new(patience)
+    s.observe = true
+    s
+}
+
+priv fn Session.trouble(mut s: Session, step: Step, why: Trouble) -> Stopped {
+    s.over = true
+    if why is .Silent { s.silent = true }
+    .At(step, why)
+}
+
+/// `context` tells sessions apart that are open at the same time on one die. The kernel hears nothing before the host agrees.
+pub fn Session.open(mut s: Session, mut host: submission.Host, die: u64, context: u64) needs { Kernel } fails { Stopped } {
+    if s.over || s.owner.is_some() { fail .Over }
+    let owner = host.attach(die, context) catch { why => {
+        s.over = true
+        fail .Host(why)
+    } }
+    let got = try s.begin(owner)
+    if got is .Err(why) {
+        s.over = true
+        // It is attached, so this can only succeed.
+        let _ = (try host.detach(owner)).is_ok()
+        fail why
+    }
+    s.owner = .Some(owner)
+}
+
+priv fn Session.leave_quiet(mut s: Session, d: Nouveau, why: Trouble) -> Stopped needs { Kernel } {
+    if !(why is .Silent) {
+        if (try d.leave()) is .Err(.Silent) { return s.trouble(.Open, .Silent) }
+    }
+    s.trouble(.Open, why)
+}
+
+priv fn Session.begin(mut s: Session, owner: submission.Owner) needs { Kernel } fails { Stopped } {
+    let d = Nouveau.open_on(owner.die) catch { why => fail s.trouble(.Open, why) }
+    let facts = d.facts() catch { why => fail s.leave_quiet(d, why) }
+    // Require the GK210 identity and SMX count from the bring-up spec. A kernel
+    // forced to pretend this is GK110B (0xf1) must never create a channel.
+    if facts.vendor != 0x10de || facts.device != 0x102d || facts.chipset != 0xf2 || facts.units != 13 {
+        // Nothing was started, so nothing can be lost with the file.
+        d.leave() catch { why => fail s.trouble(.Open, why) }
+        fail .WrongCard(facts)
+    }
+    d.start() catch { why => fail s.leave_quiet(d, why) }
+    s.units = facts.units
+    s.driver = .Some(d)
+}
+
+/// The output of one launch, or none. Of the blocks in `wanted` only size, place and the offset within a page count. The
+/// session finds the addresses, the memory they lead to and how many units there are.
+pub fn Session.run(mut s: Session, mut host: submission.Host, move wanted: submission.Request) -> submission.Output needs { Kernel } fails { Stopped } {
+    let .Some(owner) = s.owner else { fail .Over }
+    let .Some(d) = s.driver else { fail .Over }
+    if s.over { fail .Over }
+    let held: Vec<Held> = []
+    let ticket: Option<submission.Ticket> = .None
+    match move (try s.attempt(mut host, d, owner, move wanted, mut held, mut ticket)) {
+        .Ok(out) => {
+            // Output that has been read stays right, whatever happens to its memory now. The question after the channel is
+            // still under way, so wait for the kernel once more.
+            let quiet = try s.quiet(d, held)
+            if quiet is .Ok(true) && ticket is .Some(t) && (try host.release(t)).is_ok() { s.give_back(d, held) } else { s.lose(held) }
+            if s.over { let _ = (try host.detach(owner)).is_ok() }
+            if s.observe && s.over { fail .Over }
+            out
+        }
+        .Err(why) => {
+            s.over = true
+            let free = true
+            if ticket is .Some(t) {
+                let known = (try host.abandon(t)).is_ok()
+                free = known && (try host.release(t)).is_ok()
+            }
+            if free { s.give_back(d, held) } else { s.lose(held) }
+            let _ = (try host.detach(owner)).is_ok()
+            fail why
+        }
+    }
+}
+
+/// What cannot be given back is left alone. Neither its name nor its address comes back.
+priv fn Session.give_back(mut s: Session, d: Nouveau, held: Vec<Held>) needs { Kernel } {
+    for h in held {
+        let gone = try {
+            if s.silent { fail Trouble.Silent }
+            if h.mapped { d.unmap(h.buffer, h.at)? }
+            d.discard(h.buffer)?
+        }
+        if gone is .Err(why) {
+            let _ = s.trouble(if h.mapped { .Map(h.role) } else { .Buffer(h.role) }, why)
+            s.lost.push(h.buffer)
+        }
+    }
+}
+
+priv fn Session.lose(mut s: Session, held: Vec<Held>) {
+    s.over = true
+    for h in held { s.lost.push(h.buffer) }
+}
+
+/// Dies, sessions and buffers all have different ones, as long as they share one host. It never gives out a generation twice.
+priv fn Session.name(mut s: Session, owner: submission.Owner) -> u64 {
+    s.names += 1
+    assert owner.generation <= std.u32.MAX.to_u64() && s.names <= std.u32.MAX.to_u64()
+    owner.generation << 32 | s.names
+}
+
+/// Room for so many bytes, which nobody has had before. An unused step stays behind it, so that whoever runs past the end
+/// finds a page fault and not a neighbour.
+priv fn Session.room(mut s: Session, bytes: u64) -> Option<u64> {
+    let at = s.next
+    if at >= KERNEL_AT || bytes > KERNEL_AT - at { return .None }
+    s.next = (at + bytes + STEP - 1) / STEP * STEP + STEP
+    .Some(at)
+}
+
+priv fn Session.attempt(
+    mut s: Session, mut host: submission.Host, d: Nouveau, owner: submission.Owner, move wanted: submission.Request, mut held: Vec<Held>
+    mut ticket: Option<submission.Ticket>
+) -> submission.Output needs { Kernel } fails { Stopped } {
+    let r = move wanted
+    if r.code.len() != r.blocks.code.bytes { fail .Host(.Plan(.WrongLength(.Code))) }
+    r.units = s.units
+    for (role, planned) in r.blocks.all() {
+        let block = planned
+        if role is .Stack { block.bytes = s.units * 0x20000 }
+        let lead = block.at % PAGE
+        // The planner checks sizes too, but only after there is memory. The kernel may not even be asked for this one.
+        if block.bytes == 0 || block.bytes > KERNEL_AT { fail .Host(.Plan(.OutOfRange(role))) }
+        let buffer = d.buffer(lead + block.bytes, block.place, s.name(owner)) catch { why => fail s.trouble(.Buffer(role), why) }
+        let last = held.len()
+        held.push(Held { role, buffer, at: 0, mapped: false })
+        // By its real size. A mapping covers all of the buffer, and one that ran into the next would replace it.
+        let .Some(at) = s.room(buffer.bytes) else { fail .NoAddresses(role) }
+        r.blocks = placed(r.blocks, role, submission.Block { at: at + lead, bytes: buffer.bytes - lead, backing: buffer.name, place: block.place })
+        held[last].at = at
+        // Said before the call: a mapping that may exist has to be taken away like one that does.
+        held[last].mapped = true
+        d.map(buffer, at) catch { why => fail s.trouble(.Map(role), why) }
+    }
+    s.execute(mut host, d, owner, move r, held, mut ticket)?
+}
+
+/// All blocks are resident. The normal session reaches this only once for
+/// each allocation. The separate lab build can test a second use in place.
+priv fn Session.execute(
+    mut s: Session, mut host: submission.Host, d: Nouveau, owner: submission.Owner, move r: submission.Request,
+    held: Vec<Held>, mut ticket: Option<submission.Ticket>
+) -> submission.Output needs { Kernel } fails { Stopped } {
+    // The planner wants every byte of the code block to be known. What the kernel added is behind the last kernel.
+    let rest: Vec<u8> = [0 for _ in r.code.len()..r.blocks.code.bytes]
+    r.code.append_move(move rest)
+    let t = host.admit(owner, r) catch { why => fail .Host(why) }
+    ticket = .Some(t)
+
+    let p = host.plan_of(t) catch { why => fail .Host(why) }
+    let writes = p.writes.clone()
+    let blocks = p.blocks.clone()
+    let unwritten = std.bytes.Bytes.new()
+    for _ in 0..r.lanes { unwritten.push_u32_le(UNWRITTEN) }
+    writes.push(submission.Write { role: .Out, bytes: unwritten.into_vec() })
+    if s.observe {
+        // The normal plan initializes only the first word. Never report
+        // arbitrary data from the remaining bytes of a fresh allocation.
+        let zeros: [u8; 16] = [0; 16]
+        s.write(d, held, blocks.fence, .Fence, zeros)?
+    }
+    for w in writes { s.write(d, held, blocks.of(w.role), w.role, w.bytes)? }
+    let echoes: Vec<Vec<u8>> = []
+    for w in writes { echoes.push(s.read(d, held, blocks.of(w.role), w.role, w.bytes.len())?) }
+    if echoes[writes.len() - 1] != writes[writes.len() - 1].bytes { fail .Host(.NotWritten(.Out)) }
+    let asked: u64 = 0
+    host.arm(t, { b =>
+        // It asks in the order of the plan, which is the one we read in.
+        asked += 1
+        submission.Echo { source: b.source(owner), bytes: echoes[asked - 1].clone() }
+    }) catch { why => fail .Host(why) }
+
+    let bell = host.launch(t) catch { why => fail .Host(why) }
+    // No errno proves that the card heard nothing, so none of them gives the memory back.
+    let rang = try d.push(bell.at, 4 * bell.words)
+    host.rang(t, if rang.is_ok() { .Accepted } else { .Unknown }) catch { why => fail .Host(why) }
+    if rang is .Err(why) { fail s.trouble(.Push, why) }
+
+    s.wait(d, mut host, t, held, blocks)?
+    let early: Vec<u8> = if s.observe { s.read(d, held, blocks.out, .Out, 4 * r.lanes)? } else { [] }
+    // Our fence has come. The kernel's comes behind it, and only then can it say anything about the channel.
+    if !s.quiet(d, held)? { fail .Late }
+    let bytes = s.read(d, held, blocks.out, .Out, 4 * r.lanes)?
+    if s.observe && (early != bytes || !written(early)) { fail .Visibility }
+    // Last, so that the answer is about everything up to here.
+    let health = d.health() catch { why => fail s.trouble(.Health, why) }
+    if s.observe && health is .Clean {
+        if !s.quiet(d, held)? { fail .Late }
+        health = d.health() catch { why => fail s.trouble(.Health, why) }
+    }
+    let ended = if health is .Clean && !written(bytes) { submission.Health.Faulted } else { health }
+    host.publish(t, { b => submission.Reading { source: b.source(owner), bytes: bytes.clone(), health: ended } }) catch { why => fail .Host(why) }
+}
+
+priv fn Session.wait(mut s: Session, d: Nouveau, mut host: submission.Host, t: submission.Ticket, held: Vec<Held>, blocks: submission.Blocks) needs { Kernel } fails { Stopped } {
+    let fence = blocks.fence
+    for _ in 0..s.patience {
+        // First the kernel, then the fence. The other way round it could come in between.
+        let over = s.idle(d, held)?
+        let seen = s.read(d, held, fence, .Fence, if s.observe { 16 } else { 4 })?
+        let word = std.bytes.load_u32_le(seen, 0)
+        if s.observe {
+            for i in 0..4 { s.fence_words[i] = std.bytes.load_u32_le(seen, 4 * i) }
+        }
+        if host.poll(t, submission.Seen { source: fence.source(t.owner), word }) catch { why => fail .Host(why) } { return }
+        if over { fail .GivenUp }
+        Kernel.sleep()
+    }
+    fail .Late
+}
+
+/// Whether the kernel has no work left for the output, before patience runs out.
+priv fn Session.quiet(mut s: Session, d: Nouveau, held: Vec<Held>) -> bool needs { Kernel } fails { Stopped } {
+    for _ in 0..s.patience {
+        if s.idle(d, held)? { return true }
+        Kernel.sleep()
+    }
+    false
+}
+
+/// The output was mapped when the work was queued, so the work's fence is on it.
+priv fn Session.idle(mut s: Session, d: Nouveau, held: Vec<Held>) -> bool needs { Kernel } fails { Stopped } {
+    d.idle(one_of(held, .Out).buffer) catch { why => fail s.trouble(.Idle, why) }
+}
+
+priv fn Session.write(mut s: Session, d: Nouveau, held: Vec<Held>, b: submission.Block, role: submission.Role, bytes: [u8]) needs { Kernel } fails { Stopped } {
+    let h = one_of(held, role)
+    d.write(h.buffer, b.at - h.at, bytes) catch { why => fail s.trouble(.Write(role), why) }
+}
+
+priv fn Session.read(mut s: Session, d: Nouveau, held: Vec<Held>, b: submission.Block, role: submission.Role, bytes: u64) -> Vec<u8> needs { Kernel } fails { Stopped } {
+    let h = one_of(held, role)
+    d.read(h.buffer, b.at - h.at, bytes) catch { why => fail s.trouble(.Read(role), why) }
+}
+
+priv fn one_of(held: Vec<Held>, role: submission.Role) -> Held {
+    let found = held[0]
+    for h in held { if h.role == role { found = h } }
+    assert found.role == role
+    found
+}
+
+/// Every word, not only the last: lanes end in any order.
+priv fn written(bytes: [u8]) -> bool {
+    if bytes.len() % 4 != 0 { return false }
+    for i in 0..bytes.len() / 4 { if std.bytes.load_u32_le(bytes, 4 * i) == UNWRITTEN { return false } }
+    true
+}
+
+priv fn placed(b: submission.Blocks, role: submission.Role, to: submission.Block) -> submission.Blocks {
+    let c = b.clone()
+    match role {
+        .Code => c.code = to, .Bank => c.bank = to, .Descriptor => c.descriptor = to, .Q => c.q = to, .X => c.x = to
+        .Out => c.out = to, .Stack => c.stack = to, .Commands => c.commands = to, .Fence => c.fence = to
+    }
+    c
+}
+
+/// Only for a session without trouble. One that ended early keeps its file until the process ends.
+pub fn Session.close(mut s: Session, mut host: submission.Host) needs { Kernel } fails { Stopped } {
+    let .Some(owner) = s.owner else { fail .Over }
+    let .Some(d) = s.driver else { fail .Over }
+    if s.over { fail .Over }
+    s.over = true
+    host.detach(owner) catch { why => fail .Host(why) }
+    d.close() catch { why => fail s.trouble(.Open, why) }
+}

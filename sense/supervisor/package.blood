@@ -1,0 +1,12 @@
+Package {
+    name: "supervisor"
+    version: "0.1.0"
+    entry: "supervisor.main"
+    ffi: Ffi {
+        symbols: ["k80_hostpolicy_begin", "k80_hostpolicy_write", "k80_hostpolicy_read", "k80_hostpolicy_close"]
+        linux: Link { c_sources: ["hostpolicy.c"] }
+    }
+    deps: [
+        Dep { name: "nvml", source: .Path { path: "../nvml" }, allow_ffi: true }
+    ]
+}

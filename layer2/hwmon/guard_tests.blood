@@ -1,0 +1,381 @@
+/// The guard as a state machine: readings built by hand, no files.
+namespace hwmon
+
+/// Milliseconds after the capture's first sample. Boot was long before that.
+const T0: u64 = 5_000_000_000
+const W: u64 = 1_000_000
+
+priv fn frank_history() -> BoardBaseline {
+    let clean = DieBaseline {
+        volatile_corrected: 0, lifetime_dram_corrected: 0, lifetime_dram_uncorrected: 0, retired_single_bit: 0, retired_double_bit: 0
+    }
+    BoardBaseline {
+        die0: clean
+        die1: DieBaseline { lifetime_dram_corrected: 1281, lifetime_dram_uncorrected: 161, retired_single_bit: 1, retired_double_bit: 7, ..clean }
+    }
+}
+
+/// The loosest config the parser takes, without ECC.
+priv fn loosest() -> GuardConfig {
+    GuardConfig {
+        schema: CONFIG_SCHEMA
+        heat_millicelsius: HEAT_CEILING, die0_microwatts: DIE0_CEILING, die1_microwatts: DIE1_CEILING, board_microwatts: BOARD_CEILING
+        stale_ms: STALE_MS_MAX, step_ms: STEP_MS_MIN, settle_ms: SETTLE_MS_MIN, warm_samples: WARM_SAMPLES_MIN
+        start_pace_percent: START_PERCENT_MAX, max_pace_percent: PACE_PERCENT_MAX
+        require_enforced_cap: false, enforced_cap: .None, require_ecc: false, corrected_rise_max: 0, ecc_baseline: .Some(frank_history())
+    }
+}
+
+priv fn die(chip: str, celsius: u32, power: Option<u64>) -> DieReading {
+    DieReading {
+        pci_dir: "/x", vendor_id: PCI_VENDOR_NVIDIA, device_id: PCI_DEVICE_K80, hwmon_chip: chip.clone(), driver_name: HWMON_DRIVER_NAME
+        temp_millicelsius: celsius * 1000, power_microwatts: power, power_cap_microwatts: .None
+    }
+}
+
+/// One look: degrees of both dies and their watts.
+priv fn board(c0: u32, c1: u32, w0: u64, w1: u64) -> Result<BoardReport, ReadError> {
+    .Ok(BoardReport.of(die("hwmon0", c0, .Some(w0 * W)), die("hwmon1", c1, .Some(w1 * W))))
+}
+
+priv fn cool() -> Result<BoardReport, ReadError> { board(45, 40, 80, 90) }
+
+/// A sample that began `ms` after T0 and took 10 ms.
+priv fn at(ms: u64) -> Stamp { Stamp { began_ns: T0 + ms * NS_PER_MS, ended_ns: T0 + (ms + 10) * NS_PER_MS } }
+
+/// Cool samples from `from` until before `to`, ten a second. Answers the last pace.
+priv fn run_cool(mut g: Guard, from: u64, to: u64) -> u32 {
+    let ms = from
+    let pace: u32 = 0
+    while ms < to {
+        pace = g.sample(at(ms), cool())
+        ms += 100
+    }
+    pace
+}
+
+/// Warmed up and one second in.
+priv fn warmed(c: GuardConfig) -> Guard {
+    let g = Guard.new(c.clone(), false)
+    let _pace = run_cool(mut g, 0, 1000)
+    g
+}
+
+priv fn reason(g: Guard) -> Option<TripReason> {
+    match g.trip {
+        .Some(t) => .Some(t.reason)
+        .None => .None
+    }
+}
+
+/// What one more look does to a guard that was fine until then.
+priv fn after(reading: Result<BoardReport, ReadError>) -> Option<TripReason> {
+    let g = warmed(loosest())
+    let _pace = g.sample(at(1000), reading)
+    reason(g)
+}
+
+test "warm-up gives nothing for seven samples, then the first pace" {
+    let g = Guard.new(loosest(), false)
+    for i in 0..7 { assert g.sample(at(i * 100), cool()) == 0 }
+    assert g.sample(at(700), cool()) == 30
+    assert g.trip is .None
+}
+
+test "a sample that is not clear starts the warm-up over" {
+    let g = Guard.new(loosest(), false)
+    assert run_cool(mut g, 0, 700) == 0
+    assert g.sample(at(700), board(64, 40, 80, 90)) == 0
+    assert run_cool(mut g, 800, 1500) == 0
+    assert g.sample(at(1500), cool()) == 30
+}
+
+test "the pace rises one percent a step after the settling time, and stops at the cap" {
+    let g = Guard.new(loosest(), false)
+    // Clear since 0, but the pace only started at 700.
+    assert run_cool(mut g, 0, 2500) == 30
+    assert g.sample(at(2500), cool()) == 31
+    assert run_cool(mut g, 2600, 3000) == 31
+    assert g.sample(at(3000), cool()) == 32
+    assert run_cool(mut g, 3100, 20_000) == 44
+    assert run_cool(mut g, 20_000, 30_000) == 44
+}
+
+test "hysteresis: a halved pace comes back only after the readings stayed clear" {
+    let g = warmed(loosest())
+    assert g.sample(at(1000), board(68, 40, 80, 90)) == 15
+    // Still hot: once a step, down to the floor.
+    assert g.sample(at(1100), board(68, 40, 80, 90)) == 15
+    assert g.sample(at(1500), board(68, 40, 80, 90)) == 7
+    assert g.sample(at(1900), board(68, 40, 80, 90)) == 7
+    assert g.sample(at(2000), board(68, 40, 80, 90)) == 5
+    assert g.sample(at(2400), board(68, 40, 80, 90)) == 5
+    // Cooler than the threshold that cut it, but not clear.
+    let ms: u64 = 2500
+    while ms < 8000 {
+        assert g.sample(at(ms), board(65, 40, 80, 90)) == 5
+        ms += 100
+    }
+    assert run_cool(mut g, 8000, 10_400) == 5
+    // One look in the hold zone and the wait starts again.
+    assert g.sample(at(10_400), board(64, 40, 80, 90)) == 5
+    assert run_cool(mut g, 10_500, 13_000) == 5
+    assert g.sample(at(13_000), cool()) == 6
+    assert g.trip is .None
+}
+
+test "each rung of each ladder, at its edge" {
+    // Thirty percent before, one look, and what is left.
+    let once = [
+        (board(63, 63, 89, 90), 30u32), (board(64, 40, 80, 90), 30), (board(66, 40, 80, 90), 28), (board(40, 66, 80, 90), 28),
+        (board(68, 40, 80, 90), 15), (board(40, 69, 80, 90), 15),
+        (board(45, 40, 90, 90), 30), (board(45, 40, 92, 90), 28), (board(45, 40, 95, 90), 15), (board(45, 40, 96, 90), 15),
+        (board(45, 40, 80, 103), 30), (board(45, 40, 80, 105), 28), (board(45, 40, 80, 109), 15), (board(45, 40, 80, 110), 15),
+        (board(45, 40, 91, 102), 30), (board(45, 40, 93, 104), 28), (board(45, 40, 94, 108), 15)
+    ]
+    for i in 0..once.len() {
+        let g = warmed(loosest())
+        let pace = g.sample(at(1000), once[i].0)
+        assert pace == once[i].1
+        assert g.trip is .None
+    }
+    // The settling time still runs through a clear look and not through a hold.
+    let g = warmed(loosest())
+    assert run_cool(mut g, 1000, 2500) == 30
+    assert g.sample(at(2500), board(63, 63, 89, 90)) == 31
+    g = warmed(loosest())
+    assert run_cool(mut g, 1000, 2500) == 30
+    assert g.sample(at(2500), board(64, 40, 80, 90)) == 30
+}
+
+test "heat, die budgets and the board budget trip at their limits" {
+    assert after(board(69, 69, 96, 110)) is .None
+    assert after(board(70, 40, 80, 90)) == .Some(.Overheated)
+    assert after(board(40, 70, 80, 90)) == .Some(.Overheated)
+    assert after(board(45, 40, 97, 90)) == .Some(.DiePower)
+    assert after(board(45, 40, 80, 111)) == .Some(.DiePower)
+    // Both dies under their own limits.
+    assert after(board(45, 40, 96, 111)) == .Some(.DiePower)
+    let tight = GuardConfig { board_microwatts: Ladder { hold: 1, trim: 2, halve: 3, stop: 170 * W }, ..loosest() }
+    let g = Guard.new(tight, false)
+    let _pace = g.sample(at(0), cool())
+    assert reason(g) == .Some(.BoardPower)
+}
+
+test "the board limit is lower than both die limits together" {
+    let g = warmed(loosest())
+    let hot = BoardReport.of(die("hwmon0", 45, .Some(96_500_000)), die("hwmon1", 45, .Some(110_499_999)))
+    assert g.sample(at(1000), .Ok(hot.clone())) == 15
+    hot.die1.power_microwatts = .Some(110_500_000)
+    assert g.sample(at(1100), .Ok(hot)) == 0
+    assert reason(g) == .Some(.BoardPower)
+}
+
+test "a trip is final and keeps its first cause" {
+    let g = warmed(loosest())
+    assert g.sample(at(1000), board(70, 40, 80, 90)) == 0
+    let first = g.trip.clone()
+    assert first is .Some(t) && t.reason == .Overheated && t.sample == .Some(10) && t.at_ns == at(1000).ended_ns
+    // A minute of cool samples, a different fault, and the end.
+    assert run_cool(mut g, 1100, 61_000) == 0
+    assert g.sample(at(61_000), board(45, 40, 200, 90)) == 0
+    g.capture_fault(.TraceBroken, "later")
+    g.ecc_record(EccRecord { at_ns: 1, die0: healthy().die0, die1: healthy().die1 })
+    g.finish(0)
+    assert g.trip == first
+    assert g.judged == 11
+    assert g.samples == 611
+}
+
+test "missing power, a failed sensor and a changed chip trip" {
+    let blind = BoardReport.of(die("hwmon0", 45, .Some(80 * W)), die("hwmon1", 45, .None))
+    assert after(.Ok(blind)) == .Some(.PowerUnsupported)
+    let blind0 = BoardReport.of(die("hwmon0", 45, .None), die("hwmon1", 45, .Some(80 * W)))
+    assert after(.Ok(blind0)) == .Some(.PowerUnsupported)
+    assert after(.Err(.NoHwmonChip { path: "/x" })) == .Some(.SensorFailed)
+    let moved = BoardReport.of(die("hwmon0", 45, .Some(80 * W)), die("hwmon2", 45, .Some(90 * W)))
+    assert after(.Ok(moved)) == .Some(.IdentityChanged)
+}
+
+/// One look with these caps, under a policy that relies on 97 and 111 W.
+priv fn after_caps(cap0: Option<u64>, cap1: Option<u64>) -> Option<TripReason> {
+    let cap = EnforcedCap { die0_microwatts: 97 * W, die1_microwatts: 111 * W }
+    let g = Guard.new(GuardConfig { require_enforced_cap: true, enforced_cap: .Some(cap), ..loosest() }, false)
+    let one = DieReading { power_cap_microwatts: cap0, ..die("hwmon0", 45, .Some(80 * W)) }
+    let two = DieReading { power_cap_microwatts: cap1, ..die("hwmon1", 40, .Some(90 * W)) }
+    let _pace = g.sample(at(0), .Ok(BoardReport.of(one, two)))
+    reason(g)
+}
+
+test "a policy with an enforced cap needs both dies to report exactly that" {
+    assert after_caps(.Some(97 * W), .Some(111 * W)) is .None
+    assert after_caps(.None, .None) == .Some(.CapUnsupported)
+    assert after_caps(.Some(97 * W), .None) == .Some(.CapUnsupported)
+    assert after_caps(.None, .Some(111 * W)) == .Some(.CapUnsupported)
+    assert after_caps(.Some(97 * W + 1), .Some(111 * W)) == .Some(.CapChanged)
+    assert after_caps(.Some(97 * W), .Some(110 * W)) == .Some(.CapChanged)
+    assert after_caps(.Some(111 * W), .Some(97 * W)) == .Some(.CapChanged)
+}
+
+test "a policy that relies on a cap without saying which can't be met" {
+    let g = Guard.new(GuardConfig { require_enforced_cap: true, ..loosest() }, false)
+    let one = DieReading { power_cap_microwatts: .Some(97 * W), ..die("hwmon0", 45, .Some(80 * W)) }
+    let two = DieReading { power_cap_microwatts: .Some(111 * W), ..die("hwmon1", 40, .Some(90 * W)) }
+    assert g.sample(at(0), .Ok(BoardReport.of(one.clone(), two.clone()))) == 0
+    assert reason(g) == .Some(.CapUnsupported)
+    // The capability list goes by what is there.
+    let half = BoardReport.of(one.clone(), die("hwmon1", 40, .Some(90 * W)))
+    assert !half.capabilities.power_cap_enforcement && half.capabilities.missing_nvml_capabilities.contains("power_cap_enforcement")
+    let both = BoardReport.of(one, two)
+    assert both.capabilities.power_cap_enforcement && !both.capabilities.missing_nvml_capabilities.contains("power_cap_enforcement")
+}
+
+test "slow reads, gaps and a clock that goes back" {
+    let g = warmed(loosest())
+    // Began at 900 before. 449 ms is the longest gap, measured to the end of this look.
+    assert g.sample(Stamp { began_ns: at(1300).began_ns, ended_ns: at(900).began_ns + 450 * NS_PER_MS - 1 }, cool()) == 30
+    g = warmed(loosest())
+    let _p0 = g.sample(Stamp { began_ns: at(1300).began_ns, ended_ns: at(900).began_ns + 450 * NS_PER_MS }, cool())
+    assert reason(g) == .Some(.SampleGap)
+
+    g = Guard.new(loosest(), false)
+    let _p1 = g.sample(Stamp { began_ns: T0, ended_ns: T0 + 450 * NS_PER_MS - 1 }, cool())
+    assert g.trip is .None
+    g = Guard.new(loosest(), false)
+    let _p2 = g.sample(Stamp { began_ns: T0, ended_ns: T0 + 450 * NS_PER_MS }, cool())
+    assert reason(g) == .Some(.SampleStale)
+
+    for s in [
+        Stamp { began_ns: at(900).ended_ns - 1, ended_ns: at(1000).ended_ns }
+        Stamp { began_ns: at(1000).began_ns, ended_ns: at(1000).began_ns - 1 }
+        Stamp { began_ns: 0, ended_ns: 0 }
+    ] {
+        g = warmed(loosest())
+        let _p3 = g.sample(s, cool())
+        assert reason(g) == .Some(.ClockRegressed)
+    }
+}
+
+test "the end of the trace" {
+    let g = warmed(loosest())
+    g.finish(at(900).began_ns + 450 * NS_PER_MS - 1)
+    assert g.trip is .None
+    g.finish(at(900).began_ns + 450 * NS_PER_MS)
+    assert reason(g) == .Some(.SampleGap)
+
+    g = warmed(loosest())
+    g.finish(at(900).ended_ns - 1)
+    assert reason(g) == .Some(.ClockRegressed)
+
+    g = Guard.new(loosest(), false)
+    g.finish(T0)
+    assert reason(g) == .Some(.TraceBroken)
+}
+
+// --- Memory errors
+
+priv fn healthy() -> EccRecord {
+    let b = frank_history()
+    EccRecord { at_ns: T0, die0: b.die0.counts(), die1: b.die1.counts() }
+}
+
+priv fn strict(rise: u64) -> GuardConfig { GuardConfig { require_ecc: true, corrected_rise_max: rise, ..loosest() } }
+
+/// A healthy record, then one with die 1 changed.
+priv fn after_ecc(rise: u64, change: (mut EccCounts) -> ()) -> Option<TripReason> {
+    let g = Guard.new(strict(rise), true)
+    g.ecc_record(healthy())
+    let next = EccRecord { at_ns: T0 + 1, ..healthy() }
+    change(mut next.die1)
+    g.ecc_record(next)
+    reason(g)
+}
+
+test "memory errors against the baseline" {
+    assert after_ecc(0) { _ => {} } is .None
+    assert after_ecc(0) { c => c.volatile_corrected = .Some(1) } == .Some(.EccRose)
+    assert after_ecc(0) { c => c.volatile_uncorrected = .Some(1) } == .Some(.EccRose)
+    assert after_ecc(0) { c => c.lifetime_dram_corrected = .Some(1282) } == .Some(.EccRose)
+    assert after_ecc(0) { c => c.lifetime_dram_uncorrected = .Some(162) } == .Some(.EccRose)
+    assert after_ecc(0) { c => c.retired_single_bit = .Some(2) } == .Some(.EccRose)
+    assert after_ecc(0) { c => c.retired_double_bit = .Some(8) } == .Some(.EccRose)
+    assert after_ecc(0) { c => c.retired_pending = .Some(1) } == .Some(.EccRose)
+    assert after_ecc(0) { c => c.retired_double_bit = .Some(std.u64.MAX) } == .Some(.EccRose)
+
+    assert after_ecc(0) { c => c.lifetime_dram_corrected = .Some(1280) } == .Some(.EccRegressed)
+    assert after_ecc(0) { c => c.lifetime_dram_uncorrected = .Some(0) } == .Some(.EccRegressed)
+    assert after_ecc(0) { c => c.retired_double_bit = .Some(6) } == .Some(.EccRegressed)
+    assert after_ecc(0) { c => c.retired_double_bit = .None } == .Some(.EccLost)
+}
+
+test "an allowance covers corrected errors and nothing else" {
+    assert after_ecc(8) { c => c.volatile_corrected = .Some(8) } is .None
+    assert after_ecc(8) { c => c.volatile_corrected = .Some(9) } == .Some(.EccRose)
+    assert after_ecc(8) { c => c.lifetime_dram_corrected = .Some(1289) } is .None
+    assert after_ecc(8) { c => c.volatile_uncorrected = .Some(1) } == .Some(.EccRose)
+    assert after_ecc(8) { c => c.retired_single_bit = .Some(2) } == .Some(.EccRose)
+
+    // Above the baseline, but lower than a moment ago.
+    let g = Guard.new(strict(8), true)
+    g.ecc_record(healthy())
+    let up = EccRecord { at_ns: T0 + 1, ..healthy() }
+    up.die0.volatile_corrected = .Some(3)
+    g.ecc_record(up)
+    assert g.trip is .None
+    up.at_ns = T0 + 2
+    up.die0.volatile_corrected = .Some(2)
+    g.ecc_record(up)
+    assert reason(g) == .Some(.EccRegressed)
+}
+
+test "a counter that no source has" {
+    let partial = healthy()
+    partial.die0.retired_pending = .None
+    let g = Guard.new(strict(0), true)
+    g.ecc_record(partial)
+    assert reason(g) == .Some(.EccMissing)
+    // Without the requirement it is only reported.
+    g = Guard.new(loosest(), true)
+    g.ecc_record(partial)
+    assert g.trip is .None
+    let e = ecc_report(g, .Some("x"))
+    assert e.status == .Partial
+    assert e.missing == ["die0.retired_pending"]
+    assert e.die0_rise is .Some(r) && r.retired_pending is .None && r.volatile_corrected == .Some(0)
+}
+
+test "ECC records have to come in time" {
+    // Required and absent: nouveau alone never passes.
+    let g = Guard.new(strict(0), false)
+    let _p0 = g.sample(at(0), cool())
+    assert reason(g) == .Some(.EccMissing)
+    assert ecc_report(g, .None).status == .Missing
+    assert ecc_report(g, .None).missing.len() == 14
+
+    // Fresh readings on both sides of a long gap cannot fill it.
+    for ms in [449u64, 450, 451] {
+        g = Guard.new(strict(0), true)
+        g.ecc_record(healthy())
+        g.ecc_record(EccRecord { at_ns: at(ms).began_ns, ..healthy() })
+        if ms == 449 { assert g.trip is .None } else { assert reason(g) == .Some(.EccStale) }
+    }
+
+    // Given but silent, also when it isn't required.
+    g = Guard.new(loosest(), true)
+    let _p1 = g.sample(at(0), cool())
+    assert reason(g) == .Some(.EccMissing)
+
+    g = Guard.new(loosest(), true)
+    g.ecc_record(healthy())
+    let _p2 = run_cool(mut g, 0, 500)
+    assert g.trip is .None
+    let _p3 = g.sample(Stamp { began_ns: at(430).began_ns, ended_ns: T0 + 450 * NS_PER_MS - 1 }, cool())
+    assert g.trip is .None
+    g.finish(T0 + 450 * NS_PER_MS)
+    assert reason(g) == .Some(.EccStale)
+
+    g = Guard.new(loosest(), true)
+    g.ecc_record(healthy())
+    g.ecc_record(healthy())
+    assert reason(g) == .Some(.ClockRegressed)
+}

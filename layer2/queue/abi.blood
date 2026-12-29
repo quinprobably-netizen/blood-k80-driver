@@ -1,0 +1,167 @@
+namespace queue
+
+// The ioctl structures of include/uapi/drm/nouveau_drm.h, as far as we use them, written down once: name, offset and size
+// of every field. The adapter writes and the mock reads by this table, and reference/layout.c prints the same table from
+// the C header. Facts about an interface, nothing is copied from the driver.
+//
+// Two are not in that header. GEM_CLOSE belongs to drm.h. GROBJ_ALLOC has a number there, marked as deprecated, while its
+// structure is only in the driver's own nouveau_abi16.h.
+
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    GetParam, ChannelAlloc, ChannelFree, GrobjAlloc, GemNew, GemClose, CpuPrep, VmInit, VmBind, Exec
+    /// Elements of arrays that the ones above point to.
+    BindOp, ExecPush
+}
+
+pub const SHAPES: [Shape; 12] = [
+    .GetParam, .ChannelAlloc, .ChannelFree, .GrobjAlloc, .GemNew, .GemClose, .CpuPrep, .VmInit, .VmBind, .Exec, .BindOp, .ExecPush
+]
+
+pub struct Field {
+    pub name: str
+    pub at: u64
+    pub bytes: u64
+}
+
+pub fn Shape.name(s: Shape) -> str {
+    match s {
+        .GetParam => "drm_nouveau_getparam", .ChannelAlloc => "drm_nouveau_channel_alloc", .ChannelFree => "drm_nouveau_channel_free"
+        .GrobjAlloc => "drm_nouveau_grobj_alloc", .GemNew => "drm_nouveau_gem_new", .GemClose => "drm_gem_close"
+        .CpuPrep => "drm_nouveau_gem_cpu_prep", .VmInit => "drm_nouveau_vm_init", .VmBind => "drm_nouveau_vm_bind"
+        .Exec => "drm_nouveau_exec", .BindOp => "drm_nouveau_vm_bind_op", .ExecPush => "drm_nouveau_exec_push"
+    }
+}
+
+priv fn f(name: str, at: u64, bytes: u64) -> Field { Field { name: name.clone(), at, bytes } }
+
+pub fn Shape.fields(s: Shape) -> Vec<Field> {
+    match s {
+        .GetParam => [f("param", 0, 8), f("value", 8, 8)]
+        .ChannelAlloc => [
+            f("fb_ctxdma_handle", 0, 4), f("tt_ctxdma_handle", 4, 4), f("channel", 8, 4), f("pushbuf_domains", 12, 4)
+            f("notifier_handle", 16, 4), f("subchan", 20, 64), f("nr_subchan", 84, 4)
+        ]
+        .ChannelFree => [f("channel", 0, 4)]
+        .GrobjAlloc => [f("channel", 0, 4), f("handle", 4, 4), f("class", 8, 4)]
+        .GemNew => [
+            f("info.handle", 0, 4), f("info.domain", 4, 4), f("info.size", 8, 8), f("info.offset", 16, 8), f("info.map_handle", 24, 8)
+            f("info.tile_mode", 32, 4), f("info.tile_flags", 36, 4), f("channel_hint", 40, 4), f("align", 44, 4)
+        ]
+        .GemClose => [f("handle", 0, 4), f("pad", 4, 4)]
+        .CpuPrep => [f("handle", 0, 4), f("flags", 4, 4)]
+        .VmInit => [f("kernel_managed_addr", 0, 8), f("kernel_managed_size", 8, 8)]
+        .VmBind => [
+            f("op_count", 0, 4), f("flags", 4, 4), f("wait_count", 8, 4), f("sig_count", 12, 4), f("wait_ptr", 16, 8)
+            f("sig_ptr", 24, 8), f("op_ptr", 32, 8)
+        ]
+        .Exec => [
+            f("channel", 0, 4), f("push_count", 4, 4), f("wait_count", 8, 4), f("sig_count", 12, 4), f("wait_ptr", 16, 8)
+            f("sig_ptr", 24, 8), f("push_ptr", 32, 8)
+        ]
+        .BindOp => [
+            f("op", 0, 4), f("flags", 4, 4), f("handle", 8, 4), f("pad", 12, 4), f("addr", 16, 8), f("bo_offset", 24, 8), f("range", 32, 8)
+        ]
+        .ExecPush => [f("va", 0, 8), f("va_len", 8, 4), f("flags", 12, 4)]
+    }
+}
+
+pub fn Shape.bytes(s: Shape) -> u64 {
+    let fields = s.fields()
+    let last = fields[fields.len() - 1]
+    last.at + last.bytes
+}
+
+/// Number of the command and whether the kernel writes back. None for the elements of arrays.
+priv fn Shape.command(s: Shape) -> Option<(u32, bool)> {
+    match s {
+        .GemClose => .Some((0x09, false)), .GetParam => .Some((0x40, true)), .ChannelAlloc => .Some((0x42, true))
+        .ChannelFree => .Some((0x43, false)), .GrobjAlloc => .Some((0x44, false)), .VmInit => .Some((0x50, true))
+        .VmBind => .Some((0x51, true)), .Exec => .Some((0x52, true)), .GemNew => .Some((0x80, true)), .CpuPrep => .Some((0x82, false))
+        .BindOp | .ExecPush => .None
+    }
+}
+
+/// What goes into ioctl(2) as the request: direction, size, 'd' for DRM, command.
+pub fn Shape.request(s: Shape) -> Option<u32> {
+    let .Some((number, back)) = s.command() else { return .None }
+    .Some((if back { 3u32 } else { 1 }) << 30 | s.bytes().to_u32() << 16 | 0x64 << 8 | number)
+}
+
+pub const PARAM_VENDOR: u64 = 3
+pub const PARAM_DEVICE: u64 = 4
+pub const PARAM_VRAM: u64 = 8
+pub const PARAM_CHIPSET: u64 = 11
+pub const PARAM_UNITS: u64 = 13
+pub const PARAM_APERTURE: u64 = 18
+pub const PARAM_VRAM_USED: u64 = 19
+pub const ENGINE_GR: u32 = 0x1
+pub const DOMAIN_VRAM: u32 = 0x2
+pub const DOMAIN_GART: u32 = 0x4
+pub const DOMAIN_MAPPABLE: u32 = 0x8
+pub const DOMAIN_COHERENT: u32 = 0x10
+pub const PREP_NOWAIT: u32 = 0x1
+pub const BIND_MAP: u32 = 0x0
+pub const BIND_UNMAP: u32 = 0x1
+
+/// The numbers above under their names in the header, for the comparison.
+pub fn constants() -> Vec<(str, u64)> {
+    [
+        ("NOUVEAU_GETPARAM_PCI_VENDOR", PARAM_VENDOR), ("NOUVEAU_GETPARAM_PCI_DEVICE", PARAM_DEVICE)
+        ("NOUVEAU_GETPARAM_CHIPSET_ID", PARAM_CHIPSET), ("NOUVEAU_GETPARAM_GRAPH_UNITS", PARAM_UNITS)
+        ("NOUVEAU_GETPARAM_FB_SIZE", PARAM_VRAM), ("NOUVEAU_GETPARAM_VRAM_BAR_SIZE", PARAM_APERTURE)
+        ("NOUVEAU_GETPARAM_VRAM_USED", PARAM_VRAM_USED)
+        ("NOUVEAU_FIFO_ENGINE_GR", ENGINE_GR.to_u64()), ("NOUVEAU_GEM_DOMAIN_VRAM", DOMAIN_VRAM.to_u64())
+        ("NOUVEAU_GEM_DOMAIN_GART", DOMAIN_GART.to_u64()), ("NOUVEAU_GEM_DOMAIN_MAPPABLE", DOMAIN_MAPPABLE.to_u64())
+        ("NOUVEAU_GEM_DOMAIN_COHERENT", DOMAIN_COHERENT.to_u64()), ("NOUVEAU_GEM_CPU_PREP_NOWAIT", PREP_NOWAIT.to_u64())
+        ("DRM_NOUVEAU_VM_BIND_OP_MAP", BIND_MAP.to_u64()), ("DRM_NOUVEAU_VM_BIND_OP_UNMAP", BIND_UNMAP.to_u64())
+    ]
+}
+
+/// The bytes of one structure. All that nobody sets is 0, padding too.
+pub struct Record {
+    pub shape: Shape
+    pub bytes: Vec<u8>
+}
+
+pub fn Record.new(shape: Shape) -> Record { Record { shape, bytes: [0 for _ in 0..shape.bytes()] } }
+
+/// None if the length is not the structure's.
+pub fn Record.from_bytes(shape: Shape, bytes: [u8]) -> Option<Record> {
+    if bytes.len() == shape.bytes() { .Some(Record { shape, bytes: bytes.to_vec() }) } else { .None }
+}
+
+/// A name that the structure does not have, or a value too large for its field, is a mistake in this package.
+pub fn Record.set(mut r: Record, name: str, value: u64) {
+    let (at, bytes) = r.place(name)
+    assert bytes == 8 || bytes == 4 && value <= std.u32.MAX.to_u64()
+    for i in 0..bytes { r.bytes[at + i] = (value >> (8 * i)).to_u8() }
+}
+
+pub fn Record.get(r: Record, name: str) -> u64 {
+    let (at, bytes) = r.place(name)
+    if bytes == 8 { std.bytes.load_u64_le(r.bytes, at) } else { std.bytes.load_u32_le(r.bytes, at).to_u64() }
+}
+
+/// First byte and length of a field.
+pub fn Record.place(r: Record, name: str) -> (u64, u64) {
+    for x in r.shape.fields() { if x.name == name { return (x.at, x.bytes) } }
+    assert false
+    (0, 0)
+}
+
+/// Both in the order of the header: the size of each structure and its request, then its fields. Then the constants.
+pub fn layout() -> str {
+    let out = std.bytes.Bytes.new()
+    for s in SHAPES {
+        out.push_str("${s.name()} ${s.bytes()}")
+        if s.request() is .Some(n) {
+            out.push_str(" 0x")
+            out.push_hex(n.to_u64(), 8, .Lower)
+        }
+        out.push_byte('\n')
+        for x in s.fields() { out.push_str("${s.name()}.${x.name} ${x.at} ${x.bytes}\n") }
+    }
+    for (name, value) in constants() { out.push_str("$name $value\n") }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,626 @@
+namespace queue
+
+// A kernel made of what we read in nouveau's source, in this process. It gets the same bytes that ioctl(2) would get,
+// takes them apart by the table in abi.blood, and hands commands to the simulated card of submission/. No file, no device.
+//
+// It is as lenient as nouveau where that can hurt us:
+//   - A map over other mappings replaces what it covers, and splits what sticks out. An unmap takes any range.
+//   - GEM_CPU_PREP looks at one buffer, and only at work that was queued while the buffer was mapped. A killed channel has none.
+//   - EXEC without commands comes back before its fence has been written.
+//   - An error of the graphics engine goes to the log, and the channel carries on. `patched_fault_kill` is the other answer,
+//     that of the patch in nouveau-gk210/. An error of the copy engine goes to the log either way.
+// It is stricter where nouveau passes over nonsense that we never send: unknown flags, padding, more than one operation in a
+// VM_BIND, syncs, CPU_PREP that waits, a push whose length is no multiple of 4. And it knows nothing of page sizes.
+//
+// Time is a counter. Each tick a card does one thing, in the order that is worst for the reader: the front end first, then
+// the kernel, late writes last.
+
+@derive(Copy, Eq, Show)
+pub enum How {
+    /// Fails and has done nothing.
+    Refuse(u32)
+    /// Fails and has done it all the same.
+    Lie(u32)
+    /// Never comes back. Nothing happens.
+    Vanish
+    /// Never comes back, and has done it.
+    Mute
+    /// Never comes back, and does it so many ticks later. Only an ioctl can be late, anything else is as with `Mute`.
+    Delay(u64)
+    /// So many ticks before it does something, and as many before it comes back.
+    Slow(u64)
+    /// Comes back with success and has done nothing. nouveau does this if a mapping fails after it was queued.
+    Hollow
+}
+
+/// Something wrong with the call of this number. Every operation of the door counts, from 0.
+@derive(Copy)
+pub struct Fault {
+    pub at: u64
+    pub how: How
+}
+
+@derive(Copy)
+priv struct Object {
+    /// Which allocation of the simulated memory it is. A new object of the same size gets the oldest free one, with all
+    /// that is still in it.
+    backing: u64
+    bytes: u64
+    place: submission.Place
+    free: bool
+}
+
+@derive(Copy)
+priv struct Mapping {
+    at: u64
+    bytes: u64
+    object: u64
+    /// Where in the object it starts.
+    from: u64
+}
+
+@derive(Copy)
+priv struct Channel {
+    number: u64
+    killed: bool
+    /// When the kernel will have got round to ending it.
+    doomed: Option<u64>
+    engine: u64
+}
+
+priv struct File {
+    open: bool
+    owner: submission.Owner
+    /// None before VM_INIT. `closed` if a buffer or channel came first.
+    space: Option<(u64, u64)>
+    closed: bool
+    /// Handle minus one to object.
+    handles: Vec<Option<u64>>
+    mappings: Vec<Mapping>
+    channels: Vec<Channel>
+}
+
+priv struct Job {
+    file: u64
+    channel: u64
+    at: u64
+    /// 0 for the kernel's own fence alone.
+    words: u64
+    /// All that was mapped when it was queued. Its fence is on these buffers.
+    objects: Vec<u64>
+    started: Option<u64>
+    done: bool
+}
+
+priv struct Later {
+    due: u64
+    file: u64
+    packet: Packet
+}
+
+pub struct Mock {
+    pub card: submission.Card
+    pub facts: Facts
+    /// A tick of the card for so many of ours.
+    pub pace: u64
+    pub faults: Vec<Fault>
+    /// An error of the graphics engine ends its channel, as with our patch. Stock nouveau lets it go on.
+    pub patched_fault_kill: bool
+    /// So many ticks after the error, if the interrupt is handled late. The patch does it before the engine may go on.
+    pub kill_lag: u64
+    /// The buffer of this number, from 0, gets so many bytes more than it needs.
+    pub grow: Option<(u64, u64)>
+    /// Memory of the card, and what other programs have of it.
+    pub video: VideoMemory
+    /// How large a buffer there may be for the CPU to reach it. If there is none, the kernel does not even know the question.
+    pub aperture: Option<u64>
+    /// Times that more of it was asked for than there was. nouveau moves other buffers out then. Must stay empty.
+    pub evicted: Vec<str>
+    /// Operations so far, and what they were.
+    pub calls: Vec<str>
+    /// What the kernel would have written to its log. No program sees it.
+    pub log: Vec<str>
+    /// Times that memory was taken from under a running job. Must stay empty.
+    pub hazards: Vec<str>
+    /// Times that a VM_BIND ran beside an EXEC without commands. No memory of ours is in danger, but nothing orders the two.
+    pub races: Vec<str>
+    priv now: u64
+    priv known: Vec<submission.Known>
+    priv memory: submission.Memory
+    priv made: u64
+    priv objects: Vec<Object>
+    priv files: Vec<File>
+    priv engines: Vec<submission.Engine>
+    priv jobs: Vec<Job>
+    priv later: Vec<Later>
+}
+
+@derive(Copy)
+priv struct Errno { number: u32 }
+
+/// Ten seconds (nouveau_sched.c:15).
+pub const JOB_LIMIT: u64 = 400
+
+const ENOENT: u32 = 2
+const EIO: u32 = 5
+const EBADF: u32 = 9
+const EFAULT: u32 = 14
+const EINVAL: u32 = 22
+const ENOTTY: u32 = 25
+const ENOSYS: u32 = 38
+/// Where the arrays of a caller lie. Any address will do.
+const USER: u64 = 0x7f3a5c001010
+const WINDOW: u64 = 0x100000000
+const LARGE_PAGE: u64 = 0x20000
+
+pub fn Mock.new(card: submission.Card) -> Mock {
+    Mock {
+        card, facts: Facts { vendor: 0x10de, device: 0x102d, chipset: 0xf2, units: 13 }, pace: 1, faults: [], patched_fault_kill: false, kill_lag: 0
+        grow: .None, video: VideoMemory { all: 12 << 30, used: 0 }, aperture: .Some(16 << 30), evicted: []
+        calls: [], log: [], hazards: [], races: [], now: 0, known: submission.kernels(), memory: submission.Memory.new(), made: 0
+        objects: [], files: [], engines: [], jobs: [], later: []
+    }
+}
+
+/// What is wrong with this operation, if anything. Counts it.
+priv fn Mock.fault(mut m: Mock, what: str) -> Option<How> {
+    let i = m.calls.len()
+    m.calls.push(what.clone())
+    for f in m.faults { if f.at == i { return .Some(f.how) } }
+    .None
+}
+
+priv fn Mock.slow(mut m: Mock, how: Option<How>) {
+    if how is .Some(.Slow(ticks)) { for _ in 0..ticks { m.tick() } }
+}
+
+pub fn Mock.tick(mut m: Mock) {
+    m.now += 1
+    loop (i: u64 = 0) {
+        if i >= m.later.len() { break }
+        if m.later[i].due > m.now { continue(i + 1) }
+        let one = m.later.remove(i) catch { NotFound => break }
+        // Nobody hears of an error any more.
+        let _ = (try m.answer(one.file, one.packet)).is_ok()
+        continue(i)
+    }
+    if m.now % m.pace != 0 { return }
+    m.schedule()
+    for e in mut m.engines {
+        if e.advance(mut m.memory, m.card, m.known) || e.compute(m.memory, m.card) { continue }
+        let _ = e.settle(mut m.memory)
+    }
+    m.schedule()
+}
+
+/// Ends what is over, gives up what takes too long, starts what is next.
+priv fn Mock.schedule(mut m: Mock) {
+    for f in 0..m.files.len() {
+        for c in 0..m.files[f].channels.len() {
+            if m.files[f].channels[c].doomed is .Some(when) && when <= m.now && !m.files[f].channels[c].killed { m.kill(f, c, "error of the graphics engine") }
+        }
+    }
+    for i in 0..m.jobs.len() {
+        if m.jobs[i].done { continue }
+        let first = true
+        for j in 0..i { if m.jobs[j].file == m.jobs[i].file && m.jobs[j].channel == m.jobs[i].channel && !m.jobs[j].done { first = false } }
+        if !first { continue }
+        let file = m.jobs[i].file
+        let .Some(place) = m.channel_of(file, m.jobs[i].channel) else {
+            m.jobs[i].done = true
+            continue
+        }
+        // Model stock nouveau's immediate error signal. The patched driver can keep a killed channel busy
+        // through preemption and recovery. The extracted-kernel retirement tests exercise that delay.
+        if m.files[file].channels[place].killed {
+            m.jobs[i].done = true
+            continue
+        }
+        let engine = m.files[file].channels[place].engine
+        let .Some(since) = m.jobs[i].started else {
+            m.jobs[i].started = .Some(m.now)
+            if m.jobs[i].words > 0 {
+                m.engines[engine].ring(submission.Doorbell { owner: m.files[file].owner, at: m.jobs[i].at, words: m.jobs[i].words })
+            }
+            continue
+        }
+        if m.jobs[i].words == 0 {
+            // Its fence takes a moment like any other work.
+            if m.now > since { m.jobs[i].done = true }
+            continue
+        }
+        let front = m.engines[engine].front
+        let fault = m.engines[engine].fault
+        // A page fault, by the front end or by the shader. The channel is off the card at once.
+        if front is .Hung(.NotMapped(_)) || fault is .Some(.NotMapped(_)) {
+            m.kill(file, place, "fault")
+            m.jobs[i].done = true
+        } else if fault is .Some(why) {
+            m.engines[engine].fault = .None
+            m.log.push("gr: MP trap: $why")
+            m.doom(file, place)
+        } else if front is .Hung(.Copy(_)) && m.engines[engine].unstall() {
+            m.log.push("ce: $front")
+        } else if front is .Hung(why) && m.engines[engine].unstall() {
+            m.log.push("gr: $why")
+            m.doom(file, place)
+        } else if front is .Hung(.Command(_) | .Unset(_)) {
+            // The channel's own commands. The part of the card that reads them reports it, and nouveau ends the channel.
+            m.kill(file, place, "PBDMA: $front")
+            m.jobs[i].done = true
+        } else if front is .Idle && m.engines[engine].work.is_none() {
+            m.jobs[i].done = true
+        } else if m.now - since > JOB_LIMIT {
+            m.kill(file, place, "job timeout: $front")
+            m.jobs[i].done = true
+        }
+    }
+}
+
+/// After an error of the graphics engine. Stock nouveau leaves it at the line in the log.
+priv fn Mock.doom(mut m: Mock, file: u64, place: u64) {
+    if !m.patched_fault_kill || m.files[file].channels[place].doomed.is_some() { return }
+    m.files[file].channels[place].doomed = .Some(m.now + m.kill_lag)
+    if m.kill_lag == 0 { m.kill(file, place, "error of the graphics engine") }
+}
+
+priv fn Mock.kill(mut m: Mock, file: u64, place: u64, why: str) {
+    m.log.push("channel killed: $why")
+    m.files[file].channels[place].killed = true
+    m.stop(m.files[file].channels[place].engine)
+}
+
+/// Off the card. What the kernel had finished may still arrive.
+priv fn Mock.stop(mut m: Mock, engine: u64) {
+    m.engines[engine].front = .Idle
+    while m.engines[engine].settle(mut m.memory) {}
+    m.engines[engine] = submission.Engine.new(submission.Owner { die: 9, context: 9, generation: 9 })
+}
+
+priv fn Mock.channel_of(m: Mock, file: u64, number: u64) -> Option<u64> {
+    for i in 0..m.files[file].channels.len() { if m.files[file].channels[i].number == number { return .Some(i) } }
+    .None
+}
+
+pub fn Mock.busy(m: Mock, file: u64) -> bool {
+    for j in m.jobs { if j.file == file && !j.done { return true } }
+    false
+}
+
+/// Whether a job is under way, with commands or without.
+priv fn Mock.running(m: Mock, file: u64, bare: bool) -> bool {
+    for j in m.jobs { if j.file == file && !j.done && (j.words == 0) == bare { return true } }
+    false
+}
+
+priv fn Mock.object(m: Mock, file: u64, handle: u64) -> u64 fails { Errno } {
+    if handle == 0 || handle > m.files[file].handles.len() { fail Errno { number: ENOENT } }
+    let .Some(object) = m.files[file].handles[handle - 1] else { fail Errno { number: ENOENT } }
+    object
+}
+
+/// An object lives as long as a handle, a mapping or the fence of a job leads to it.
+priv fn Mock.sweep(mut m: Mock) {
+    for i in 0..m.objects.len() {
+        let used = false
+        for f in m.files {
+            for h in f.handles { if h == .Some(i) { used = true } }
+            for x in f.mappings { if x.object == i { used = true } }
+        }
+        for j in m.jobs { if !j.done && j.objects.contains(i) { used = true } }
+        if !used { m.objects[i].free = true }
+    }
+}
+
+/// Bytes of the card's memory that somebody has. A test can make one buffer as large as a number gets.
+priv fn Mock.on_card(m: Mock) -> u64 {
+    let sum = m.video.used
+    for o in m.objects { if !o.free && !(o.place is .System) { sum = if o.bytes > std.u64.MAX - sum { std.u64.MAX } else { sum + o.bytes } } }
+    sum
+}
+
+priv fn Mock.block(m: Mock, x: Mapping) -> submission.Block {
+    let o = m.objects[x.object]
+    submission.Block { at: x.at, bytes: x.bytes, backing: o.backing, place: o.place }
+}
+
+/// One ioctl by its bytes, as the kernel gets it. `user` is what it finds at `USER`.
+priv fn Mock.answer(mut m: Mock, file: u64, p: Packet) -> Vec<u8> fails { Errno } {
+    if file >= m.files.len() || !m.files[file].open { fail Errno { number: EBADF } }
+    let shape: Option<Shape> = .None
+    for s in SHAPES { if s.request() == .Some(p.request) { shape = .Some(s) } }
+    let .Some(s) = shape else { fail Errno { number: ENOTTY } }
+    let .Some(r) = Record.from_bytes(s, p.record.bytes) else { fail Errno { number: EFAULT } }
+    for a in p.arrays { r.set(a.pointer, USER + a.from) }
+    match s {
+        .GetParam => r.set("value", match r.get("param") {
+            PARAM_VENDOR => m.facts.vendor, PARAM_DEVICE => m.facts.device, PARAM_CHIPSET => m.facts.chipset
+            // Five clusters and, far above, six render units.
+            PARAM_UNITS => 6 << 32 | m.facts.units << 8 | 5
+            PARAM_VRAM => m.video.all, PARAM_VRAM_USED => m.on_card(), PARAM_APERTURE => m.aperture ?? fail Errno { number: EINVAL }
+            _ => fail Errno { number: EINVAL },
+        })
+        .VmInit => {
+            if m.files[file].closed || m.files[file].space.is_some() { fail Errno { number: ENOSYS } }
+            let at = r.get("kernel_managed_addr")
+            let bytes = r.get("kernel_managed_size")
+            // nouveau notices a size of 0 only when the channel finds no room for its own memory. Our mistake either way.
+            if at > 1 << 40 || bytes > (1 << 40) - at || bytes == 0 { fail Errno { number: EINVAL } }
+            m.files[file].space = .Some((at, at + bytes))
+        }
+        .ChannelAlloc => {
+            if m.files[file].space.is_none() { m.files[file].closed = true }
+            if r.get("fb_ctxdma_handle") != 0xffffffff || r.get("tt_ctxdma_handle") != ENGINE_GR.to_u64() || r.get("nr_subchan") != 0 { fail Errno { number: ENOSYS } }
+            // Numbers are the card's, not the file's.
+            let number = 2 + m.engines.len()
+            // The class is unknown to a channel that never got an object of it.
+            let engine = submission.Engine.new(m.files[file].owner)
+            engine.bound = false
+            m.engines.push(move engine)
+            m.files[file].channels.push(Channel { number, killed: false, doomed: .None, engine: m.engines.len() - 1 })
+            r.set("fb_ctxdma_handle", 0)
+            r.set("tt_ctxdma_handle", 0)
+            r.set("channel", number)
+            r.set("pushbuf_domains", (DOMAIN_VRAM | DOMAIN_GART).to_u64())
+        }
+        .GrobjAlloc => {
+            let .Some(i) = m.channel_of(file, r.get("channel")) else { fail Errno { number: ENOENT } }
+            let engine = m.files[file].channels[i].engine
+            if r.get("handle") == 0xffffffff { fail Errno { number: EINVAL } }
+            match r.get("class") {
+                0xa1c0 => m.engines[engine].bound = true
+                0xa0b5 => m.engines[engine].copier = true
+                _ => fail Errno { number: EINVAL }
+            }
+        }
+        .ChannelFree => {
+            let .Some(i) = m.channel_of(file, r.get("channel")) else { fail Errno { number: ENOENT } }
+            // It waits for the channel, but not for ever.
+            for _ in 0..JOB_LIMIT { if m.busy(file) { m.tick() } }
+            m.stop(m.files[file].channels[i].engine)
+            let _ = m.files[file].channels.remove(i) catch { _ => fail Errno { number: EIO } }
+            m.schedule()
+        }
+        .GemNew => m.create(file, mut r)?
+        .GemClose => {
+            let handle = r.get("handle")
+            let _ = m.object(file, handle)?
+            if r.get("pad") != 0 { fail Errno { number: EINVAL } }
+            m.files[file].handles[handle - 1] = .None
+            m.sweep()
+        }
+        .CpuPrep => {
+            let object = m.object(file, r.get("handle"))?
+            if r.get("flags") != PREP_NOWAIT.to_u64() { fail Errno { number: EINVAL } }
+            for j in m.jobs { if !j.done && j.objects.contains(object) { fail Errno { number: EBUSY } } }
+        }
+        .VmBind => {
+            if m.files[file].space.is_none() { fail Errno { number: ENOSYS } }
+            if r.get("flags") | r.get("wait_count") | r.get("sig_count") | r.get("wait_ptr") | r.get("sig_ptr") != 0 { fail Errno { number: EINVAL } }
+            // nouveau copies all of them before it does any. We never send more than one.
+            let ops = [reached(p.bytes, r.get("op_ptr"), .BindOp, i)? for i in 0..r.get("op_count")]
+            if ops.len() != 1 { fail Errno { number: EINVAL } }
+            m.bind(file, ops[0])?
+        }
+        .Exec => {
+            if m.files[file].space.is_none() { fail Errno { number: ENOSYS } }
+            if r.get("wait_count") | r.get("sig_count") | r.get("wait_ptr") | r.get("sig_ptr") != 0 { fail Errno { number: EINVAL } }
+            let .Some(i) = m.channel_of(file, r.get("channel")) else { fail Errno { number: ENOENT } }
+            if m.files[file].channels[i].killed { fail Errno { number: ENODEV } }
+            if r.get("push_count") > 1 { fail Errno { number: EINVAL } }
+            let at: u64 = 0
+            let bytes: u64 = 0
+            if r.get("push_count") == 1 {
+                let one = reached(p.bytes, r.get("push_ptr"), .ExecPush, 0)?
+                at = one.get("va")
+                bytes = one.get("va_len")
+                if one.get("flags") != 0 || bytes == 0 || bytes > 0x7fffff || bytes % 4 != 0 || at % 4 != 0 { fail Errno { number: EINVAL } }
+            }
+            m.jobs.push(Job {
+                file, channel: r.get("channel"), at, words: bytes / 4, objects: [x.object for x in m.files[file].mappings], started: .None, done: false
+            })
+            m.schedule()
+        }
+        .BindOp | .ExecPush => fail Errno { number: ENOTTY }
+    }
+    r.bytes
+}
+
+/// What a pointer of the caller leads to, if it is the caller's.
+priv fn reached(user: [u8], pointer: u64, shape: Shape, i: u64) -> Record fails { Errno } {
+    let bytes = shape.bytes()
+    if pointer < USER || i > user.len() / bytes || pointer - USER + (i + 1) * bytes > user.len() { fail Errno { number: EFAULT } }
+    let from = pointer - USER + i * bytes
+    let .Some(r) = Record.from_bytes(shape, user[from..from + bytes]) else { fail Errno { number: EFAULT } }
+    r
+}
+
+priv fn Mock.create(mut m: Mock, file: u64, mut r: Record) fails { Errno } {
+    if m.files[file].space.is_none() { m.files[file].closed = true }
+    let bytes = r.get("info.size")
+    let domain = r.get("info.domain").to_u32()
+    // On a Kepler nouveau lets the CPU reach all of these. Here only what was asked for as such.
+    let kind: submission.Place = if domain == DOMAIN_VRAM { .Video } else if domain == DOMAIN_VRAM | DOMAIN_MAPPABLE { .Visible } else { .System }
+    let video = !(kind is .System)
+    if bytes == 0 || !video && domain != DOMAIN_GART | DOMAIN_MAPPABLE | DOMAIN_COHERENT { fail Errno { number: EINVAL } }
+    if r.get("info.tile_mode") | r.get("info.tile_flags") | r.get("channel_hint") | r.get("align") != 0 { fail Errno { number: EINVAL } }
+    // Memory on the card comes in large pages, unless it is less than one.
+    let step: u64 = if video && bytes >= LARGE_PAGE { LARGE_PAGE } else { PAGE }
+    let real = (bytes + step - 1) / step * step
+    if m.grow is .Some((which, more)) && which == m.made { real += more }
+    m.made += 1
+    m.sweep()
+    if video {
+        let taken = m.on_card()
+        if taken > m.video.all || real > m.video.all - taken { m.evicted.push("$real bytes beside $taken of ${m.video.all}") }
+    }
+    let place = m.objects.len()
+    for i in 0..m.objects.len() { if m.objects[i].free && m.objects[i].bytes == real && m.objects[i].place == kind && place == m.objects.len() { place = i } }
+    if place == m.objects.len() {
+        m.objects.push(Object { backing: 1000 + place, bytes: real, place: kind, free: false })
+        m.memory.back(submission.Block { at: 0, bytes: real, backing: 1000 + place, place: kind })
+    }
+    m.objects[place].free = false
+    // The lowest free number, as in the kernel.
+    let handle = m.files[file].handles.len()
+    for i in 0..m.files[file].handles.len() { if m.files[file].handles[i].is_none() && handle == m.files[file].handles.len() { handle = i } }
+    if handle == m.files[file].handles.len() { m.files[file].handles.push(.None) }
+    m.files[file].handles[handle] = .Some(place)
+    r.set("info.handle", handle + 1)
+    r.set("info.domain", (if video { DOMAIN_VRAM } else { DOMAIN_GART }).to_u64())
+    r.set("info.size", real)
+    r.set("info.map_handle", WINDOW * (1 + place))
+}
+
+priv fn Mock.bind(mut m: Mock, file: u64, op: Record) fails { Errno } {
+    let .Some((from, to)) = m.files[file].space else { fail Errno { number: ENOSYS } }
+    let at = op.get("addr")
+    let bytes = op.get("range")
+    let start = op.get("bo_offset")
+    if op.get("flags") | op.get("pad") != 0 || at % PAGE != 0 || bytes % PAGE != 0 || start % PAGE != 0 || bytes == 0 { fail Errno { number: EINVAL } }
+    if at >= 1 << 40 || bytes > (1 << 40) - at || at < to && from < at + bytes { fail Errno { number: EINVAL } }
+    let added: Option<Mapping> = .None
+    if op.get("op") == BIND_MAP.to_u64() {
+        let object = m.object(file, op.get("handle"))?
+        if start > m.objects[object].bytes || bytes > m.objects[object].bytes - start { fail Errno { number: EINVAL } }
+        added = .Some(Mapping { at, bytes, object, from: start })
+    } else if op.get("op") != BIND_UNMAP.to_u64() { fail Errno { number: EINVAL } }
+
+    if m.running(file, true) { m.races.push("VM_BIND at $at") }
+    let left: Vec<Mapping> = []
+    let changed = added.is_none()
+    for x in m.files[file].mappings.clone() {
+        if x.at + x.bytes <= at || at + bytes <= x.at {
+            left.push(x)
+            continue
+        }
+        changed = true
+        m.memory.unmap(m.files[file].owner, m.block(x))
+        if x.at < at { left.push(Mapping { bytes: at - x.at, ..x }) }
+        if x.at + x.bytes > at + bytes {
+            let cut = at + bytes - x.at
+            left.push(Mapping { at: at + bytes, bytes: x.bytes - cut, from: x.from + cut, ..x })
+        }
+        for y in left { if y.object == x.object && y.at >= x.at && y.at < x.at + x.bytes { m.reach(file, y) } }
+    }
+    if changed && m.running(file, false) { m.hazards.push("mapping at $at taken away") }
+    if added is .Some(x) {
+        left.push(x)
+        m.reach(file, x)
+    }
+    m.files[file].mappings = left
+    m.sweep()
+}
+
+/// The card can get there. nouveau maps everything for writing.
+priv fn Mock.reach(mut m: Mock, file: u64, x: Mapping) { m.memory.map_part(m.files[file].owner, m.block(x), x.from, true) }
+
+priv fn Mock.seen(m: Mock, file: u64, window: u64, from: u64, bytes: u64) -> u64 fails { Trouble } {
+    if file >= m.files.len() || !m.files[file].open || window % WINDOW != 0 || window == 0 { fail .Refused(EINVAL) }
+    let place = window / WINDOW - 1
+    if place >= m.objects.len() || !m.files[file].handles.contains(.Some(place)) { fail .Refused(EINVAL) }
+    let o = m.objects[place]
+    // All of a buffer on the card, or the fault behind the copy finds no page.
+    if o.place is .Video || o.place is .Visible && o.bytes > (m.aperture ?? 0) { fail .Refused(EFAULT) }
+    if from > o.bytes || bytes > o.bytes - from { fail .Refused(EFAULT) }
+    place
+}
+
+/// A fault that keeps the call from doing anything.
+priv fn before(how: Option<How>) fails { Trouble } {
+    match how { .Some(.Refuse(errno)) => fail .Refused(errno), .Some(.Vanish) => fail .Silent, _ => {} }
+}
+
+/// A fault in how the call comes back.
+priv fn after(how: Option<How>) fails { Trouble } {
+    match how { .Some(.Lie(errno)) => fail .Refused(errno), .Some(.Mute | .Delay(_)) => fail .Silent, _ => {} }
+}
+
+pub fn Mock.open_file(mut m: Mock) -> u64 fails { Trouble } {
+    let how = m.fault("open")
+    before(how)?
+    // A number that belongs to no file.
+    if how is .Some(.Hollow) { return std.u32.MAX.to_u64() }
+    let number = m.files.len()
+    m.files.push(File {
+        open: true, owner: submission.Owner { die: 0, context: 1000 + number, generation: 1 }, space: .None, closed: false
+        handles: [], mappings: [], channels: []
+    })
+    after(how)?
+    number
+}
+
+pub fn Mock.ioctl(mut m: Mock, file: u64, p: Packet) -> Answer {
+    let how = m.fault(p.record.shape.name())
+    match how {
+        .Some(.Refuse(errno)) => return .Refused(errno)
+        .Some(.Vanish) => return .Silent
+        .Some(.Hollow) => return .Done(p.record.bytes.clone())
+        .Some(.Delay(ticks)) => {
+            m.later.push(Later { due: m.now + ticks, file, packet: p.clone() })
+            return .Silent
+        }
+        _ => {}
+    }
+    m.slow(how)
+    let got = try m.answer(file, p)
+    m.slow(how)
+    match how {
+        .Some(.Lie(errno)) => return .Refused(errno)
+        .Some(.Mute) => return .Silent
+        _ => {}
+    }
+    match move got { .Ok(bytes) => .Done(bytes), .Err(e) => .Refused(e.number) }
+}
+
+pub fn Mock.store(mut m: Mock, file: u64, window: u64, from: u64, bytes: [u8]) fails { Trouble } {
+    let how = m.fault("store")
+    before(how)?
+    m.slow(how)
+    let place = m.seen(file, window, from, bytes.len())?
+    if !(how is .Some(.Hollow)) { m.memory.write(m.objects[place].backing, from, bytes) }
+    m.slow(how)
+    after(how)?
+}
+
+pub fn Mock.load(mut m: Mock, file: u64, window: u64, from: u64, bytes: u64) -> Vec<u8> fails { Trouble } {
+    let how = m.fault("load")
+    before(how)?
+    m.slow(how)
+    let place = m.seen(file, window, from, bytes)?
+    // Bytes of nobody, as if the window led elsewhere.
+    if how is .Some(.Hollow) { return [0xee for _ in 0..bytes] }
+    let all = m.memory.read(submission.Block { at: 0, bytes: m.objects[place].bytes, backing: m.objects[place].backing, place: .System }, from + bytes)
+    let got = all.view_of()[from..from + bytes].to_vec()
+    m.slow(how)
+    after(how)?
+    got
+}
+
+pub fn Mock.close_file(mut m: Mock, file: u64) fails { Trouble } {
+    let how = m.fault("close")
+    before(how)?
+    if file >= m.files.len() || !m.files[file].open { fail .Refused(EBADF) }
+    if how is .Some(.Hollow) { return }
+    for c in m.files[file].channels.clone() { m.stop(c.engine) }
+    m.files[file].channels = []
+    m.schedule()
+    for x in m.files[file].mappings.clone() { m.memory.unmap(m.files[file].owner, m.block(x)) }
+    m.files[file].mappings = []
+    m.files[file].handles = []
+    m.files[file].open = false
+    m.sweep()
+    after(how)?
+}
+
+/// The mock as a kernel. Whoever has the mutex can look into it and change it between two calls.
+pub layer Kernel.Pretended(at: view std.sync.Mutex<Mock>): Kernel {
+    fn open_file(_die: u64) -> u64 fails { Trouble } { unwrap(at.with { mut m => try m.open_file() })? }
+    fn ioctl(file: u64, p: Packet) -> Answer { at.with { mut m => m.ioctl(file, p) } }
+    fn store(file: u64, window: u64, from: u64, bytes: [u8]) fails { Trouble } { unwrap(at.with { mut m => try m.store(file, window, from, bytes) })? }
+    fn load(file: u64, window: u64, from: u64, bytes: u64) -> Vec<u8> fails { Trouble } { unwrap(at.with { mut m => try m.load(file, window, from, bytes) })? }
+    fn close_file(file: u64) fails { Trouble } { unwrap(at.with { mut m => try m.close_file(file) })? }
+    fn sleep() { at.with { mut m => m.tick() } }
+}
+
+priv fn unwrap<T>(move r: Result<T, Trouble>) -> T fails { Trouble } { match move r { .Ok(x) => x, .Err(e) => fail e } }

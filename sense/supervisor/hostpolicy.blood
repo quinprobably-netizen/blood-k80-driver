@@ -1,0 +1,173 @@
+/// Follow the same policy as fitq-pace-v2/sensors.py through the status socket
+/// used by hostpolicyctl. After the first answer, one task owns the socket and
+/// refreshes policy even while the sampler is blocked in NVML.
+namespace supervisor
+
+pub shareable extern service HostPolicy {
+    fn begin() -> i32 = "k80_hostpolicy_begin"
+    fn write(fd: i32, mut sent: u32) -> i32 = "k80_hostpolicy_write"
+    fn read(fd: i32, mut buf: [u8], mut used: u32) -> i32 = "k80_hostpolicy_read"
+    fn close(fd: i32) = "k80_hostpolicy_close"
+}
+
+const QUERY_NS: u64 = 1_000_000_000
+const REFRESH_NS: u64 = 2_000_000_000
+const POLICY_TTL_NS: u64 = 4_000_000_000
+const HOSTPOLICY_RETRY: i32 = -2
+
+priv fn policy_ok(bytes: [u8]) -> bool fails { std.json.Bad } {
+    let input = std.json.Cursor.new(bytes)
+    input.skip_value()?
+    let reply = std.json.Cursor.new(bytes)
+    if !input.at_end() || !reply.field("ok")?.as_bool()? { return false }
+    let data = reply.field("data")?
+    let gpu = data.field("gpu")?
+    // GPU guard_stop is Option<String> in HostPolicy. Missing is not a clean null.
+    if gpu.field("guard_stop")?.kind()? != .Null { return false }
+    let limits: Vec<u64> = gpu.field("power_limits_w")?.decode()?
+    data.field("thermal")?.field("fan_rpm")?.as_u64()? >= 600
+        && gpu.field("policy_ok")?.as_bool()?
+        && gpu.field("monitored")?.as_bool()?
+        && gpu.field("cap_verified")?.as_bool()?
+        && gpu.field("cap_accepted")?.as_bool()?
+        && !gpu.field("thermal_cap_lowered")?.as_bool()?
+        && limits.len() == 2 && limits[0] == LIMITS[0].cap.to_u64() / 1000
+        && limits[1] == LIMITS[1].cap.to_u64() / 1000
+        && gpu.field("app_clock_mhz")?.as_u64()? == GRAPHICS_MHZ.to_u64()
+}
+
+struct Policy {
+    fd: i32
+    started: u64
+    checked: u64
+    sent: u32
+    written: bool
+    used: u32
+    buf: Vec<u8>
+}
+
+fn Policy.new() -> Policy {
+    Policy { fd: -1, started: 0, checked: 0, sent: 0, written: false, used: 0, buf: Vec.filled(262144, 0u8) }
+}
+
+fn Policy.close(mut p: Policy) needs { HostPolicy } {
+    if p.fd >= 0 {
+        HostPolicy.close(p.fd)
+        p.fd = -1
+    }
+}
+
+fn fresh(checked: u64, now: u64) -> bool {
+    checked > 0 && now >= checked && now - checked < POLICY_TTL_NS
+}
+
+fn within_query(started: u64, now: u64) -> bool {
+    started > 0 && now >= started && now - started < QUERY_NS
+}
+
+fn Policy.poll(mut p: Policy) -> bool needs { HostPolicy, nvml.Monotonic } fails { Breach } {
+    let now = nvml.monotonic_ns()
+    if now == 0 || (p.checked > 0 && !fresh(p.checked, now)) {
+        p.close()
+        p.started = 0
+        fail Breach { why: "stale HostPolicy policy" }
+    }
+    if p.started == 0 {
+        if p.checked > 0 && now - p.checked < REFRESH_NS { return true }
+        p.started = now
+        p.sent = 0
+        p.written = false
+        p.used = 0
+    }
+    if !within_query(p.started, now) {
+        p.close()
+        p.started = 0
+        fail Breach { why: "HostPolicy status timed out" }
+    }
+    if p.fd < 0 {
+        let fd = HostPolicy.begin()
+        if fd == HOSTPOLICY_RETRY { return p.checked > 0 }
+        if fd < 0 {
+            p.started = 0
+            fail Breach { why: "cannot request HostPolicy status" }
+        }
+        p.fd = fd
+    }
+    if !p.written {
+        let w = HostPolicy.write(p.fd, mut p.sent)
+        if w == 0 { return p.checked > 0 }
+        if w != 1 {
+            p.close()
+            p.started = 0
+            fail Breach { why: "cannot request HostPolicy status" }
+        }
+        p.written = true
+    }
+    let rc = HostPolicy.read(p.fd, mut p.buf, mut p.used)
+    if rc == 0 { return p.checked > 0 }
+    p.close()
+    if rc != 1 {
+        p.started = 0
+        fail Breach { why: "incomplete or oversized HostPolicy status" }
+    }
+    let ok = policy_ok(p.buf.view_of()[0..p.used.to_u64()]) catch {
+        std.json.Bad { .. } => {
+            p.started = 0
+            fail Breach { why: "malformed HostPolicy status" }
+        }
+    }
+    if !ok {
+        p.started = 0
+        fail Breach { why: "HostPolicy policy or fan" }
+    }
+    let finished = nvml.monotonic_ns()
+    if !within_query(p.started, finished) {
+        p.started = 0
+        fail Breach { why: "HostPolicy status timed out" }
+    }
+    p.started = 0
+    p.checked = finished
+    true
+}
+
+/// Only the last successful timestamp and the first failure cross threads.
+/// Neither socket I/O nor NVML runs under the lock.
+struct PolicyStatus {
+    checked: u64
+    failure: Option<Breach>
+    stop: bool
+}
+
+fn check_policy(status: std.sync.Mutex<PolicyStatus>) needs { nvml.Monotonic } fails { Breach } {
+    let (checked, failure) = status.with { mut s => (s.checked, s.failure.clone()) }
+    need(fresh(checked, nvml.monotonic_ns()), "stale HostPolicy policy")?
+    if failure is .Some(why) { fail why }
+}
+
+fn initial_policy() -> u64 needs { HostPolicy, nvml.Monotonic, std.sys.Clock } fails { Breach } {
+    let p = Policy.new()
+    defer p.close()
+    while !p.poll()? {
+        std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+    }
+    p.checked
+}
+
+fn refresh_policy(status: std.sync.Mutex<PolicyStatus>)
+needs { HostPolicy, nvml.Monotonic, std.sys.Clock } {
+    let p = Policy.new()
+    p.checked = status.with { mut s => s.checked }
+    defer p.close()
+    while !(status.with { mut s => s.stop }) {
+        let before = p.checked
+        let _ = p.poll() catch { why => {
+            status.with { mut s => s.failure = .Some(why.clone()) }
+            return
+        } }
+        if p.checked != before {
+            status.with { mut s => s.checked = p.checked }
+        }
+        // Keep shutdown bounded even when HostPolicy has not answered.
+        std.sys.Clock.sleep(std.time.Duration { ns: if p.started > 0 { 2_000_000 } else { 20_000_000 } })
+    }
+}

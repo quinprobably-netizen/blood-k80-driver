@@ -1,0 +1,10 @@
+Package {
+    name: "supervisor"
+    version: "0.1.0"
+    entry: "supervisor.main"
+    ffi: Ffi {
+        symbols: ["k80_sup_*"]
+        linux: Link { c_sources: ["shim.c"], c_flags: ["-std=gnu17", "-Wall", "-Wextra", "-Werror"] }
+    }
+    deps: [Dep { name: "hwmon", source: .Path { path: "../hwmon" } }]
+}

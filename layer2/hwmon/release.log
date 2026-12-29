@@ -1,0 +1,10 @@
+ok: 0 lint findings
+ok listed=0 picked=46 executed=46 passed=46 failed=0 skipped=0 refused=0
+hwmon: libc only, two, one or zero visible power readings, no lease authorization
+cli smoke + adverse fixture checks: ok
+evidence: both configs match limits, pace, supervisor and the Camp 2 record
+3000 samples replayed in 1.40 s
+command line: reports, exit codes, latch, kill, lock and unwritable latch: ok
+150 random traces, 8550 samples judged, 955 pace changes, same pace and same trip as the second implementation: no trip 79, clock_regressed 9, sample_gap 9, power_unsupported 8, board_power 7, die_power 7, ecc_rose 7, ecc_stale 6, ecc_regressed 6, cap_unsupported 4, cap_changed 4, overheated 3, sample_stale 1
+second build from another directory: identical
+PASSED

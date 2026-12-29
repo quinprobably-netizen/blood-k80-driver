@@ -1,0 +1,432 @@
+namespace queue
+
+// Dual-die K80 cross-die activation exchange over mapped coherent `System` BOs via `queue.Kernel`.
+//
+// No CUDA is used: both already-open `Session` handles allocate fresh coherent GART BOs through
+// `Nouveau.buffer`, bind never-reused GPU virtual addresses via `Nouveau.map`, verify both source
+// buffers before staging cross-die slices into peer staging BOs, scatter only the exchanged slice
+// per row into each destination BO (preserving untouched regions), verify every readback, and
+// tear down all BOs before returning. Any error or teardown fault quarantines both sessions.
+
+/// The six dual-die K80 exchange edges, with both attention owners represented explicitly.
+@derive(Copy, Eq, Show)
+pub enum Edge {
+    Router
+    Mixer
+    MixerExperts
+    AttentionZero
+    AttentionOne
+    Dense
+    Shared
+}
+
+priv const MAX_EXCHANGE_ROWS: u64 = 64
+priv const SCALAR_SLOT_BYTES: u64 = 32768
+priv const BATCH_SLOT_BYTES: u64 = 2097152
+priv const EXCHANGE_STEP: u64 = 0x20000
+
+/// Returns `(first_word, word_count, pitch_words)` for source `die` (`0` or `1`) and `rows` (`1..=64`),
+/// matching `k80.edge_layout`. Returns `(0, 0, 0)` when `die > 1` or `rows` is outside `1..=64`.
+///
+/// Associated on `Edge` so it does not collide with `queue.layout()` in `abi.blood`.
+pub fn Edge.layout(edge: Edge, die: u64, rows: u64) -> (u64, u64, u64) {
+    if die > 1 || rows == 0 || rows > MAX_EXCHANGE_ROWS { return (0, 0, 0) }
+    let left = die == 0
+    let pitch: u64 = if rows > 1 { 9216 } else { 7680 }
+    match edge {
+        .Router => (if left { 0 } else { 640 }, 640, 1280)
+        .Mixer => (if left { 0 } else { 4608 }, 3072, pitch)
+        .MixerExperts => (if left { 0 } else { 3840 }, 3840, pitch)
+        .AttentionZero => (if left { 0 } else { 3840 }, if left { 3840 } else { 768 }, pitch)
+        .AttentionOne => (if left { 3072 } else { 3840 }, if left { 768 } else { 3840 }, pitch)
+        .Dense => (if left { 0 } else { 6144 }, 3072, 9216)
+        .Shared => (if left { 0 } else { 4608 }, 4608, 9216)
+    }
+}
+
+@derive(Copy)
+priv struct StagedBo {
+    role: submission.Role
+    buffer: Buffer
+    at: u64
+    mapped: bool
+}
+
+priv struct ExchangePlan {
+    rows: u64
+    pitch_bytes: u64
+    total_bytes: u64
+    first0_bytes: u64
+    count0_bytes: u64
+    stage0_bytes: u64
+    first1_bytes: u64
+    count1_bytes: u64
+    stage1_bytes: u64
+}
+
+/// Exchanges one edge synchronously between two already-open dual-die sessions (`left` on die 0,
+/// `right` on die 1). `a` and `b` hold the full `rows * pitch * 4` little-endian bytes for die 0
+/// and die 1 respectively. Returns the full peer-updated `(left_out, right_out)` byte buffers with
+/// untouched regions preserved. Rejects non-finite exchanged words and quarantines both sessions on
+/// any validation, transfer, readback, or teardown failure.
+pub fn exchange(
+    mut left: Session,
+    mut right: Session,
+    edge: Edge,
+    rows: u64,
+    a: [u8],
+    b: [u8]
+) -> (Vec<u8>, Vec<u8>) needs { Kernel } fails { Stopped } {
+    if left.over || right.over || left.silent || right.silent {
+        quarantine_pair(mut left, mut right, left.silent || right.silent)
+        fail .Over
+    }
+    let .Some(ld) = left.driver else {
+        quarantine_pair(mut left, mut right, false)
+        fail .Over
+    }
+    let .Some(rd) = right.driver else {
+        quarantine_pair(mut left, mut right, false)
+        fail .Over
+    }
+    let .Some(lo) = left.owner else {
+        quarantine_pair(mut left, mut right, false)
+        fail .Over
+    }
+    let .Some(ro) = right.owner else {
+        quarantine_pair(mut left, mut right, false)
+        fail .Over
+    }
+    if lo.die != 0 || ro.die != 1 || ld.file == rd.file {
+        quarantine_pair(mut left, mut right, false)
+        fail .Host(.WrongSource)
+    }
+
+    let plan = plan_exchange(edge, rows, a.len(), b.len()) catch {
+        why => {
+            quarantine_pair(mut left, mut right, false)
+            fail why
+        }
+    }
+
+    // Reject non-finite outgoing words on either die before allocating any BOs.
+    if !finite_slices(a, plan.rows, plan.pitch_bytes, plan.first0_bytes, plan.count0_bytes)
+        || !finite_slices(b, plan.rows, plan.pitch_bytes, plan.first1_bytes, plan.count1_bytes) {
+        quarantine_pair(mut left, mut right, false)
+        fail .Host(.Faulted)
+    }
+
+    let left_held: Vec<StagedBo> = []
+    let right_held: Vec<StagedBo> = []
+    match move (try exchange_body(mut left, mut right, ld, rd, lo, ro, plan, a, b, mut left_held, mut right_held)) {
+        .Ok(pair) => {
+            let e0 = release_side(mut left, mut right, ld, left_held)
+            let e1 = release_side(mut right, mut left, rd, right_held)
+            if e0 is .Some(why) {
+                quarantine_pair(mut left, mut right, left.silent || right.silent)
+                if e1 is .Some(.At(st, .Silent)) && !(why is .At(_, .Silent)) { fail .At(st, .Silent) }
+                fail why
+            }
+            if e1 is .Some(why) {
+                quarantine_pair(mut left, mut right, left.silent || right.silent)
+                fail why
+            }
+            pair
+        }
+        .Err(why) => {
+            let is_silent = left.silent || right.silent || (why is .At(_, .Silent))
+            quarantine_pair(mut left, mut right, is_silent)
+            let e0 = release_side(mut left, mut right, ld, left_held)
+            let e1 = release_side(mut right, mut left, rd, right_held)
+            if !(why is .At(_, .Silent)) {
+                if e0 is .Some(.At(st, .Silent)) { fail .At(st, .Silent) }
+                if e1 is .Some(.At(st, .Silent)) { fail .At(st, .Silent) }
+            }
+            fail why
+        }
+    }
+}
+
+priv fn plan_exchange(edge: Edge, rows: u64, a_len: u64, b_len: u64) -> ExchangePlan fails { Stopped } {
+    if rows == 0 || rows > MAX_EXCHANGE_ROWS { fail .Host(.Plan(.OutOfRange(.X))) }
+    let (first0, count0, pitch0) = edge.layout(0, rows)
+    let (first1, count1, pitch1) = edge.layout(1, rows)
+    if pitch0 == 0 || pitch0 != pitch1 || count0 == 0 || count1 == 0 {
+        fail .Host(.Plan(.OutOfRange(.X)))
+    }
+    if first0 > pitch0 || count0 > pitch0 - first0 || first1 > pitch1 || count1 > pitch1 - first1 {
+        fail .Host(.Plan(.OutOfRange(.X)))
+    }
+    // Outgoing slices of the two dies must never overlap on any row.
+    if !(first0 + count0 <= first1 || first1 + count1 <= first0) {
+        fail .Host(.Plan(.OutOfRange(.X)))
+    }
+    let pitch_bytes = pitch0 * 4
+    let total_bytes = rows * pitch_bytes
+    let first0_bytes = first0 * 4
+    let count0_bytes = count0 * 4
+    let stage0_bytes = rows * count0_bytes
+    let first1_bytes = first1 * 4
+    let count1_bytes = count1 * 4
+    let stage1_bytes = rows * count1_bytes
+    let slot_cap: u64 = if rows > 1 { BATCH_SLOT_BYTES } else { SCALAR_SLOT_BYTES }
+    if stage0_bytes > slot_cap || stage1_bytes > slot_cap || total_bytes == 0 || total_bytes > KERNEL_AT {
+        fail .Host(.Plan(.OutOfRange(.X)))
+    }
+    if a_len != total_bytes || b_len != total_bytes {
+        fail .Host(.Plan(.WrongLength(.X)))
+    }
+    ExchangePlan {
+        rows, pitch_bytes, total_bytes
+        first0_bytes, count0_bytes, stage0_bytes
+        first1_bytes, count1_bytes, stage1_bytes
+    }
+}
+
+priv fn exchange_body(
+    mut left: Session,
+    mut right: Session,
+    ld: Nouveau,
+    rd: Nouveau,
+    lo: submission.Owner,
+    ro: submission.Owner,
+    plan: ExchangePlan,
+    a: [u8],
+    b: [u8],
+    mut left_held: Vec<StagedBo>,
+    mut right_held: Vec<StagedBo>
+) -> (Vec<u8>, Vec<u8>) needs { Kernel } fails { Stopped } {
+    // 1. Allocate and map coherent System BOs for full arrays and cross-die staging on both dies.
+    let left_buf = alloc_mapped(mut left, ld, lo, .X, plan.total_bytes, mut left_held)?
+    let right_buf = alloc_mapped(mut right, rd, ro, .X, plan.total_bytes, mut right_held)?
+    let right_stage = alloc_mapped(mut right, rd, ro, .Out, plan.stage0_bytes, mut right_held)?
+    let left_stage = alloc_mapped(mut left, ld, lo, .Out, plan.stage1_bytes, mut left_held)?
+
+    // 2. Materialize both source arrays into their dies' BOs and verify exact readbacks before any copy.
+    write_bo(mut left, ld, left_buf, .X, 0, a)?
+    let left_src = read_bo(mut left, ld, left_buf, .X, 0, plan.total_bytes)?
+    if !bytes_eq(left_src.view_of(), a) { fail .Host(.NotWritten(.X)) }
+
+    write_bo(mut right, rd, right_buf, .X, 0, b)?
+    let right_src = read_bo(mut right, rd, right_buf, .X, 0, plan.total_bytes)?
+    if !bytes_eq(right_src.view_of(), b) { fail .Host(.NotWritten(.X)) }
+
+    // 3. Extract packed source slices only after both source BOs are ready and verified.
+    let from_left = pack_rows(left_src.view_of(), plan.rows, plan.pitch_bytes, plan.first0_bytes, plan.count0_bytes)
+    let from_right = pack_rows(right_src.view_of(), plan.rows, plan.pitch_bytes, plan.first1_bytes, plan.count1_bytes)
+    if !finite_words(from_left.view_of()) || !finite_words(from_right.view_of()) { fail .Host(.Faulted) }
+
+    // 4. Stage both peer payloads into the destination dies' coherent staging BOs and verify readbacks.
+    write_bo(mut right, rd, right_stage, .Out, 0, from_left.view_of())?
+    let right_staged = read_bo(mut right, rd, right_stage, .Out, 0, plan.stage0_bytes)?
+    if !bytes_eq(right_staged.view_of(), from_left.view_of()) { fail .Host(.NotWritten(.Out)) }
+    if !finite_words(right_staged.view_of()) { fail .Host(.Faulted) }
+
+    write_bo(mut left, ld, left_stage, .Out, 0, from_right.view_of())?
+    let left_staged = read_bo(mut left, ld, left_stage, .Out, 0, plan.stage1_bytes)?
+    if !bytes_eq(left_staged.view_of(), from_right.view_of()) { fail .Host(.NotWritten(.Out)) }
+    if !finite_words(left_staged.view_of()) { fail .Host(.Faulted) }
+
+    // 5. Scatter only the peer slice per row into each destination BO, leaving untouched bytes intact.
+    let rs: view [u8] = right_staged.view_of()
+    for r in 0..plan.rows {
+        let dst_off = r * plan.pitch_bytes + plan.first0_bytes
+        let src_off = r * plan.count0_bytes
+        write_bo(mut right, rd, right_buf, .X, dst_off, rs[src_off..src_off + plan.count0_bytes])?
+    }
+    let ls: view [u8] = left_staged.view_of()
+    for r in 0..plan.rows {
+        let dst_off = r * plan.pitch_bytes + plan.first1_bytes
+        let src_off = r * plan.count1_bytes
+        write_bo(mut left, ld, left_buf, .X, dst_off, ls[src_off..src_off + plan.count1_bytes])?
+    }
+
+    // 6. Read back both full destination BOs and check every exchanged and untouched byte.
+    let out_right = read_bo(mut right, rd, right_buf, .X, 0, plan.total_bytes)?
+    if !verify_updated(
+        out_right.view_of(), b, from_left.view_of(),
+        plan.rows, plan.pitch_bytes, plan.first0_bytes, plan.count0_bytes
+    ) {
+        fail .Host(.NotWritten(.X))
+    }
+
+    let out_left = read_bo(mut left, ld, left_buf, .X, 0, plan.total_bytes)?
+    if !verify_updated(
+        out_left.view_of(), a, from_right.view_of(),
+        plan.rows, plan.pitch_bytes, plan.first1_bytes, plan.count1_bytes
+    ) {
+        fail .Host(.NotWritten(.X))
+    }
+
+    (out_left, out_right)
+}
+
+priv fn quarantine_pair(mut left: Session, mut right: Session, silent: bool) {
+    left.over = true
+    right.over = true
+    if silent {
+        left.silent = true
+        right.silent = true
+    }
+}
+
+priv fn record_trouble(mut s: Session, step: Step, why: Trouble) -> Stopped {
+    s.over = true
+    if why is .Silent { s.silent = true }
+    .At(step, why)
+}
+
+priv fn next_bo_name(mut s: Session, owner: submission.Owner) -> Option<u64> {
+    if owner.generation > std.u32.MAX.to_u64() || s.names >= std.u32.MAX.to_u64() { return .None }
+    s.names += 1
+    .Some(owner.generation << 32 | s.names)
+}
+
+priv fn take_bo_room(mut s: Session, bytes: u64) -> Option<u64> {
+    let at = s.next
+    if at % PAGE != 0 || at >= KERNEL_AT || bytes > KERNEL_AT - at { return .None }
+    s.next = (at + bytes + EXCHANGE_STEP - 1) / EXCHANGE_STEP * EXCHANGE_STEP + EXCHANGE_STEP
+    .Some(at)
+}
+
+priv fn alloc_mapped(
+    mut s: Session,
+    d: Nouveau,
+    owner: submission.Owner,
+    role: submission.Role,
+    bytes: u64,
+    mut held: Vec<StagedBo>
+) -> Buffer needs { Kernel } fails { Stopped } {
+    let .Some(name) = next_bo_name(mut s, owner) else { fail .Host(.Exhausted) }
+    let buffer = d.buffer(bytes, .System, name) catch { why => fail record_trouble(mut s, .Buffer(role), why) }
+    let idx = held.len()
+    held.push(StagedBo { role, buffer, at: 0, mapped: false })
+    if buffer.bytes < bytes { fail record_trouble(mut s, .Buffer(role), .Odd) }
+    let .Some(at) = take_bo_room(mut s, buffer.bytes) else { fail .NoAddresses(role) }
+    held[idx].at = at
+    // Mark mapped before calling map so a lying error still attempts unmap during rollback.
+    held[idx].mapped = true
+    d.map(buffer, at) catch { why => fail record_trouble(mut s, .Map(role), why) }
+    buffer
+}
+
+priv fn write_bo(
+    mut s: Session,
+    d: Nouveau,
+    b: Buffer,
+    role: submission.Role,
+    from: u64,
+    bytes: [u8]
+) needs { Kernel } fails { Stopped } {
+    if from > b.bytes || bytes.len() > b.bytes - from { fail .Host(.Plan(.OutOfRange(role))) }
+    d.write(b, from, bytes) catch { why => fail record_trouble(mut s, .Write(role), why) }
+}
+
+priv fn read_bo(
+    mut s: Session,
+    d: Nouveau,
+    b: Buffer,
+    role: submission.Role,
+    from: u64,
+    bytes: u64
+) -> Vec<u8> needs { Kernel } fails { Stopped } {
+    if from > b.bytes || bytes > b.bytes - from { fail .Host(.Plan(.OutOfRange(role))) }
+    d.read(b, from, bytes) catch { why => fail record_trouble(mut s, .Read(role), why) }
+}
+
+priv fn record_release_err(mut first: Option<Stopped>, step: Step, why: Trouble) {
+    if first.is_none() || ((why is .Silent) && !(first is .Some(.At(_, .Silent)))) {
+        first = .Some(.At(step, why))
+    }
+}
+
+priv fn release_side(
+    mut s: Session,
+    mut peer: Session,
+    d: Nouveau,
+    held: Vec<StagedBo>
+) -> Option<Stopped> needs { Kernel } {
+    let first: Option<Stopped> = .None
+    let n = held.len()
+    for step in 0..n {
+        let h = held[n - 1 - step]
+        if s.silent || peer.silent {
+            quarantine_pair(mut s, mut peer, true)
+            s.lost.push(h.buffer)
+            record_release_err(mut first, if h.mapped { .Map(h.role) } else { .Buffer(h.role) }, .Silent)
+            continue
+        }
+        let unmapped: Result<(), Trouble> = if h.mapped { try d.unmap(h.buffer, h.at) } else { .Ok(()) }
+        if unmapped is .Err(why) {
+            quarantine_pair(mut s, mut peer, why is .Silent)
+            s.lost.push(h.buffer)
+            record_release_err(mut first, .Map(h.role), why)
+            continue
+        }
+        let closed = try d.discard(h.buffer)
+        if closed is .Err(why) {
+            quarantine_pair(mut s, mut peer, why is .Silent)
+            s.lost.push(h.buffer)
+            record_release_err(mut first, .Buffer(h.role), why)
+        }
+    }
+    first
+}
+
+priv fn finite_words(bytes: [u8]) -> bool {
+    if bytes.len() % 4 != 0 { return false }
+    let words = bytes.len() / 4
+    for i in 0..words {
+        if (std.bytes.load_u32_le(bytes, 4 * i) & 0x7f800000) == 0x7f800000 { return false }
+    }
+    true
+}
+
+priv fn finite_slices(full: [u8], rows: u64, pitch_bytes: u64, first_bytes: u64, count_bytes: u64) -> bool {
+    for r in 0..rows {
+        let start = r * pitch_bytes + first_bytes
+        if !finite_words(full[start..start + count_bytes]) { return false }
+    }
+    true
+}
+
+priv fn pack_rows(full: [u8], rows: u64, pitch_bytes: u64, first_bytes: u64, count_bytes: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(rows * count_bytes)
+    for r in 0..rows {
+        let start = r * pitch_bytes + first_bytes
+        out.push_bytes(full[start..start + count_bytes])
+    }
+    out.into_vec()
+}
+
+priv fn bytes_eq(x: [u8], y: [u8]) -> bool {
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        if x[i] != y[i] { return false }
+    }
+    true
+}
+
+priv fn verify_updated(
+    got: [u8],
+    orig: [u8],
+    peer_packed: [u8],
+    rows: u64,
+    pitch_bytes: u64,
+    peer_first_bytes: u64,
+    peer_count_bytes: u64
+) -> bool {
+    if got.len() != orig.len() || got.len() != rows * pitch_bytes { return false }
+    if peer_packed.len() != rows * peer_count_bytes { return false }
+    for r in 0..rows {
+        let base = r * pitch_bytes
+        let mid = base + peer_first_bytes
+        let end = mid + peer_count_bytes
+        let p = r * peer_count_bytes
+        if !bytes_eq(got[base..mid], orig[base..mid]) { return false }
+        if !bytes_eq(got[mid..end], peer_packed[p..p + peer_count_bytes]) { return false }
+        if !finite_words(got[mid..end]) { return false }
+        if !bytes_eq(got[end..base + pitch_bytes], orig[end..base + pitch_bytes]) { return false }
+    }
+    true
+}

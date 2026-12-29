@@ -1,0 +1,50 @@
+namespace drm_ffi
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, DrmWorker, Guard } { start(std.os.args().view_of()) }
+}
+
+priv fn start(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, DrmWorker, Guard } {
+    let .Some((skip, options)) = model_options(args) else { return refused("invalid model options or missing command") }
+    command(args[skip..], options)
+}
+
+priv fn command(args: [str], options: ModelOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, DrmWorker, Guard } {
+    if args.len() >= 7 && args[1] != args[2] && args[args.len()-1] == "--on-the-spare-k80" {
+        if args[0] == "serve" && args.len() == 7 {
+            return provide { LinuxKernel(args[1].clone(), CALL_LIMIT_MS, .Some(args[2].clone())) } {
+                serve(args[3], args[4], args[5], options)
+            }
+        }
+        if args[0] == "matrix" && args.len() == 7 {
+            return provide { LinuxKernel(args[1].clone(), CALL_LIMIT_MS, .Some(args[2].clone())) } {
+                matrix(args[3], args[4], args[5])
+            }
+        }
+        if args[0] == "generate" && args.len() == 12 || args[0] == "trace" && args.len() >= 8 {
+            return provide { LinuxKernel(args[1].clone(), CALL_LIMIT_MS, .Some(args[2].clone())) } { tokens(args, options) }
+        }
+    }
+    if args.len() == 4 && args[0] == "project" && args[3] == "--on-the-spare-k80" {
+        return provide { LinuxKernel(args[1].clone(), CALL_LIMIT_MS, .None) } { diagnostic(args[2], false) }
+    }
+    if args.len() == 5 && args[0] == "pair" && args[1] != args[2] && args[4] == "--on-the-spare-k80" {
+        return provide { LinuxKernel(args[1].clone(), CALL_LIMIT_MS, .Some(args[2].clone())) } { diagnostic(args[3], true) }
+    }
+    std.sys.Stdio.eprintln("expected project, pair, matrix, trace, generate or serve with --on-the-spare-k80 (see engine/README.md)")
+    2
+}
+
+priv fn diagnostic(name: str, dual: bool) -> u8 needs { std.sys.Stdio, DrmWorker, queue.Kernel } {
+    let data = std.sys.Stdio.read_all_bytes(MAX_PACKET) catch { std.sys.IoError { .. } => return 2 }
+    let req = parse(name, dual, data.view_of()) catch { why => {
+        std.sys.Stdio.eprintln("fitq: refused $why")
+        return 2
+    } }
+    let output = project_all(name, req, data.view_of()) catch { why => {
+        std.sys.Stdio.eprintln("fitq: stopped $why")
+        return if DrmWorker.quarantined() != 0 { 3 } else { 1 }
+    } }
+    std.sys.Stdio.write_out(output.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}

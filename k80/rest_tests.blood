@@ -1,0 +1,228 @@
+namespace k80
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "Rest static tables and constants match rest.hpp" {
+    assert Rest.REF_W0 == 63.0
+    assert Rest.REF_W1 == 66.0
+    assert Rest.CREDIT == 0.005
+    assert Rest.ref_w(.Zero) == 63.0
+    assert Rest.ref_w(.One) == 66.0
+    assert Rest.other_w(.Zero) == 17.0
+    assert Rest.other_w(.One) == 18.0
+    assert Rest.j_other_base(.Zero) == 0.085
+    assert Rest.j_other_base(.One) == 0.088
+
+    // v4 ratios and unknown-code fallback to fq6 (code 8)
+    assert Rest.v4(0) == 547.0 / 569.0
+    assert Rest.v4(3) == 547.0 / 569.0
+    assert Rest.v4(4) == 351.0 / 361.0
+    assert Rest.v4(5) == 381.0 / 415.0
+    assert Rest.v4(6) == 433.0 / 440.0
+    assert Rest.v4(7) == 433.0 / 440.0
+    assert Rest.v4(8) == 427.0 / 476.0
+    assert Rest.v4(99) == 427.0 / 476.0
+
+    // pj_per_weight 1-token vs 8-token and fallback
+    assert Rest.pj_per_weight(.Zero, 8, false) == 457.0 * (427.0 / 476.0)
+    assert Rest.pj_per_weight(.One, 8, false) == 476.0 * (427.0 / 476.0)
+    assert Rest.pj_per_weight(.Zero, 99, false) == Rest.pj_per_weight(.Zero, 8, false)
+    assert Rest.pj_per_weight(.Zero, 4, true) == 107.0
+    assert Rest.pj_per_weight(.One, 7, true) == 119.0
+    assert Rest.pj_per_weight(.One, 8, true) == 125.0
+    assert Rest.pj_per_weight(.One, 99, true) == 125.0
+
+    // pj_expert w1 vs w2
+    assert Rest.pj_expert(.Zero, false) == 271.0 * (278.0 / 289.0)
+    assert Rest.pj_expert(.One, false) == 289.0 * (278.0 / 289.0)
+    assert Rest.pj_expert(.Zero, true) == 267.0 * (269.0 / 280.0)
+    assert Rest.pj_expert(.One, true) == 280.0 * (269.0 / 280.0)
+}
+
+test "Calibrated batch charges do not waive the following stretch" {
+    assert Rest.j_other_batch(.Zero, 0) == Rest.j_other_batch(.Zero, 1)
+    assert Rest.j_other_batch(.One, 64) == 0.0260
+    assert Rest.j_other_batch(.Zero, 65) == 0.0125
+    let r = Rest.new()
+    r.add_joules(.Zero, 63.0 * 0.030)
+    r.add_joules(.One, 66.0 * 0.001)
+    r.worked(0.0, 0.010, 100)
+    r.mark_accounted()
+    r.worked(0.010, 0.015, 50)
+    assert approx(r.debt[0], 0.015, 1e-12)
+    assert r.debt[1] == -Rest.CREDIT
+    r.worked(0.015, 0.020, 50)
+    assert approx(r.debt[0], 0.020, 1e-12)
+    assert approx(r.debt[1], 0.005, 1e-12)
+    r.mark_accounted()
+    r.clear_stretch()
+    r.worked(0.020, 0.030, 50)
+    assert approx(r.debt[1], 0.015, 1e-12)
+}
+
+test "Rest j_mqa_extra short, mid, and long 16K contexts" {
+    // Short context (pos < 64): zero extra
+    assert Rest.j_mqa_extra(.Zero, 0) == 0.0
+    assert Rest.j_mqa_extra(.Zero, 63) == 0.0
+    assert Rest.j_mqa_extra(.One, 63) == 0.0
+
+    // Boundary pos = 64 -> m = 65 -> (1 / 1984) * ATTN_FULL
+    assert approx(Rest.j_mqa_extra(.Zero, 64), 0.00191 / 1984.0, 1e-15)
+    assert approx(Rest.j_mqa_extra(.One, 64), 0.00203 / 1984.0, 1e-15)
+
+    // pos = 2047 -> m = 2048 -> full ATTN_FULL, no long term yet
+    assert approx(Rest.j_mqa_extra(.Zero, 2047), 0.00191, 1e-15)
+    assert approx(Rest.j_mqa_extra(.One, 2047), 0.00203, 1e-15)
+
+    // pos = 2048 -> adds LONG_FIXED + SCORE_16K * (2049 / 16384)
+    let e0_2048 = 0.00191 + 0.00127 + 0.00474 * (2049.0 / 16384.0)
+    let e1_2048 = 0.00203 + 0.00119 + 0.00500 * (2049.0 / 16384.0)
+    assert approx(Rest.j_mqa_extra(.Zero, 2048), e0_2048, 1e-15)
+    assert approx(Rest.j_mqa_extra(.One, 2048), e1_2048, 1e-15)
+
+    // pos = 16383 -> pos + 1 == 16384 -> exact SCORE_16K
+    let e0_16k = 0.00191 + 0.00127 + 0.00474
+    let e1_16k = 0.00203 + 0.00119 + 0.00500
+    assert approx(Rest.j_mqa_extra(.Zero, 16383), e0_16k, 1e-15)
+    assert approx(Rest.j_mqa_extra(.One, 16383), e1_16k, 1e-15)
+    assert Rest.j_mqa_extra(.Zero, 17920) > Rest.j_mqa_extra(.Zero, 16384)
+}
+
+test "Rest joule mode, CREDIT cap, idle decay preserving credit, and settle carry" {
+    let r = Rest.new()
+    // Cool stretch: 0.1 J in 0.020 s at 100% pace -> allowed 63 W -> need ~0.001587 s, surplus 0.0184 s
+    // Clamped to -CREDIT (-0.005 s) on die 0; die 1 had 0 J so stays 0.0.
+    r.add_joules(.Zero, 0.1)
+    r.worked(1.0, 1.02, 100)
+    assert r.debt[0] == -Rest.CREDIT
+    assert r.debt[1] == 0.0
+    assert r.joules[0] == 0.0 && r.joules[1] == 0.0
+    assert r.ended == 1.02
+    assert r.owed(1.02) == 0.0
+
+    // Idle time leaves negative credit untouched
+    assert Rest.idled(-0.005, 10.0) == -0.005
+    assert Rest.idled(0.010, 0.004) == 0.006
+    assert Rest.idled(0.010, 0.050) == 0.0
+    assert r.settle(2.0) == 0.0
+    assert r.debt[0] == -Rest.CREDIT
+    assert r.ended == 2.0
+
+    // Hot stretch on die 0 (3.15 J in 0.01 s at 50% pace: allow = 31.5 W -> 0.10 s - 0.01 s - 0.005 s credit = 0.085 s)
+    r.add_joules(.Zero, 3.15)
+    r.worked(2.0, 2.01, 50)
+    assert approx(r.debt[0], 0.085, 1e-12)
+    assert r.debt[1] == 0.0
+    assert approx(r.owed(2.01), 0.085, 1e-12)
+    assert approx(r.owed(2.03), 0.065, 1e-12)
+
+    // Settle after 0.02 s elapsed leaves 0.065 s sleep and zeros debt[0]
+    let sleep_s = r.settle(2.03)
+    assert approx(sleep_s, 0.065, 1e-12)
+    assert r.debt[0] == 0.0
+    assert r.ended == 2.03
+
+    // Sub-0.1ms debt is carried over (settle returns 0.0 without zeroing debt)
+    r.add_joules(.One, 66.0 * 0.00105)
+    r.worked(2.03, 2.031, 100)
+    assert r.debt[1] > 0.0 && r.debt[1] < 0.0001
+    let carry = r.debt[1]
+    assert r.settle(2.031) == 0.0
+    assert r.debt[1] == carry
+}
+
+test "Rest time fallback drops credit and clamps pace 0 and >100" {
+    let r = Rest.new()
+    // Build credit on die 0
+    r.add_joules(.Zero, 0.01)
+    r.worked(0.0, 0.1, 100)
+    assert r.debt[0] == -Rest.CREDIT
+
+    // Time fallback (no joules recorded) at pace 50% for 0.02 s -> owes 0.02 s on BOTH dies, drops credit
+    r.worked(0.1, 0.12, 50)
+    assert approx(r.debt[0], 0.02, 1e-12)
+    assert approx(r.debt[1], 0.02, 1e-12)
+
+    // Pace 0 clamps to 1%: dt=0.001 -> owes 0.001 * 99 / 1 = 0.099 s
+    let r0 = Rest.new()
+    r0.worked(0.0, 0.001, 0)
+    assert approx(r0.debt[0], 0.099, 1e-12)
+    assert approx(r0.debt[1], 0.099, 1e-12)
+
+    // Pace 250 clamps to 100%: dt=0.05 -> owes 0.0 s
+    let rhi = Rest.new()
+    rhi.worked(0.0, 0.05, 250)
+    assert rhi.debt[0] == 0.0
+    assert rhi.debt[1] == 0.0
+}
+
+test "Rest input guards, clear_stretch, owed_ms, and sleep_slices_ms" {
+    let r = Rest.new()
+    // Non-positive and NaN inputs ignored
+    r.add_projection(.Zero, 0.0, 4, false)
+    r.add_projection(.Zero, -10.0, 4, false)
+    r.add_projection(.Zero, std.f64.NAN, 4, false)
+    r.add_experts(.One, 0.0, false)
+    r.add_kernel(.Zero, -5.0, 1.0)
+    r.add_kernel(.Zero, 5.0, 0.0)
+    r.add_other(.One, -1.0)
+    r.add_joules(.Zero, 0.0)
+    r.add_joules(.One, std.f64.NAN)
+    assert r.joules[0] == 0.0 && r.joules[1] == 0.0
+
+    // Positive adds accumulate and clear_stretch resets both
+    r.add_projection(.Zero, 1.0e9, 8, false)
+    r.add_experts(.One, 1.0e8, true)
+    r.add_other(.Zero, 0.01)
+    assert r.joules[0] > 0.0 && r.joules[1] > 0.0
+    r.clear_stretch()
+    assert r.joules[0] == 0.0 && r.joules[1] == 0.0
+
+    // owed_ms and sleep_slices_ms stay bounded well below MAX_LEASE_AGE_MS (480 ms)
+    r.worked(0.0, 0.25, 50)
+    assert r.owed_ms(0.25) == 250
+    let s = r.settle(0.25)
+    let slices = Rest.sleep_slices_ms(s)
+    assert slices.len() == 3
+    assert slices[0] == 100 && slices[1] == 100 && slices[2] == 50
+    for ms in slices {
+        assert ms > 0 && ms <= Rest.SLICE_MAX_MS && ms < MAX_LEASE_AGE_MS.to_u64()
+    }
+    assert Rest.sleep_slices_ms(0.0).len() == 0
+    assert Rest.sleep_slices_ms(-0.5).len() == 0
+    assert Rest.sleep_slices_ms(std.f64.NAN).len() == 0
+    assert Rest.sleep_slices_ms(std.f64.INFINITY).len() == 0
+}
+
+test "Rest asymmetric single-die idle decay and non-monotonic timestamps" {
+    let r = Rest.new()
+    // Give die 0 positive debt (0.020 s) and die 1 negative credit (-0.005 s)
+    r.add_joules(.Zero, 63.0 * 0.030)
+    r.add_joules(.One, 66.0 * 0.001)
+    r.worked(1.0, 1.01, 100)
+    assert approx(r.debt[0], 0.020, 1e-12)
+    assert r.debt[1] == -Rest.CREDIT
+
+    // Only die 1 records joules for 0.005 s: die 0 idles down from 0.020 to 0.015 s
+    r.add_joules(.One, 66.0 * 0.010)
+    r.worked(1.01, 1.015, 100)
+    assert approx(r.debt[0], 0.015, 1e-12)
+    assert approx(r.debt[1], 0.0, 1e-12)
+
+    // Backwards timestamp in owed() and settle() clamps elapsed to 0 and never retreats ended
+    // Note: 1.015 - 1.01 in f64 is ~0.004999999999999893, leaving ~15.000000000000096 ms owed,
+    // which ceil-rounds conservatively to 16 ms so callers never under-rest.
+    assert approx(r.owed(0.5), 0.015, 1e-12)
+    assert r.owed_ms(0.5) == 16
+    let s = r.settle(0.5)
+    assert approx(s, 0.015, 1e-12)
+    assert r.ended == 1.015
+    assert r.owed_ms(1.015) == 0
+
+    // Binary-exact half-millisecond (62.5 ms) ceil-rounds to 63 ms
+    let r2 = Rest.new()
+    r2.worked(0.0, 0.0625, 50)
+    assert r2.owed_ms(0.0625) == 63
+}

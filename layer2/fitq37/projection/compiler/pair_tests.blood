@@ -1,0 +1,91 @@
+namespace fitq37
+
+// What the kernels compute is for ../../../engine/check-fused, which runs their words. Here is how they are made.
+
+/// The blocks that branch to themselves.
+fn loops(k: Kernel, vectors: u64) -> Vec<Vec<Inst>> {
+    let blocks = source(k, vectors).blocks
+    let out: Vec<Vec<Inst>> = []
+    for b in 0..blocks.len() {
+        let last = blocks[b][blocks[b].len() - 1]
+        if last.op == .Branch && last.imm == b { out.push(blocks[b].clone()) }
+    }
+    out
+}
+
+fn count(block: Vec<Inst>, op: Op) -> u64 { [i for i in block if i.op == op].len() }
+
+test "every fused kernel builds, the same twice" {
+    for k in ALL {
+        let a = build_pair(k)?
+        let one = build(k)?
+        assert a.words == build_pair(k)?.words
+        assert a.words.len() % 8 == 0
+        assert (a.kernel, a.vectors) == (k, 2)
+        assert (one.kernel, one.vectors) == (k, 1)
+        // Less than two kernels. With one warp a block any number of registers leaves room for 16 blocks.
+        assert a.count > one.count && a.count < 2 * one.count
+        assert a.registers > one.registers && a.registers <= 128
+        for n in 0..(a.words.len() / 8) { assert a.words[8 * n] >> 58 == 2 || 8 * n > a.count + a.count / 7 }
+    }
+}
+
+// This is what makes them fused. The second vector adds inputs and sums to the one loop, and nothing else.
+test "a fused loop loads and unpacks each weight once" {
+    assert loops(.Input, 2).is_empty()
+    for k in ALL { if k is .Project(_) {
+        assert loops(k, 1).len() == 1 && loops(k, 2).len() == 1
+        let one = loops(k, 1)[0]
+        let two = loops(k, 2)[0]
+        for i in two {
+            // Four loads of inputs with a pointer of their own, and a product for each weight.
+            let more: u64 = match i.op { .Fma => 64, .Load128 => 4, .AddImmCarry | .AddHigh => 1, _ => 0 }
+            assert count(two, i.op) == count(one, i.op) + more
+        }
+        assert two.len() == one.len() + 70
+        let sums: Set<u64> = Set.new()
+        for i in two { if i.op == .Fma {
+            let meets = [j for j in two if j.op == .Fma && j.b == i.b]
+            assert meets.len() == 2 && meets[0].a != meets[1].a && meets[0].d != meets[1].d
+            assert i.c == i.d
+            let _ = sums.insert(i.d)
+        } }
+        assert sums.len() == 8
+    } }
+}
+
+test "only a fused kernel looks at the number of vectors, before anything else" {
+    for vectors in 1u64..=2 { for k in ALL {
+        let blocks = source(k, vectors).blocks
+        for b in 0..blocks.len() {
+            let looks = [i for i in blocks[b] if i.op == .MovBank && i.imm == VECTORS].len()
+            assert looks == if b == 0 { vectors - 1 } else { 0 }
+        }
+        // The first block ends the launch or lets it go on, and touches no memory.
+        assert blocks[0][blocks[0].len() - 1].op == .Exit
+        assert !blocks[0].any({ i => is_load(i.op) || is_store(i.op) })
+    } }
+}
+
+test "every program has a name of its own" {
+    let names: Set<str> = Set.new()
+    for k in ALL {
+        for b in [build(k)?, build_pair(k)?] {
+            assert names.insert(b.name())
+            assert program(b.name())?.words == b.words
+        }
+        assert build(k)?.name() == k.name()
+        // The name of a kernel says nothing of vectors.
+        assert (try kernel(build_pair(k)?.name())) is .Err(Refused.Name)
+    }
+    assert names.contains("fitq_input2") && names.contains("fitq_project2_fq5p5")
+    for name in ["", "fitq_input1", "fitq_input3", "fitq_input22", "fitq_project2", "fitq_project_2fq2", "fitq_project2_fq3", "fitq_project1_fq2"] {
+        assert (try program(name)) is .Err(Refused.Name)
+    }
+}
+
+test "an image holds a kernel and its fused one side by side" {
+    let both = image([build(.Input)?, build_pair(.Input)?])?
+    assert both.len() > image([build(.Input)?])?.len() + 8 * build_pair(.Input)?.words.len()
+    assert (try image([build_pair(.Input)?, build_pair(.Input)?])) is .Err(Refused.Selection)
+}

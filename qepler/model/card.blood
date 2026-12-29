@@ -1,0 +1,625 @@
+namespace qmodel
+
+// The projections of the decoder on both dies of a K80, through NVIDIA's R470 driver and our own kernels. The weights stay
+// on the card between stages as long as the bank has room. Everything else of a token stays with the decoder.
+
+@derive(Eq, Show)
+enum Stop {
+    Driver(k80.Fault)
+    /// Weights or a stage that this projector does not take.
+    Unusable(str)
+    /// The card gave other bits than the CPU reference for this row of this matrix.
+    Mismatch { matrix: u64, row: u64 }
+    /// Something failed before. Nothing is asked of the card after that.
+    Lost
+}
+
+/// First row and rows of each die's half. A matrix of 128 rows cannot be divided, so both dies get all of it.
+fn split(rows: u64) -> [(u64, u64); 2] {
+    if rows < 256 { return [(0, rows), (0, rows)] }
+    let left = rows / 256 * 128
+    [(0, left), (left, rows - left)]
+}
+
+/// Bytes that a half takes in the bank: weights, what belongs to its rows, and its own x, y and scratch.
+fn half_bytes(t: decode.Tensor, rows: u64, masked: bool) -> u64 fails { Stop } {
+    let .Packed(f) = t.kind else { fail .Unusable("not a packed matrix") }
+    let p = k80.plan_part(f.code, rows, t.inputs, 0, masked, START) catch { why => fail .Driver(why) }
+    p.end_offset - START
+}
+
+/// Bytes that a weights-only half takes in the bank (shared workspace lives separately).
+fn half_weight_bytes(t: decode.Tensor, rows: u64, masked: bool) -> u64 fails { Stop } {
+    let .Packed(f) = t.kind else { fail .Unusable("not a packed matrix") }
+    let p = k80.plan_weights(f.code, rows, t.inputs, 0, masked, START) catch { why => fail .Driver(why) }
+    p.end_offset - START
+}
+
+/// Workspace sizing across a model index. Slot 0 fits any packed matrix half; extra expert slots
+/// fit `.ffn.experts.*.w2` when `--group-experts` is enabled.
+@derive(Copy, Eq, Show)
+struct WorkspaceSpec {
+    max_rows: u64
+    max_cols: u64
+    expert_rows: u64
+    expert_cols: u64
+    has_experts: bool
+}
+
+fn WorkspaceSpec.of(x: decode.Index) -> WorkspaceSpec fails { Stop } {
+    let spec = WorkspaceSpec { max_rows: 0, max_cols: 0, expert_rows: 0, expert_cols: 0, has_experts: false }
+    for id in 0..x.tensors.len() {
+        let t = x.tensors[id]
+        if !(t.kind is .Packed(_)) { continue }
+        let rows = split(t.rows)[1].1
+        spec.max_rows = std.num.max(spec.max_rows, rows)
+        spec.max_cols = std.num.max(spec.max_cols, t.inputs)
+        let name = x.names[id]
+        if name.contains(".ffn.experts.") && name.ends_with(".w2") {
+            spec.has_experts = true
+            spec.expert_rows = std.num.max(spec.expert_rows, rows)
+            spec.expert_cols = std.num.max(spec.expert_cols, t.inputs)
+        }
+    }
+    if spec.max_rows == 0 || spec.max_cols == 0 { fail .Unusable("the index has no packed matrix") }
+    if !spec.has_experts {
+        spec.expert_rows = spec.max_rows
+        spec.expert_cols = spec.max_cols
+    }
+    spec
+}
+
+fn WorkspaceSpec.plan(spec: WorkspaceSpec, start: u64, group: bool, vectors: u64) -> (Vec<k80.WorkspaceSlot>, u64) fails { Stop } {
+    let cursor = start
+    let first = k80.plan_workspace(spec.max_rows, spec.max_cols, vectors, cursor) catch { why => fail .Driver(why) }
+    cursor = first.end_offset
+    let slots: Vec<k80.WorkspaceSlot> = [first]
+    if group && spec.has_experts {
+        for _ in 1..k80.MAX_EXPERTS {
+            let slot = k80.plan_workspace(spec.expert_rows, spec.expert_cols, 1, cursor) catch { why => fail .Driver(why) }
+            cursor = slot.end_offset
+            slots.push(slot)
+        }
+    }
+    (slots, cursor)
+}
+
+fn WorkspaceSpec.bytes(spec: WorkspaceSpec, group: bool, vectors: u64) -> u64 fails { Stop } {
+    let (_, end) = spec.plan(START, group, vectors)?
+    end - START
+}
+
+/// The first offset of a bank. The driver keeps 0 for "none".
+const START: u64 = 16
+
+/// What a set of matrices asks of one die. Both dies are counted, as the halves may differ by 128 rows.
+@derive(Eq, Show)
+struct Need { all: [u64; 2], largest: u64, codes: Vec<u64> }
+
+fn Need.of(x: decode.Index, masked: [bool]) -> Need fails { Stop } {
+    need_of(x, masked, false)?
+}
+
+fn Need.of_weights(x: decode.Index, masked: [bool]) -> Need fails { Stop } {
+    need_of(x, masked, true)?
+}
+
+priv fn need_of(x: decode.Index, masked: [bool], weights_only: bool) -> Need fails { Stop } {
+    if masked.len() != x.tensors.len() { fail .Unusable("masks of ${masked.len()} tensors for ${x.tensors.len()}") }
+    let n = Need { all: [0, 0], largest: 0, codes: [] }
+    for id in 0..x.tensors.len() {
+        let t = x.tensors[id]
+        let .Packed(f) = t.kind else { continue }
+        if decode.projection(f).is_none() { fail .Unusable("${x.names[id]}: no kernel for ${f.name()}") }
+        if !n.codes.contains(f.code) { n.codes.push(f.code) }
+        let halves = split(t.rows)
+        for side in 0..2 {
+            let bytes = if weights_only { half_weight_bytes(t, halves[side].1, masked[id])? } else { half_bytes(t, halves[side].1, masked[id])? }
+            n.all[side] += bytes
+            n.largest = std.num.max(n.largest, bytes)
+        }
+    }
+    if n.codes.is_empty() { fail .Unusable("the index has no packed matrix") }
+    n
+}
+
+fn Need.most(n: Need) -> u64 { std.num.max(n.all[0], n.all[1]) }
+
+/// Bytes of the bank of each die: all that the model can use, or `limit`.
+fn Need.bank(n: Need, limit: u64) -> u64 fails { Stop } {
+    n.bank_with_ws(0, limit)?
+}
+
+fn Need.bank_with_ws(n: Need, ws_bytes: u64, limit: u64) -> u64 fails { Stop } {
+    let whole = limit / 16 * 16
+    if whole < START || ws_bytes > whole - START || n.largest > whole - START - ws_bytes {
+        fail .Unusable("a bank of $limit bytes a die has no room for the workspace ($ws_bytes bytes) and largest half (${n.largest} bytes)")
+    }
+    std.num.min(whole, START + ws_bytes + n.most())
+}
+
+fn masks(w: decode.Weights) -> Vec<bool> { [w.index.tensors[i].kind is .Packed(_) && !w.mask(i).is_empty() for i in 0..w.index.tensors.len()] }
+
+priv enum Stored { Full([k80.PartPlan; 2]), Weights([k80.WeightPlan; 2]) }
+
+priv struct Home { serial: u64, stored: Stored }
+
+/// `sent` counts the bytes of weights, scales, signs and masks that went to the dies.
+@derive(Copy, Eq, Show)
+struct Work { projections: u64, placed: u64, evicted: u64, checked_rows: u64, sent: u64 }
+
+linear struct Card {
+    priv dev: k80.K80
+    priv rings: Vec<Ring>
+    priv ws: Vec<k80.WorkspaceSlot>
+    priv shared_ws: bool
+    priv fuse_pairs: bool
+    /// For each tensor of the index where its halves are, if both are there.
+    priv homes: Vec<Option<Home>>
+    priv serial: u64
+    priv lost: bool
+    /// Compares every row with the CPU reference.
+    priv replay: bool
+    priv group: bool
+    /// Uses exact-order compat image (`fitq_compat_*`) and `rotate_compat`/`project_compat` replay.
+    priv exact: bool
+    /// Opt-in bounded parallel CPU replay (`compare_round` across `Tasks.width()` workers).
+    priv parallel_replay: bool
+    why: Option<Stop>
+    work: Work
+}
+
+/// What the owner of the process decides.
+struct Terms {
+    lease: k80.LeaseSource
+    image: Vec<u8>
+    /// Most bytes of a bank.
+    limit: u64
+    replay: bool = true
+    group: bool = false
+    exact: bool = false
+    parallel_replay: bool = false
+    shared_ws: bool = false
+    fuse_pairs: bool = false
+    /// When set, must match `exact` before opening the driver so image and replay order cannot diverge.
+    replay_exact: Option<bool> = .None
+    check_pci_bus: bool = true
+}
+
+/// Opens both dies with banks for these weights. No weight is read yet: a matrix comes with the first stage that needs it.
+fn Card.open(w: decode.Weights, move terms: Terms) -> Card needs { cuda.Api } fails { Stop } {
+    let use_ws = terms.shared_ws || terms.fuse_pairs
+    let slot_vecs: u64 = if terms.fuse_pairs { 2 } else { 1 }
+    let need = if use_ws { Need.of_weights(w.index, masks(w).view_of())? } else { Need.of(w.index, masks(w).view_of())? }
+    let spec: Option<WorkspaceSpec> = if use_ws { .Some(WorkspaceSpec.of(w.index)?) } else { .None }
+    let (ws, ws_end): (Vec<k80.WorkspaceSlot>, u64) = match spec {
+        .Some(s) => s.plan(START, terms.group, slot_vecs)?
+        .None => ([], START)
+    }
+    let ws_bytes = ws_end - START
+    let bank = need.bank_with_ws(ws_bytes, terms.limit)?
+    if terms.group && !terms.replay { fail .Unusable("expert groups require comparison") }
+    if terms.exact && !terms.replay { fail .Unusable("exact mode requires comparison") }
+    if terms.parallel_replay && !terms.replay { fail .Unusable("parallel replay requires comparison") }
+    if use_ws && !terms.replay { fail .Unusable("shared workspace requires comparison") }
+    if terms.fuse_pairs && !terms.replay { fail .Unusable("paired launches require comparison") }
+    if terms.replay_exact is .Some(flag) && flag != terms.exact { fail .Unusable("image and replay order differ") }
+    let Terms { lease, image, limit: _, replay, group, exact, parallel_replay, shared_ws: _, fuse_pairs, replay_exact: _, check_pci_bus } = move terms
+    let cfg = k80.Config {
+        generation: 1, bank_bytes: [bank, bank], headroom_bytes: k80.DEFAULT_HEADROOM, stage_bytes: k80.DEFAULT_STAGE_BYTES
+        batch_enabled: false, two_streams: false, check_pci_bus, wait_timeout_ms: k80.DEFAULT_WAIT_TIMEOUT_MS
+        ctx_flags: cuda.CTX_SCHED_SPIN, lease, fitq_module: .Bytes(move image), resident_cubin: .None, codes: need.codes.clone()
+    }
+    let dev = try {
+        if exact && fuse_pairs { k80.K80.open_qepler_compat_paired(cfg)? }
+        else if exact { k80.K80.open_qepler_compat(cfg)? }
+        else if fuse_pairs { k80.K80.open_qepler_paired(cfg)? }
+        else { k80.K80.open_qepler(cfg)? }
+    } catch { why => fail .Driver(why) }
+    errdefer k80.K80.release(move dev)
+    let rings: Vec<Ring> = []
+    for die in [k80.Die.Zero, .One] {
+        let r = dev.reserve_bank(die, bank - START) catch { why => fail .Driver(why) }
+        rings.push(Ring.new(r.offset + ws_bytes, r.bytes - ws_bytes))
+    }
+    Card {
+        dev: move dev, rings, ws, shared_ws: use_ws, fuse_pairs, homes: [.None for _ in 0..w.index.tensors.len()], serial: 0, lost: false, replay, group, exact, parallel_replay, why: .None
+        work: Work { projections: 0, placed: 0, evicted: 0, checked_rows: 0, sent: 0 }
+    }
+}
+
+/// How a card ended. `why` is what stopped the work, `left` what went wrong while everything was given back.
+struct End { work: Work, why: Option<Stop>, left: Option<Stop> }
+
+/// Gives everything back. After a quarantine nothing can be given back, and `left` says so.
+fn Card.close(move c: Card) -> End needs { cuda.Api } {
+    let Card { dev, why, work, .. } = move c
+    let ended = try dev.close()
+    k80.K80.release(move dev)
+    let left: Option<Stop> = match move ended {
+        .Err(problem) => .Some(.Driver(problem))
+        .Ok(_) => if cuda.quarantined() { .Some(.Driver(.Quarantined)) } else { .None }
+    }
+    End { work, why, left }
+}
+
+/// All calls of a stage in their order. After a failure the card is never asked for anything again.
+fn Card.stage(mut c: Card, w: decode.Weights, stage: decode.Stage, mut meter: Meter) -> Vec<Vec<f32>> needs { cuda.Api, Recorder, std.tasks.Tasks } fails { Stop } {
+    if c.lost { fail .Lost }
+    meter.stage(stage)
+    let out = c.attempt(w, stage, mut meter) catch { why => {
+        meter.stop()
+        c.lost = true
+        c.why = .Some(why.clone())
+        fail why
+    } }
+    meter.staged()
+    out
+}
+
+priv fn Card.attempt(mut c: Card, w: decode.Weights, stage: decode.Stage, mut meter: Meter) -> Vec<Vec<f32>>
+    needs { cuda.Api, Recorder, std.tasks.Tasks } fails { Stop } {
+    // Refuse all of it before the first call of any of it.
+    for call in stage.calls {
+        if call.matrix >= c.homes.len() || call.input >= stage.inputs.len() { fail .Unusable("a call outside the model or the stage") }
+        let t = w.index.tensors[call.matrix]
+        if !(t.kind is .Packed(_)) { fail .Unusable("${w.index.names[call.matrix]} is not a packed matrix") }
+        if stage.inputs[call.input].len() != t.inputs || !decode.finite(stage.inputs[call.input].view_of()) {
+            fail .Unusable("a vector of the wrong length, or not finite")
+        }
+    }
+    if c.fuse_pairs {
+        let n = stage.calls.len()
+        let out: Vec<Vec<f32>> = Vec.filled(n, [])
+        let done: Vec<bool> = Vec.filled(n, false)
+        let pairs: Vec<(u64, u64)> = []
+        let singles: Vec<u64> = []
+        // Group same-matrix calls across the whole token-major stage in first-appearance order so
+        // every matrix stays warm across all its pairs before moving on, even under a tight bank.
+        for i in 0..n {
+            if done[i] { continue }
+            let m = stage.calls[i].matrix
+            let group_idx: Vec<u64> = []
+            for j in i..n {
+                if !done[j] && stage.calls[j].matrix == m {
+                    done[j] = true
+                    group_idx.push(j)
+                }
+            }
+            let k: u64 = 0
+            while k + 1 < group_idx.len() {
+                pairs.push((group_idx[k], group_idx[k + 1]))
+                k += 2
+            }
+            if k < group_idx.len() { singles.push(group_idx[k]) }
+        }
+        for (i0, i1) in pairs {
+            let (y0, y1) = c.project_pair(w, stage, i0, i1, mut meter)?
+            out[i0] = move y0
+            out[i1] = move y1
+        }
+        let s: u64 = 0
+        while s < singles.len() {
+            let count = if c.group { single_expert_group(w.index, stage.calls.view_of(), singles.view_of()[s..]) } else { 1 }
+            if count > 1 && c.experts_at(w, stage, singles.view_of()[s..s + count], mut out, mut meter)? {
+                s += count
+            } else {
+                let idx = singles[s]
+                let call = stage.calls[idx]
+                meter.call(idx, call.matrix, w.index.tensors[call.matrix])
+                out[idx] = c.project(w, call.matrix, stage.inputs[call.input].view_of(), mut meter)?
+                s += 1
+            }
+        }
+        return out
+    }
+    let out: Vec<Vec<f32>> = []
+    let start: u64 = 0
+    while start < stage.calls.len() {
+        let n = if c.group { group_size(w.index, stage.calls.view_of()[start..]) } else { 1 }
+        if n > 1 && c.experts(w, stage, start, n, mut out, mut meter)? {
+            start += n
+        } else {
+            let call = stage.calls[start]
+            meter.call(start, call.matrix, w.index.tensors[call.matrix])
+            out.push(c.project(w, call.matrix, stage.inputs[call.input].view_of(), mut meter)?)
+            start += 1
+        }
+    }
+    out
+}
+
+priv fn single_expert_group(index: decode.Index, calls: [decode.Call], singles: [u64]) -> u64 {
+    let ids: Vec<u64> = []
+    for idx in singles {
+        let m = calls[idx].matrix
+        let name = index.names[m]
+        if !name.contains(".ffn.experts.") || !name.ends_with(".w2") || ids.contains(m) { break }
+        ids.push(m)
+        if ids.len() == k80.MAX_EXPERTS { break }
+    }
+    std.num.max(1, ids.len())
+}
+
+priv fn Card.experts_at(mut c: Card, w: decode.Weights, stage: decode.Stage, indices: [u64], mut out: Vec<Vec<f32>>, mut meter: Meter)
+    -> bool needs { cuda.Api, Recorder, std.tasks.Tasks } fails { Stop } {
+    let count = indices.len()
+    for j in 0..count {
+        let idx = indices[j]
+        let id = stage.calls[idx].matrix
+        meter.call(idx, id, w.index.tensors[id])
+        c.place(w, id, mut meter)?
+    }
+    let inputs: Vec<Vec<u32>> = []
+    let jobs: Vec<k80.ExpertWs> = []
+    for j in 0..count {
+        let call = stage.calls[indices[j]]
+        let .Some(home) = c.homes[call.matrix].clone() else { return false }
+        let .Weights(weights) = home.stored else { fail .Unusable("mixed full and weight-only homes") }
+        let x = [v.to_bits() for v in stage.inputs[call.input]]
+        inputs.push(x.clone())
+        jobs.push(k80.ExpertWs { weights, ws: [c.ws[j], c.ws[j]], x })
+    }
+    meter.project()
+    let ys = c.dev.run_experts_ws(jobs.view_of()) catch { why => fail .Driver(why) }
+    for j in 0..count {
+        let idx = indices[j]
+        let id = stage.calls[idx].matrix
+        meter.call(idx, id, w.index.tensors[id])
+        out[idx] = c.checked(w, id, inputs[j].clone(), ys[j].clone(), mut meter)?
+    }
+    true
+}
+
+priv fn Card.project_pair(mut c: Card, w: decode.Weights, stage: decode.Stage, i0: u64, i1: u64, mut meter: Meter)
+    -> (Vec<f32>, Vec<f32>) needs { cuda.Api, Recorder, std.tasks.Tasks } fails { Stop } {
+    let c0 = stage.calls[i0]
+    let c1 = stage.calls[i1]
+    let id = c0.matrix
+    meter.call(i0, id, w.index.tensors[id])
+    c.place(w, id, mut meter)?
+    let .Some(home) = c.homes[id].clone() else { fail .Unusable("a matrix without a place") }
+    let .Weights(weights) = home.stored else { fail .Unusable("paired launch requires weight-only homes") }
+    let x0 = [v.to_bits() for v in stage.inputs[c0.input]]
+    let x1 = [v.to_bits() for v in stage.inputs[c1.input]]
+    meter.project()
+    let (y0, y1) = c.dev.run_dual_projection_pair(weights, [c.ws[0], c.ws[0]], x0, x1) catch { why => fail .Driver(why) }
+    meter.call(i0, id, w.index.tensors[id])
+    let r0 = c.checked(w, id, x0, move y0, mut meter)?
+    meter.call(i1, id, w.index.tensors[id])
+    let r1 = c.checked(w, id, x1, move y1, mut meter)?
+    (r0, r1)
+}
+
+/// Consecutive second projections in one routed stage. A repeated expert needs its own turn
+/// because the matrix owns just one input and scratch area. Do not cross a mixer's call.
+priv fn group_size(index: decode.Index, calls: [decode.Call]) -> u64 {
+    let ids: Vec<u64> = []
+    for call in calls {
+        let name = index.names[call.matrix]
+        if !name.contains(".ffn.experts.") || !name.ends_with(".w2") || ids.contains(call.matrix) { break }
+        ids.push(call.matrix)
+        if ids.len() == k80.MAX_EXPERTS { break }
+    }
+    std.num.max(1, ids.len())
+}
+
+/// A placement on either ring can evict an earlier half. Resolve both halves only after
+/// the last placement. If the group is no longer resident, no kernel has started yet.
+priv fn Card.experts(mut c: Card, w: decode.Weights, stage: decode.Stage, start: u64, count: u64, mut out: Vec<Vec<f32>>, mut meter: Meter)
+    -> bool needs { cuda.Api, Recorder, std.tasks.Tasks } fails { Stop } {
+    let calls = stage.calls.view_of()[start..start + count]
+    for j in 0..count {
+        let id = calls[j].matrix
+        meter.call(start + j, id, w.index.tensors[id])
+        c.place(w, id, mut meter)?
+    }
+    let inputs: Vec<Vec<u32>> = []
+    let ys: Vec<Vec<u32>> = []
+    if c.shared_ws {
+        let jobs: Vec<k80.ExpertWs> = []
+        for j in 0..count {
+            let call = calls[j]
+            let .Some(home) = c.homes[call.matrix].clone() else { return false }
+            let .Weights(weights) = home.stored else { fail .Unusable("mixed full and weight-only homes") }
+            let x = [v.to_bits() for v in stage.inputs[call.input]]
+            inputs.push(x.clone())
+            jobs.push(k80.ExpertWs { weights, ws: [c.ws[j], c.ws[j]], x })
+        }
+        meter.project()
+        ys = c.dev.run_experts_ws(jobs.view_of()) catch { why => fail .Driver(why) }
+    } else {
+        let jobs: Vec<k80.Expert> = []
+        for call in calls {
+            let .Some(home) = c.homes[call.matrix].clone() else { return false }
+            let .Full(plans) = home.stored else { fail .Unusable("mixed full and weight-only homes") }
+            let x = [v.to_bits() for v in stage.inputs[call.input]]
+            inputs.push(x.clone())
+            jobs.push(k80.Expert { plans, x })
+        }
+        meter.project()
+        ys = c.dev.run_experts(jobs.view_of()) catch { why => fail .Driver(why) }
+    }
+    for j in 0..count {
+        let id = calls[j].matrix
+        meter.call(start + j, id, w.index.tensors[id])
+        out.push(c.checked(w, id, inputs[j].clone(), ys[j].clone(), mut meter)?)
+    }
+    true
+}
+
+priv fn Card.project(mut c: Card, w: decode.Weights, id: u64, x: [f32], mut meter: Meter) -> Vec<f32> needs { cuda.Api, Recorder, std.tasks.Tasks } fails { Stop } {
+    c.place(w, id, mut meter)?
+    let .Some(home) = c.homes[id].clone() else { fail .Unusable("a matrix without a place") }
+    let bits = [v.to_bits() for v in x]
+    meter.project()
+    let y = match home.stored {
+        .Full(plans) => c.dev.run_dual_projection(plans, bits) catch { why => fail .Driver(why) }
+        .Weights(weights) => c.dev.run_dual_projection_ws(weights, [c.ws[0], c.ws[0]], bits) catch { why => fail .Driver(why) }
+    }
+    c.checked(w, id, bits, move y, mut meter)?
+}
+
+priv fn Card.checked(mut c: Card, w: decode.Weights, id: u64, bits: Vec<u32>, move y: Vec<u32>, mut meter: Meter)
+    -> Vec<f32> needs { cuda.Api, Recorder, std.tasks.Tasks } fails { Stop } {
+    c.work.projections += 1
+    meter.count(c.work, c.dev.last_pace())
+    let rows = w.index.tensors[id].rows
+    if rows < 256 {
+        // Both dies did all of it.
+        if y.len() != 2 * rows { fail .Unusable("an answer of ${y.len()} rows") }
+        for i in 0..rows { if y[i] != y[rows + i] { fail .Mismatch { matrix: id, row: i } } }
+        y.truncate(rows)
+    }
+    if y.len() != rows { fail .Unusable("an answer of ${y.len()} rows") }
+    if c.replay {
+        meter.replay()
+        if c.parallel_replay {
+            let r = reference(w, id, bits, y.len(), c.exact)?
+            let source = w.data(id)
+            let groups = r.rows / 128
+            let done: u64 = 0
+            while done < groups {
+                // Check lease between bounded rounds on the owning thread (no driver calls).
+                let _ = c.dev.lease_pace() catch { why => fail .Driver(why) }
+                compare_round(r, source, id, mut done, groups, y, mut meter)?
+            }
+        } else {
+            compare(w, id, bits, y, mut meter, c.exact)?
+        }
+        c.work.checked_rows += rows
+        meter.count(c.work, c.dev.last_pace())
+    }
+    [std.f32.from_bits(v) for v in y]
+}
+
+/// Puts both halves of a matrix on the dies, if they aren't there. Older matrices may have to go. Nothing runs at this time,
+/// so nobody reads what is written over.
+priv fn Card.place(mut c: Card, w: decode.Weights, id: u64, mut meter: Meter) needs { cuda.Api, Recorder } fails { Stop } {
+    if c.homes[id].is_some() { return }
+    let t = w.index.tensors[id]
+    let .Packed(f) = t.kind else { fail .Unusable("not a packed matrix") }
+    let masked = !w.mask(id).is_empty()
+    let halves = split(t.rows)
+    let serial = c.serial
+    c.serial += 1
+    let need_bytes = [
+        if c.shared_ws { half_weight_bytes(t, halves[0].1, masked)? } else { half_bytes(t, halves[0].1, masked)? }
+        if c.shared_ws { half_weight_bytes(t, halves[1].1, masked)? } else { half_bytes(t, halves[1].1, masked)? }
+    ]
+    let ats: [u64; 2] = [0, 0]
+    for side in 0..2 {
+        let gone: Vec<Stay> = []
+        let .Some(at) = c.rings[side].take(id, serial, need_bytes[side], mut gone) else {
+            fail .Unusable("${w.index.names[id]} is larger than the bank")
+        }
+        for g in gone { c.forget(g) }
+        ats[side] = at
+    }
+    if c.shared_ws {
+        let plans = [
+            k80.plan_weights(f.code, halves[0].1, t.inputs, 0, masked, ats[0]) catch { why => fail .Driver(why) }
+            k80.plan_weights(f.code, halves[1].1, t.inputs, 0, masked, ats[1]) catch { why => fail .Driver(why) }
+        ]
+        meter.count(c.work, c.dev.last_pace())
+        for side in 0..2 {
+            let die: k80.Die = if side == 0 { .Zero } else { .One }
+            meter.half(die)
+            c.upload_weights(die, plans[side], w, id, halves[side].0, mut meter) catch { why => fail .Driver(why) }
+        }
+        c.homes[id] = .Some(Home { serial, stored: .Weights(plans) })
+    } else {
+        let plans = [
+            k80.plan_part(f.code, halves[0].1, t.inputs, 0, masked, ats[0]) catch { why => fail .Driver(why) }
+            k80.plan_part(f.code, halves[1].1, t.inputs, 0, masked, ats[1]) catch { why => fail .Driver(why) }
+        ]
+        meter.count(c.work, c.dev.last_pace())
+        for side in 0..2 {
+            let die: k80.Die = if side == 0 { .Zero } else { .One }
+            meter.half(die)
+            c.upload(die, plans[side], w, id, halves[side].0, mut meter) catch { why => fail .Driver(why) }
+        }
+        c.homes[id] = .Some(Home { serial, stored: .Full([plans[0].clone(), plans[1].clone()]) })
+    }
+    c.work.placed += 1
+    meter.count(c.work, c.dev.last_pace())
+}
+
+/// A matrix is gone with the first of its halves. The other one may leave its ring later, when the matrix is back already.
+priv fn Card.forget(mut c: Card, stay: Stay) {
+    if c.homes[stay.matrix] is .Some(home) && home.serial == stay.serial {
+        c.homes[stay.matrix] = .None
+        c.work.evicted += 1
+    }
+}
+
+/// Words of weights on their way to the driver. The file is mapped, so this is what a load takes of the host.
+const CHUNK: u64 = 1 << 20
+
+priv fn Card.upload_streams(mut c: Card, die: k80.Die, streams_off: u64, streams_bytes: u64, code: u64, rows: u64, w: decode.Weights, id: u64, first: u64, mut meter: Meter)
+    needs { cuda.Api, Recorder } fails { k80.Fault } {
+    let t = w.index.tensors[id]
+    // The file has [inputs / 16][rows / 16][words]. Eight tiles, 16 inputs by 128 rows, are what version 4 reorders as one.
+    let source = w.data(id)
+    let slab = 8 * k80.TILE_WORDS[code]
+    let most = CHUNK / slab * slab
+    let chunk: Vec<u32> = Vec.with_capacity(std.num.min(most, streams_bytes / 4))
+    let sent = streams_off
+    for column in 0..t.inputs / 16 {
+        let from = (column * (t.rows / 128) + first / 128) * slab
+        let done: u64 = 0
+        while done < rows / 128 * slab {
+            let n = std.num.min(most - chunk.len(), rows / 128 * slab - done)
+            for i in 0..n { chunk.push(std.bytes.load_u32_le(source, 4 * (from + done + i))) }
+            done += n
+            if chunk.len() == most {
+                meter.step(16 * column)
+                c.send(die, mut sent, mut chunk, slab, code, mut meter)?
+            }
+        }
+    }
+    meter.step(t.inputs)
+    if !chunk.is_empty() { c.send(die, mut sent, mut chunk, slab, code, mut meter)? }
+}
+
+priv fn Card.upload(mut c: Card, die: k80.Die, p: k80.PartPlan, w: decode.Weights, id: u64, first: u64, mut meter: Meter)
+    needs { cuda.Api, Recorder } fails { k80.Fault } {
+    c.upload_streams(die, p.streams, p.streams_bytes, p.code, p.rows, w, id, first, mut meter)?
+    let end = first + p.rows
+    let whole = w.mask(id)
+    let mask = if whole.is_empty() { whole } else { whole[first..end] }
+    let scales = words(w.row_scales(id)[4 * first..4 * end])
+    let input_signs = words(w.input_signs(id))
+    let output_signs = words(w.output_signs(id)[first / 8..end / 8])
+    meter.load(.Upload)
+    c.dev.upload_part_metadata(die, p, scales, input_signs, output_signs, mask)?
+    c.work.sent += 4 * (scales.len() + input_signs.len() + output_signs.len()) + mask.len()
+}
+
+priv fn Card.upload_weights(mut c: Card, die: k80.Die, p: k80.WeightPlan, w: decode.Weights, id: u64, first: u64, mut meter: Meter)
+    needs { cuda.Api, Recorder } fails { k80.Fault } {
+    c.upload_streams(die, p.streams, p.streams_bytes, p.code, p.rows, w, id, first, mut meter)?
+    let end = first + p.rows
+    let whole = w.mask(id)
+    let mask = if whole.is_empty() { whole } else { whole[first..end] }
+    let scales = words(w.row_scales(id)[4 * first..4 * end])
+    let input_signs = words(w.input_signs(id))
+    let output_signs = words(w.output_signs(id)[first / 8..end / 8])
+    meter.load(.Upload)
+    c.dev.upload_weight_metadata(die, p, scales, input_signs, output_signs, mask)?
+    c.work.sent += 4 * (scales.len() + input_signs.len() + output_signs.len()) + mask.len()
+}
+
+/// Leaves the meter where the next words are read.
+priv fn Card.send(mut c: Card, die: k80.Die, mut at: u64, mut chunk: Vec<u32>, slab: u64, code: u64, mut meter: Meter)
+    needs { cuda.Api, Recorder } fails { k80.Fault } {
+    let rows = chunk.len() / slab * 128
+    meter.load(.Order)
+    k80.reorder_streams(mut chunk, rows, 16, code)?
+    meter.load(.Upload)
+    c.dev.upload_u32_chunked(die, at, chunk.view_of())?
+    at += 4 * chunk.len()
+    c.work.sent += 4 * chunk.len()
+    chunk.clear()
+    meter.load(.Read)
+}

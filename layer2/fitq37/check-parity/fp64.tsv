@@ -1,0 +1,20 @@
+# Shortest distances of the FP64 forms in NVIDIA's code, in cycles. Made by fp64.py from the listings of fp64.cu.
+# instruction	dependency	place	cycles	kernel	from	to
+DADD	next	any	1	streams	0x290	0x298
+DADD	read	register	10	streams	0x298	0x2b8
+DADD	write after read	flag	1	guarded	0x188	0x190
+DADD	write after read	register	1	streams	0x310	0x318
+DADD	write again	register	10	streams	0x298	0x2b8
+DMUL	next	any	1	streams	0x148	0x150
+DMUL	read	register	10	streams	0x118	0x138
+DMUL	write after read	register	3	streams	0x4b8	0x4c8
+DMUL	write again	register	10	streams	0x5a8	0x5b8
+F2F.F32.F64	next	any	1	streams	0x160	0x168
+F2F.F32.F64	read	register	9	streams	0x510	0x538
+F2F.F32.F64	write after read	register	1	streams	0x1f0	0x1f8
+F2F.F32.F64	write again	register	9	streams	0x618	0x648
+F2F.F64.F32	next	any	1	streams	0x108	0x110
+F2F.F64.F32	read	register	9	streams	0x108	0x120
+F2F.F64.F32	write after read	register	1	total	0xb0	0xb8
+F2F.F64.F32	write again	register	9	streams	0x170	0x188
+conversions	apart	any	4			

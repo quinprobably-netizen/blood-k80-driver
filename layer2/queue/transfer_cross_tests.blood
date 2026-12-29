@@ -1,0 +1,129 @@
+namespace queue
+
+/// `edge_layout` of k80/layout.blood written out: first word and words of die 0, the same of die 1, pitch of one row and of more.
+priv fn edges() -> Vec<(Edge, [u64; 6])> {
+    [
+        (.Router, [0, 640, 640, 640, 1280, 1280]), (.Mixer, [0, 3072, 4608, 3072, 7680, 9216])
+        (.MixerExperts, [0, 3840, 3840, 3840, 7680, 9216]), (.AttentionZero, [0, 3840, 3840, 768, 7680, 9216])
+        (.AttentionOne, [3072, 768, 3840, 3840, 7680, 9216]), (.Dense, [0, 3072, 6144, 3072, 9216, 9216])
+        (.Shared, [0, 4608, 4608, 4608, 9216, 9216])
+    ]
+}
+
+/// An array of one die. No two words are the same. What the die gives away is finite, and all else is a NaN, also what the
+/// peer's part will replace.
+priv fn array(w: [u64; 6], die: u64, rows: u64) -> Vec<u8> {
+    let pitch = if rows == 1 { w[4] } else { w[5] }
+    let out = std.bytes.Bytes.with_capacity(4 * rows * pitch)
+    for i in 0..rows * pitch {
+        let gives = i % pitch >= w[2 * die] && i % pitch < w[2 * die] + w[2 * die + 1]
+        out.push_u32_le((if gives { 0x3f000000 } else { 0x7fa00000 }) | die.to_u32() << 31 | i.to_u32())
+    }
+    out.into_vec()
+}
+
+/// What `mine` has to be afterwards, word by word and without `Edge.layout`.
+priv fn merged(w: [u64; 6], peer: u64, rows: u64, mine: [u8], theirs: [u8]) -> Vec<u8> {
+    let pitch = if rows == 1 { w[4] } else { w[5] }
+    let out = std.bytes.Bytes.with_capacity(mine.len())
+    for i in 0..rows * pitch {
+        let comes = i % pitch >= w[2 * peer] && i % pitch < w[2 * peer] + w[2 * peer + 1]
+        out.push_u32_le(std.bytes.load_u32_le(if comes { theirs } else { mine }, 4 * i))
+    }
+    out.into_vec()
+}
+
+priv struct Pair {
+    host: submission.Host
+    left: Session
+    right: Session
+}
+
+priv fn pair(patience: u64, zero: u64, one: u64) -> Pair needs { Kernel } fails { Stopped } {
+    let p = Pair { host: submission.Host.new(), left: Session.new(patience), right: Session.new(patience) }
+    p.left.open(mut p.host, zero, 1)?
+    p.right.open(mut p.host, one, 2)?
+    p
+}
+
+/// Calls that open both sessions. The exchange comes behind them.
+const BOTH_OPEN: u64 = 16
+
+// Launches and exchanges take turns in the same sessions. Memory comes back and is used again, addresses are not, and the
+// kernel may make a buffer larger than anybody asked.
+test "exchanges between launches" {
+    let m = mock(submission.Card {})
+    defer done(move m)
+    m.with { mut k => k.grow = .Some((0, 0x60000)) }
+    let (edge, w) = edges()[4]
+    provide { Kernel.Pretended(m) } {
+        let p = pair(1000, 0, 1)?
+        for rows in [2u64, 1, 2] {
+            // The first buffer of all is the large one.
+            let more: u64 = if p.left.next == FIRST_AT { 0x60000 } else { 0 }
+            let at = p.left.next
+            let named = p.left.names
+            let a = array(w, 0, rows)
+            let b = array(w, 1, rows)
+            let (x, y) = exchange(mut p.left, mut p.right, edge, rows, a, b)?
+            assert x == merged(w, 1, rows, a, b) && y == merged(w, 0, rows, b, a)
+            assert p.left.next >= at + x.len() + more + STEP && p.left.names == named + 2
+            for kernel in ["dequant", "unsigned_offset"] {
+                let request = wanted(kernel, 33)
+                let want = submission.expected(kernel, request)
+                assert p.left.run(mut p.host, request.clone())?.bytes == want
+                assert p.right.run(mut p.host, move request)?.bytes == want
+            }
+        }
+        p.right.close(mut p.host)?
+        p.left.close(mut p.host)?
+        assert p.left.lost.len() == 0 && p.right.lost.len() == 0
+    }
+    m.with { mut k => assert taken(k) == 0 && k.hazards.len() == 0 && k.races.len() == 0 && k.log.len() == 0 }
+}
+
+/// The mock, but one bit of what this call carries is wrong.
+priv layer Kernel.Flipping(at: view std.sync.Mutex<Mock>, call: u64, bit: u64): Kernel needs { Kernel } {
+    fn store(file: u64, window: u64, from: u64, bytes: [u8]) fails { Trouble } {
+        let now = at.with { mut k => k.calls.len() }
+        let sent = bytes.to_vec()
+        if now == call { sent[bit / 8 % bytes.len()] ^= (1u32 << (bit % 8).to_u32()).to_u8() }
+        Kernel.store(file, window, from, sent)?
+    }
+    fn load(file: u64, window: u64, from: u64, bytes: u64) -> Vec<u8> fails { Trouble } {
+        let now = at.with { mut k => k.calls.len() }
+        let got = Kernel.load(file, window, from, bytes)?
+        if now == call { got[bit / 8 % bytes] ^= (1u32 << (bit % 8).to_u32()).to_u8() }
+        got
+    }
+    ..
+}
+
+// In every copy, also where no part goes: the first bit, the last and some between.
+test "one wrong bit in any copy" {
+    let (edge, w) = edges()[0]
+    let a = array(w, 0, 2)
+    let b = array(w, 1, 2)
+    let copies: u64 = 0
+    for i in 0u64..22 {
+        for bit in [0u64, 31, 8 * 2560, 8 * 5120 + 7, 8 * 10240 - 1] {
+            let m = mock(submission.Card {})
+            defer done(move m)
+            provide { Kernel.Pretended(m) } {
+                provide { Kernel.Flipping(m, BOTH_OPEN + i, bit) } {
+                    let p = pair(10, 0, 1)?
+                    let got = try exchange(mut p.left, mut p.right, edge, 2, a, b)
+                    let copied = false
+                    m.with { mut k => copied = k.calls[BOTH_OPEN + i] == "store" || k.calls[BOTH_OPEN + i] == "load" }
+                    if copied {
+                        assert got is .Err(Stopped.Host(.NotWritten(_)))
+                        assert p.left.over && p.right.over
+                        copies += 1
+                    } else { assert got.is_ok() }
+                }
+            }
+            m.with { mut k => assert taken(k) == 0 }
+        }
+    }
+    assert copies == 14 * 5
+}

@@ -1,0 +1,126 @@
+namespace decoder_math
+
+// decoder-math code OP | registers OP | blocks OP ROWS WIDTH COUNT | oracle OP
+// The code of the decoder kernels for check.py, and the same results from the functions that the host uses today.
+
+priv const USAGE: str = """
+usage: decoder-math code OP                         the code section, 64-bit little-endian words
+       decoder-math registers OP
+       decoder-math blocks OP ROWS WIDTH COUNT      the grid. COUNT is 0 for all but gather
+       decoder-math oracle OP                       rows, width, count and factor bits, then A and B, all as 32-bit words
+                                                    on standard input. The words of y on standard output
+OP is dot, mix, scale, rank or gather.
+Exit 0 done, 1 reading or writing failed, 2 refused with nothing on standard output.
+"""
+
+@derive(Copy)
+priv enum Bad { Usage, Input }
+
+priv fn op_of(name: str) -> fitq37.MathOp fails { Bad } {
+    match name {
+        "dot" => .Dot,
+        "mix" => .Mix,
+        "scale" => .Scale,
+        "rank" => .Rank,
+        "gather" => .Gather,
+        _ => fail .Usage,
+    }
+}
+
+priv fn size(text: str) -> u64 fails { Bad } { std.num.parse_u64(text) catch { _ => fail .Usage } }
+
+priv fn numbers(words: [u32]) -> Vec<f32> { [f32.from_bits(w) for w in words] }
+
+/// What the host computes, with decode/math.blood wherever that has a function for it.
+priv fn oracle(op: fitq37.MathOp, words: [u32]) -> Vec<u32> fails { Bad, fitq37.Refused } {
+    if words.len() < 4 { fail Bad.Input }
+    let rows = words[0].to_u64()
+    let width = words[1].to_u64()
+    let count = words[2].to_u64()
+    let _ = fitq37.math_blocks(op, rows, width, count)?
+    let others = match op {
+        .Dot | .Scale => width,
+        .Mix | .Rank => rows,
+        .Gather => count,
+    }
+    if words.len() != 4 + rows * width + others { fail Bad.Input }
+    let left = words[4..(4 + rows * width)]
+    let right = words[(4 + rows * width)..]
+    if op == .Gather {
+        let y: Vec<u32> = []
+        for n in right {
+            if n.to_u64() >= rows { fail Bad.Input }
+            for w in left[(n.to_u64() * width)..((n.to_u64() + 1) * width)] { y.push(w) }
+        }
+        return y
+    }
+    let a = numbers(left)
+    let b = numbers(right)
+    let y: Vec<f32> = match op {
+        .Dot => [decode.dot(a.view_of()[(r * width)..((r + 1) * width)], b) for r in 0..rows],
+        .Mix => {
+            let sum: Vec<f32> = Vec.filled(width, 0.0)
+            for r in 0..rows { decode.add_scaled(mut sum, b[r], a.view_of()[(r * width)..((r + 1) * width)]) }
+            sum
+        },
+        .Scale => {
+            let k = f32.from_bits(words[3])
+            // The last line of decode.rms.
+            [a[i] * (k * b[i]) for i in 0..width]
+        },
+        _ => {
+            let place: Vec<u32> = Vec.filled(rows, 0)
+            let liked: Vec<f32> = [a[i] + b[i] for i in 0..rows]
+            let sorted = decode.ranked(liked)
+            for n in 0..rows { place[sorted[n]] = n.to_u32() }
+            return place
+        },
+    }
+    [v.to_bits() for v in y]
+}
+
+priv fn answer(args: [str]) -> std.bytes.Bytes needs { std.sys.Stdio } fails { Bad, fitq37.Refused, std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    if args.len() < 2 { fail Bad.Usage }
+    let op = op_of(args[1])?
+    if args[0] == "code" && args.len() == 2 {
+        for w in fitq37.math_code(op)?.words { out.push_u64_le(w) }
+    } else if args[0] == "registers" && args.len() == 2 {
+        out.push_str("${fitq37.math_code(op)?.registers}\n")
+    } else if args[0] == "blocks" && args.len() == 5 {
+        out.push_str("${fitq37.math_blocks(op, size(args[2])?, size(args[3])?, size(args[4])?)?}\n")
+    } else if args[0] == "oracle" && args.len() == 2 {
+        let data = std.sys.Stdio.read_all_bytes(1 << 30)?
+        if data.len() % 4 != 0 { fail Bad.Input }
+        let words = [std.bytes.load_u32_le(data.view_of(), 4 * i) for i in 0..(data.len() / 4)]
+        for w in oracle(op, words)? { out.push_u32_le(w) }
+    } else { fail Bad.Usage }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let out = answer(std.os.args())?
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("decoder-math: reading or writing failed")
+                return 1
+            },
+            fitq37.Refused.Input | Bad.Input => {
+                std.sys.Stdio.eprintln("decoder-math: refused, sizes or input")
+                return 2
+            },
+            Bad.Usage => {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            },
+            fitq37.Refused.Name | fitq37.Refused.Selection | fitq37.Refused.Operand { .. } | fitq37.Refused.Registers | fitq37.Refused.Wait { .. } => {
+                std.sys.Stdio.eprintln("decoder-math: refused by the compiler")
+                return 2
+            },
+        }
+        0
+    }
+}

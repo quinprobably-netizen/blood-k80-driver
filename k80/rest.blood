@@ -1,0 +1,236 @@
+/// Energy feed-forward joule/duty-cycle pacing for dual-die Tesla K80 FITQ2 kernel v4.
+///
+/// Tracks expected active energy (Joules above idle) per GK210 die across a stretch of work,
+/// converts that energy against the guard lease pace percentage `pct` (`1..=100`, from
+/// `K80.lease_pace()`) and per-die reference power (`63 W` die 0, `66 W` die 1), and computes
+/// coupled card rest debt with bounded credit (`0.005 s`) and time-based fallback.
+///
+/// Compared bit for bit against `grouped-cal/rest.hpp` in verify_parity.sh.
+namespace k80
+
+/// Reference active power above idle on die 0 (W, fq6 lm_head).
+pub const Rest.REF_W0: f64 = 63.0
+
+/// Reference active power above idle on die 1 (W, fq6 lm_head).
+pub const Rest.REF_W1: f64 = 66.0
+
+/// Maximum energy credit carried into subsequent hot stretches (seconds).
+pub const Rest.CREDIT: f64 = 0.005
+
+/// Maximum single sleep slice (ms), well below `MAX_LEASE_AGE_MS = 480`, so callers can
+/// re-check `K80.lease_pace()` between slices during longer rests.
+pub const Rest.SLICE_MAX_MS: u64 = 100
+
+/// Exact C++ `std::max(a, b)` semantics: `(a < b) ? b : a`.
+priv fn fmax_cpp(a: f64, b: f64) -> f64 {
+    if a < b { b } else { a }
+}
+
+/// Dual-die energy and rest-debt accumulator.
+@derive(Copy, Eq, Show)
+pub struct Rest {
+    pub debt: [f64; 2]
+    pub joules: [f64; 2]
+    priv accounted: bool
+    pub ended: f64
+}
+
+pub fn Rest.new() -> Rest {
+    Rest { debt: [0.0, 0.0], joules: [0.0, 0.0], accounted: false, ended: 0.0 }
+}
+
+pub fn Rest.ref_w(die: Die) -> f64 {
+    if die == .Zero { Rest.REF_W0 } else { Rest.REF_W1 }
+}
+
+/// Debt after `seconds` without new work: decays positive debt down to `0.0` and leaves credit unchanged.
+pub fn Rest.idled(debt_s: f64, seconds: f64) -> f64 {
+    if debt_s > 0.0 { fmax_cpp(0.0, debt_s - seconds) } else { debt_s }
+}
+
+/// Joules-per-weight scaling ratio of kernel v4 over v3p by FITQ2 code (`0..=8`).
+/// Unknown codes default conservatively to code `8` (`fq6`).
+pub fn Rest.v4(code: u64) -> f64 {
+    match code {
+        0 | 1 | 2 | 3 => 547.0 / 569.0
+        4 => 351.0 / 361.0
+        5 => 381.0 / 415.0
+        6 | 7 => 433.0 / 440.0
+        _ => 427.0 / 476.0
+    }
+}
+
+/// Expected active energy per weight (`pJ/weight`) by die, FITQ2 code (`0..=8`), and 1-token vs 8-token reading.
+/// Unknown codes default conservatively to heaviest measured code (`8 = fq6`).
+pub fn Rest.pj_per_weight(die: Die, code: u64, eight: bool) -> f64 {
+    let pj_one_0: [f64; 9] = [242.0, 272.0, 280.0, 306.0, 345.0, 399.0, 424.0, 441.0, 457.0]
+    let pj_one_1: [f64; 9] = [256.0, 288.0, 296.0, 323.0, 361.0, 415.0, 440.0, 458.0, 476.0]
+    // The calibrated batch estimates already include the v4 kernel choice.
+    let pj_eight_0: [f64; 9] = [90.0, 96.0, 99.0, 103.0, 107.0, 114.0, 108.0, 109.0, 118.0]
+    let pj_eight_1: [f64; 9] = [94.0, 100.0, 104.0, 107.0, 110.0, 118.0, 115.0, 119.0, 125.0]
+    let c: u64 = if code < 9 { code } else { 8 }
+    if eight {
+        if die == .Zero { pj_eight_0[c] } else { pj_eight_1[c] }
+    } else {
+        let base = if die == .Zero { pj_one_0[c] } else { pj_one_1[c] }
+        base * Rest.v4(c)
+    }
+}
+
+/// Expected active energy per weight (`pJ/weight`) for routed expert batches (`w1` vs `w2`).
+pub fn Rest.pj_expert(die: Die, w2: bool) -> f64 {
+    let pj_w1: [f64; 2] = [271.0, 289.0]
+    let pj_w2: [f64; 2] = [267.0, 280.0]
+    let d = die.index()
+    if w2 { pj_w2[d] * (269.0 / 280.0) } else { pj_w1[d] * (278.0 / 289.0) }
+}
+
+/// Default non-projection active power above idle (W) per die.
+pub fn Rest.other_w(die: Die) -> f64 {
+    if die == .Zero { 17.0 } else { 18.0 }
+}
+
+/// Per-token base non-projection energy (40 layers, short context `m <= 64`, resident-v2 + rotations).
+pub fn Rest.j_other_base(die: Die) -> f64 {
+    if die == .Zero { 0.085 } else { 0.088 }
+}
+
+/// Per-token estimate in joules, interpolated from one token to the fitted 64-token batch.
+pub fn Rest.j_other_batch(die: Die, tokens: u64) -> f64 {
+    let n = std.num.min(64u64, std.num.max(1u64, tokens))
+    let full: f64 = if die == .Zero { 0.0125 } else { 0.0260 }
+    full + (Rest.j_other_base(die) - full) * (64 - n).to_f64() / 63.0
+}
+
+/// Extra non-projection energy (Joules) for one MQA owner layer at 0-based position `pos` above `m <= 64`.
+pub fn Rest.j_mqa_extra(die: Die, pos: u64) -> f64 {
+    let d = die.index()
+    if pos < 64 { return 0.0 }
+    let m: u64 = if pos < 2047 { pos + 1 } else { 2048 }
+    let attn_full: [f64; 2] = [0.00191, 0.00203]
+    let j = attn_full[d] * ((m - 64).to_f64() / (2048.0 - 64.0))
+    if pos >= 2048 {
+        let long_fixed: [f64; 2] = [0.00127, 0.00119]
+        let score_16k: [f64; 2] = [0.00474, 0.00500]
+        let pos1 = if pos < std.u64.MAX { (pos + 1).to_f64() } else { pos.to_f64() + 1.0 }
+        j += long_fixed[d] + score_16k[d] * (pos1 / 16384.0)
+    }
+    j
+}
+
+/// Adds a packed projection launch: `weights = rows * cols * tokens_in_launch`.
+pub fn Rest.add_projection(mut r: Rest, die: Die, weights: f64, code: u64, eight: bool) {
+    if !(weights > 0.0) { return }
+    r.joules[die.index()] += weights * Rest.pj_per_weight(die, code, eight) * 1e-12
+}
+
+/// Adds a routed expert batch (`fitq_many` with mixed codes `0..3`).
+pub fn Rest.add_experts(mut r: Rest, die: Die, weights: f64, w2: bool) {
+    if !(weights > 0.0) { return }
+    r.joules[die.index()] += weights * Rest.pj_expert(die, w2) * 1e-12
+}
+
+/// Adds non-projection kernel work: `watts * seconds`.
+pub fn Rest.add_kernel(mut r: Rest, die: Die, watts: f64, seconds: f64) {
+    if !(watts > 0.0) || !(seconds > 0.0) { return }
+    r.joules[die.index()] += watts * seconds
+}
+
+/// Adds non-projection kernel work using `Rest.other_w(die)`.
+pub fn Rest.add_other(mut r: Rest, die: Die, seconds: f64) {
+    r.add_kernel(die, Rest.other_w(die), seconds)
+}
+
+/// Adds precomputed expected Joules directly.
+pub fn Rest.add_joules(mut r: Rest, die: Die, j: f64) {
+    if !(j > 0.0) { return }
+    r.joules[die.index()] += j
+}
+
+/// Use only when all unpriced launches in this stretch were charged with other work.
+/// Their time reduces outstanding debt but cannot earn credit.
+pub fn Rest.mark_accounted(mut r: Rest) {
+    r.accounted = true
+}
+
+/// Discards the current stretch's charges and accounting flag, preserving debt and time.
+pub fn Rest.clear_stretch(mut r: Rest) {
+    r.joules = [0.0, 0.0]
+    r.accounted = false
+}
+
+/// Seconds of rest currently owed at monotonic timestamp `now` (seconds) without mutating state.
+pub fn Rest.owed(r: Rest, now: f64) -> f64 {
+    let elapsed = fmax_cpp(0.0, now - r.ended)
+    fmax_cpp(
+        fmax_cpp(0.0, r.debt[0] - elapsed),
+        fmax_cpp(0.0, r.debt[1] - elapsed)
+    )
+}
+
+/// Seconds to sleep before work starting at `now`. Amounts below `0.1 ms` are carried over.
+pub fn Rest.settle(mut r: Rest, now: f64) -> f64 {
+    let elapsed = fmax_cpp(0.0, now - r.ended)
+    r.debt[0] = Rest.idled(r.debt[0], elapsed)
+    r.debt[1] = Rest.idled(r.debt[1], elapsed)
+    if now > r.ended { r.ended = now }
+    let sleep_s = fmax_cpp(r.debt[0], r.debt[1])
+    if sleep_s < 0.0001 { return 0.0 }
+    r.debt[0] = Rest.idled(r.debt[0], sleep_s)
+    r.debt[1] = Rest.idled(r.debt[1], sleep_s)
+    sleep_s
+}
+
+/// Records a completed work stretch `[from, to]` run under guard lease pace `pct` (`1..=100`,
+/// clamped from `0` to `1` and `> 100` to `100`, matching `K80.lease_pace()`).
+/// Falls back to time-based rest for unaccounted stretches with no positive charges.
+pub fn Rest.worked(mut r: Rest, from: f64, to: f64, pct: u32) {
+    let gap = fmax_cpp(0.0, from - r.ended)
+    r.debt[0] = Rest.idled(r.debt[0], gap)
+    r.debt[1] = Rest.idled(r.debt[1], gap)
+    let dt = fmax_cpp(0.0, to - from)
+    let p: u32 = if pct == 0 { 1 } else if pct > 100 { 100 } else { pct }
+    let pf = p.to_f64()
+    if r.joules[0] <= 0.0 && r.joules[1] <= 0.0 && !r.accounted {
+        let rest_s = dt * (100.0 - pf) / pf
+        r.debt[0] = fmax_cpp(0.0, r.debt[0]) + rest_s
+        r.debt[1] = fmax_cpp(0.0, r.debt[1]) + rest_s
+    } else {
+        for die in [Die.Zero, .One] {
+            let d = die.index()
+            if r.joules[d] > 0.0 {
+                let allow = (pf * 0.01) * Rest.ref_w(die)
+                r.debt[d] = fmax_cpp(-Rest.CREDIT, r.debt[d] + r.joules[d] / allow - dt)
+                r.joules[d] = 0.0
+            } else {
+                r.debt[d] = Rest.idled(r.debt[d], dt)
+            }
+        }
+    }
+    r.accounted = false
+    r.ended = to
+}
+
+/// Whole milliseconds of rest owed at `now_s` (ceiling-rounded so callers never under-rest).
+pub fn Rest.owed_ms(r: Rest, now_s: f64) -> u64 {
+    let s = r.owed(now_s)
+    if !(s > 0.0) || !std.f64.is_finite(s) { return 0 }
+    let ms = std.f64.ceil(s * 1000.0)
+    if ms >= 9007199254740991.0 { 9007199254740991 } else { ms.to_u64() }
+}
+
+/// Splits a settled sleep duration (`seconds`) into bounded millisecond slices (`<= Rest.SLICE_MAX_MS`,
+/// i.e. 100 ms, well below `MAX_LEASE_AGE_MS = 480`) so callers can re-check `K80.lease_pace()` between slices.
+/// Total duration is capped at 600,000 ms (10 minutes) to bound allocation on pathological inputs.
+pub fn Rest.sleep_slices_ms(seconds: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !(seconds > 0.0) || !std.f64.is_finite(seconds) { return out }
+    let raw = std.f64.ceil(seconds * 1000.0)
+    let remain: u64 = if raw >= 600000.0 { 600000 } else { raw.to_u64() }
+    while remain > 0 {
+        let step = std.num.min(remain, Rest.SLICE_MAX_MS)
+        out.push(step)
+        remain -= step
+    }
+    out
+}

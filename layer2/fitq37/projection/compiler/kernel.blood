@@ -1,0 +1,159 @@
+namespace fitq37
+
+// From a kernel to its code section.
+
+pub fn Kernel.name(k: Kernel) -> str {
+    match k {
+        .Input => "fitq_input",
+        .Project(.Fq1p5) => "fitq_project_fq1p5",
+        .Project(.Fq1p75) => "fitq_project_fq1p75",
+        .Project(.Fq2) => "fitq_project_fq2",
+        .Project(.Fq2p5) => "fitq_project_fq2p5",
+        .Project(.Fq4) => "fitq_project_fq4",
+        .Project(.Fq4p5) => "fitq_project_fq4p5",
+        .Project(.Fq5) => "fitq_project_fq5",
+        .Project(.Fq5p5) => "fitq_project_fq5p5",
+        .Project(.Fq6) => "fitq_project_fq6",
+    }
+}
+
+/// In the order of the format codes 0 to 8.
+pub const ALL: [Kernel; 10] = [
+    .Input, .Project(.Fq1p5), .Project(.Fq1p75), .Project(.Fq2), .Project(.Fq2p5), .Project(.Fq4), .Project(.Fq4p5), .Project(.Fq5)
+    .Project(.Fq5p5), .Project(.Fq6)
+]
+
+pub fn kernel(name: str) -> Kernel fails { Refused } {
+    for k in ALL { if k.name() == name { return k } }
+    fail .Name
+}
+
+/// A finished code section. Nothing here has run on a card. The launch is 32 lanes and one warp a block, one block for
+/// each 128 rows (or inputs) along x, and no shared memory. Any other shape ends without a store.
+pub struct Built {
+    pub kernel: Kernel
+    /// The vectors that a launch projects: 1, or 2 from `build_pair`. Kernel, vectors and order together name a program.
+    pub vectors: u64
+    pub order: Order
+    /// Control words, instructions and the ending, a multiple of 64 bytes.
+    pub words: Vec<u64>
+    pub registers: u64
+    /// Instructions without the ending, and the bytes at which the EXITs and the reads of the block number are.
+    pub count: u64
+    pub exits: Vec<u64>
+    pub block_reads: Vec<u64>
+    /// Cycles after each instruction.
+    pub waits: Vec<u64>
+}
+
+/// Every eighth word is a control word.
+priv fn address_of(n: u64) -> u64 { 8 * (n + n / 7 + 1) }
+
+const SELF_BRANCH: u64 = 0x12007ffffc1c003c
+const NOP: u64 = 0x85800000001c3c02
+
+@overflow(wrap)
+priv fn distance(target: u64, at: u64) -> u64 { (target - (at + 8)) & 0xffffff }
+
+/// The kernel for one vector.
+pub fn build(k: Kernel) -> Built fails { Refused } { compile(k, 1)? }
+
+/// The fused kernel for two vectors with one set of weights. It takes the launch of `build(k)`: the same grid, block and
+/// arguments, and 2 in c[0x0][0x18c]. With anything else there it ends without a load or a store. x, y and the scratch
+/// hold the first vector and then the second one without a gap, which makes inputs, rows and inputs + 128 words for each.
+/// Streams, scales, signs and mask are there once, for both. Each vector gets the bits that `build(k)` gives it alone.
+pub fn build_pair(k: Kernel) -> Built fails { Refused } { compile(k, 2)? }
+
+/// The kernel for 1 or 2 vectors in the order of the original engine. It takes the launch of `build(k)`, or of `build_pair(k)`
+/// for two.
+pub fn build_compat(k: Kernel, vectors: u64) -> Built fails { Refused } {
+    if vectors != 1 && vectors != 2 { fail .Name }
+    compile(k, vectors, .Compat)?
+}
+
+priv fn compile(k: Kernel, vectors: u64, order: Order = .Card) -> Built fails { Refused } {
+    let d = source(k, vectors, order)
+    // More registers cost nothing with one warp a block. Only the kernels that came first keep to few.
+    let fused = vectors > 1 || order == .Compat
+    let blocks = [arrange(b, if fused { REACH_FUSED } else { REACH }) for b in d.blocks]
+    let registers = place_values(mut blocks, (d.next - VIRTUAL) / 4, fused)?
+    let b = finish(k, blocks, registers)?
+    b.vectors = vectors
+    b.order = order
+    b
+}
+
+/// The name of a program. A fused one has the number of its vectors behind the first word, as in fitq_project2_fq4.
+priv fn name_of(k: Kernel, vectors: u64, order: Order = .Card) -> str {
+    let one = k.name()
+    if order == .Compat { return "fitq_compat${name_of(k, vectors)[4..]}" }
+    if vectors == 1 { return one }
+    let head: u64 = if k == .Input { "fitq_input".len() } else { "fitq_project".len() }
+    "${one[0..head]}$vectors${one[head..one.len()]}"
+}
+
+pub fn Built.name(b: Built) -> str { name_of(b.kernel, b.vectors, b.order) }
+
+/// The program of this name, for one vector or for two.
+pub fn program(name: str) -> Built fails { Refused } {
+    for k in ALL {
+        if name_of(k, 1) == name { return build(k)? }
+        if name_of(k, 2) == name { return build_pair(k)? }
+        for vectors in 1..=2 { if name_of(k, vectors, .Compat) == name { return build_compat(k, vectors)? } }
+    }
+    fail .Name
+}
+
+/// Waits, addresses and words for instructions that have their registers.
+priv fn finish(k: Kernel, blocks: Vec<Vec<Inst>>, registers: u64) -> Built fails { Refused } {
+    let waits: Vec<u64> = []
+    for w in waits_of(blocks)? { waits.push(w) }
+    let first: Vec<u64> = []
+    let count: u64 = 0
+    for b in blocks {
+        first.push(count)
+        count += b.len()
+    }
+    let words: Vec<u64> = []
+    let exits: Vec<u64> = []
+    let block_reads: Vec<u64> = []
+    let n: u64 = 0
+    for b in blocks { for i in b {
+        if n % 7 == 0 { words.push(control(waits, n)) }
+        let at = address_of(n)
+        let placed = i
+        if i.op == .Branch {
+            // A target that leads its group is named by the control word in front of it.
+            let to = first[i.imm]
+            placed.imm = distance(if to % 7 == 0 { address_of(to) - 8 } else { address_of(to) }, at)
+        }
+        if i.op == .Exit { exits.push(at) }
+        if i.op == .Special && i.imm != 0x21 { block_reads.push(at) }
+        words.push(pack(placed) catch { Refused.Operand { .. } => fail .Operand { at: n }, _ => ? })
+        n += 1
+    } }
+    // As every listing ends.
+    if n % 7 == 0 { words.push(0x0800000000000000) }
+    words.push(SELF_BRANCH)
+    while words.len() % 8 != 0 { words.push(NOP) }
+    Built { kernel: k, vectors: 1, order: .Card, words, registers, count, exits, block_reads, waits }
+}
+
+priv fn waits_of(blocks: Vec<Vec<Inst>>) -> Vec<u64> fails { Refused } {
+    let out: Vec<u64> = []
+    for b in waits(blocks)? { for w in b { out.push(w) } }
+    out
+}
+
+/// 0x20 + n: the next instruction follows n + 1 cycles later.
+priv fn control(waits: Vec<u64>, from: u64) -> u64 {
+    let w: u64 = 0x0800000000000000
+    for k in 0..7 { if from + k < waits.len() { w |= (0x1f + waits[from + k]) << (2 + 8 * k) } }
+    w
+}
+
+pub fn Built.bytes(b: Built) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for w in b.words { out.push_u64_le(w) }
+    out
+}

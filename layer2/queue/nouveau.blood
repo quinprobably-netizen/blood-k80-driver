@@ -1,0 +1,242 @@
+namespace queue
+
+// Memory, a channel and work for it over the ioctls of nouveau, for Kepler. This file turns operations into bytes and answers
+// into values. session.blood knows no ioctl, so another driver would replace this file: the functions of `Nouveau` are all
+// that a session asks for.
+
+@derive(Copy, Eq, Show)
+pub struct Facts {
+    pub vendor: u64
+    pub device: u64
+    /// The chip that the driver takes it for. A driver can be told to take it for another.
+    pub chipset: u64
+    /// Shader units.
+    pub units: u64
+}
+
+/// Memory of the card in bytes, as the driver counts it.
+@derive(Copy, Eq, Show)
+pub struct VideoMemory {
+    /// What the buffers of all programs together can have.
+    pub all: u64
+    /// What they have now. Page tables and channels are in neither.
+    pub used: u64
+}
+
+/// Memory of one address space.
+@derive(Copy, Eq, Show)
+pub struct Buffer {
+    pub handle: u32
+    /// Where the CPU's mapping of it is to be had.
+    pub window: u64
+    /// What it really has. The kernel may round up.
+    pub bytes: u64
+    /// What `submission.Host` knows it by. A handle would not do: handles start over with every file, and return within one.
+    pub name: u64
+    pub place: submission.Place
+}
+
+/// What the kernel may use of the address space for itself, above everything of ours. The end is Kepler's 40 bits: the
+/// kernel's own check allows 47 (nouveau_uvmm.c:35-37).
+pub const KERNEL_AT: u64 = 0xf000000000
+pub const KERNEL_BYTES: u64 = 0x1000000000
+pub const PAGE: u64 = 0x1000
+const COMPUTE: u64 = 0xa1c0
+const EBUSY: u32 = 16
+const ENODEV: u32 = 19
+
+/// One file of the device, which is one address space with one channel.
+@derive(Copy)
+pub struct Nouveau {
+    priv file: u64
+    priv channel: u64
+}
+
+pub fn Nouveau.open() -> Nouveau needs { Kernel } fails { Trouble } { Nouveau.open_on(0)? }
+pub fn Nouveau.open_on(die: u64) -> Nouveau needs { Kernel } fails { Trouble } { Nouveau { file: Kernel.open_file(die)?, channel: 0 } }
+
+priv fn Nouveau.call(n: Nouveau, p: Packet) -> Record needs { Kernel } fails { Trouble } {
+    match Kernel.ioctl(n.file, p) {
+        .Done(bytes) => {
+            let .Some(r) = Record.from_bytes(p.record.shape, bytes) else { fail .Odd }
+            r
+        }
+        .Refused(errno) => fail .Refused(errno)
+        .Silent => fail .Silent
+    }
+}
+
+priv fn Nouveau.param(n: Nouveau, param: u64) -> u64 needs { Kernel } fails { Trouble } {
+    let p = Packet.new(.GetParam)
+    p.record.set("param", param)
+    n.call(p)?.get("value")
+}
+
+/// Only questions. Nothing of the card is touched for them.
+pub fn Nouveau.facts(n: Nouveau) -> Facts needs { Kernel } fails { Trouble } {
+    let units = n.param(PARAM_UNITS)?
+    Facts {
+        vendor: n.param(PARAM_VENDOR)?, device: n.param(PARAM_DEVICE)?, chipset: n.param(PARAM_CHIPSET)?
+        // Clusters below, render units above. Shader units are in bits 8 to 31.
+        units: (units & 0xffffffff) >> 8
+    }
+}
+
+/// Ask before taking much of it. GEM_NEW does not refuse what is too much: nouveau moves other buffers to system memory and
+/// says nothing. So this is no promise either, only what was free a moment ago.
+pub fn Nouveau.video(n: Nouveau) -> VideoMemory needs { Kernel } fails { Trouble } {
+    VideoMemory { all: n.param(PARAM_VRAM)?, used: n.param(PARAM_VRAM_USED)? }
+}
+
+/// How many bytes of the card the CPU can reach at one time (BAR1). It reaches whole buffers only: to touch one byte, all of its buffer
+/// has to fit, beside what the driver itself has there (gf100_mem_map in memgf100.c). If it does not, the store or load is refused. All
+/// together may be larger, because the driver takes the place of one for another. Only who maps memory of the card has to ask.
+pub fn Nouveau.aperture(n: Nouveau) -> u64 needs { Kernel } fails { Trouble } { n.param(PARAM_APERTURE)? }
+
+/// A new address space, and one channel in it that takes the compute class.
+pub fn Nouveau.start(mut n: Nouveau) needs { Kernel } fails { Trouble } {
+    // Before the first buffer and the first channel, or the kernel refuses it for good.
+    let space = Packet.new(.VmInit)
+    space.record.set("kernel_managed_addr", KERNEL_AT)
+    space.record.set("kernel_managed_size", KERNEL_BYTES)
+    let _ = n.call(space)?
+
+    // On Kepler this handle says that the other one names an engine.
+    let channel = Packet.new(.ChannelAlloc)
+    channel.record.set("fb_ctxdma_handle", 0xffffffff)
+    channel.record.set("tt_ctxdma_handle", ENGINE_GR.to_u64())
+    n.channel = n.call(channel)?.get("channel")
+    if n.channel > 0x7fffffff { fail .Odd }
+
+    // Gives the channel its graphics context. Without it the class that our commands name means nothing.
+    n.class(COMPUTE)?
+}
+
+/// After `start`: the channel may use the copy engine that the card has beside its graphics engine. nouveau moves buffers with an
+/// object of the same class (nouveau_bo_move_init). It says EINVAL if this channel can reach no such engine.
+pub fn Nouveau.start_copies(n: Nouveau) needs { Kernel } fails { Trouble } { n.class(submission.COPY_CLASS.to_u64())? }
+
+priv fn Nouveau.class(n: Nouveau, class: u64) needs { Kernel } fails { Trouble } {
+    let p = Packet.new(.GrobjAlloc)
+    p.record.set("channel", n.channel)
+    p.record.set("handle", class)
+    p.record.set("class", class)
+    let _ = n.call(p)?
+}
+
+/// One operation, carried out before the call returns. nouveau says 0 even if carrying it out failed: `op_map` in
+/// nouveau_uvmm.c drops the result. So the first who learns of a missing mapping is the card, and an old one that was not
+/// taken away stays. A map over an old mapping replaces it without a word. session.blood keeps clear of both by never using an
+/// address twice.
+priv fn Nouveau.bind(n: Nouveau, op: u32, handle: u32, at: u64, bytes: u64) needs { Kernel } fails { Trouble } {
+    let one = Record.new(.BindOp)
+    one.set("op", op.to_u64())
+    one.set("handle", handle.to_u64())
+    one.set("addr", at)
+    one.set("range", bytes)
+    let p = Packet.new(.VmBind)
+    p.record.set("op_count", 1)
+    p.point("op_ptr", one)
+    let _ = n.call(p)?
+}
+
+/// Without a push it still queues the kernel's own fence.
+priv fn Nouveau.exec(n: Nouveau, push: Option<(u64, u64)>) needs { Kernel } fails { Trouble } {
+    let p = Packet.new(.Exec)
+    p.record.set("channel", n.channel)
+    if push is .Some((at, bytes)) {
+        let one = Record.new(.ExecPush)
+        one.set("va", at)
+        one.set("va_len", bytes)
+        p.record.set("push_count", 1)
+        p.point("push_ptr", one)
+    }
+    let _ = n.call(p)?
+}
+
+/// Whole pages. `System` memory is coherent, and the CPU can reach it as it can `Visible`. On the card nouveau rounds what has 128 KiB
+/// or more up to that. The caller must never use a name twice.
+///
+/// Where it lies says only where it may be: the answer repeats what was asked for, and nouveau can move a buffer out of the card's
+/// memory and back between two launches. On this card it would also map `Video` for the CPU and passes over MAPPABLE
+/// (nouveau_ttm.c, nouveau_ttm_io_mem_reserve in nouveau_bo.c). We ask all the same, and never touch what was not asked for.
+pub fn Nouveau.buffer(n: Nouveau, bytes: u64, place: submission.Place, name: u64) -> Buffer needs { Kernel } fails { Trouble } {
+    let size = (bytes + PAGE - 1) / PAGE * PAGE
+    let domain = match place {
+        .Video => DOMAIN_VRAM, .Visible => DOMAIN_VRAM | DOMAIN_MAPPABLE
+        .System => DOMAIN_GART | DOMAIN_MAPPABLE | DOMAIN_COHERENT
+    }
+    let p = Packet.new(.GemNew)
+    p.record.set("info.size", size)
+    p.record.set("info.domain", domain.to_u64())
+    let got = n.call(p)?
+    let handle = got.get("info.handle")
+    let real = got.get("info.size")
+    // The kernel may round up, never down, and it names only the one kind of memory that it allows.
+    if handle == 0 || real < size || real % PAGE != 0 || got.get("info.domain") != (domain & (DOMAIN_VRAM | DOMAIN_GART)).to_u64() { fail .Odd }
+    Buffer { handle: handle.to_u32(), window: got.get("info.map_handle"), bytes: real, name, place }
+}
+
+/// All of it at this address, which we choose.
+pub fn Nouveau.map(n: Nouveau, b: Buffer, at: u64) needs { Kernel } fails { Trouble } {
+    assert at % PAGE == 0 && at < KERNEL_AT && b.bytes <= KERNEL_AT - at
+    n.bind(BIND_MAP, b.handle, at, b.bytes)?
+}
+
+pub fn Nouveau.unmap(n: Nouveau, b: Buffer, at: u64) needs { Kernel } fails { Trouble } { n.bind(BIND_UNMAP, 0, at, b.bytes)? }
+
+pub fn Nouveau.write(n: Nouveau, b: Buffer, from: u64, bytes: [u8]) needs { Kernel } fails { Trouble } { Kernel.store(n.file, b.window, from, bytes)? }
+
+pub fn Nouveau.read(n: Nouveau, b: Buffer, from: u64, bytes: u64) -> Vec<u8> needs { Kernel } fails { Trouble } {
+    let got = Kernel.load(n.file, b.window, from, bytes)?
+    if got.len() != bytes { fail .Odd }
+    got
+}
+
+/// Commands for the card. Without a failure they are queued, which does not mean that they will ever run.
+pub fn Nouveau.push(n: Nouveau, at: u64, bytes: u64) needs { Kernel } fails { Trouble } { n.exec(.Some((at, bytes)))? }
+
+/// True if the kernel knows of no work that could still use this buffer. It says nothing about how that work ended. GEM_CPU_PREP
+/// looks at the fences of this one buffer (nouveau_gem.c, nouveau_gem_ioctl_cpu_prep), and it answers 0
+///   - for a buffer that was not mapped when the work was queued, even while that work runs,
+///   - after a killed channel's fences signal with an error. Stock nouveau signals immediately. The patched
+///     driver can keep the buffer busy until the channel is off the engines,
+///   - while a VM_BIND is under way, whose fences it passes over.
+/// So this is no sign of health, and "idle" without our own fence means that something went wrong.
+pub fn Nouveau.idle(n: Nouveau, b: Buffer) -> bool needs { Kernel } fails { Trouble } {
+    let p = Packet.new(.CpuPrep)
+    p.record.set("handle", b.handle.to_u64())
+    p.record.set("flags", PREP_NOWAIT.to_u64())
+    let _ = n.call(p) catch { Trouble.Refused(EBUSY) => return false, why => fail why }
+    true
+}
+
+/// Whether the channel still takes work. A channel that the kernel has given up refuses the next with ENODEV, and only EXEC says
+/// so. That covers page faults, errors in the channel's own commands and jobs of more than ten seconds. With a stock nouveau it
+/// covers neither a trap in a shader nor a command that the graphics engine refuses: those go to the kernel's log, and the
+/// channel carries on (nvkm/engine/gr/gf100.c, gf100_gr_intr). session.blood has to find out. With the patch in
+/// nouveau-gk210/ these end the channel too.
+///
+/// The question is itself work: an EXEC without commands queues a fence that the card writes later. Whoever takes memory away
+/// next has to wait for `idle` once more, because EXEC and VM_BIND run on different queues of the kernel.
+pub fn Nouveau.health(n: Nouveau) -> submission.Health needs { Kernel } fails { Trouble } {
+    n.exec(.None) catch { Trouble.Refused(ENODEV) => return .Faulted, why => fail why }
+    .Clean
+}
+
+pub fn Nouveau.discard(n: Nouveau, b: Buffer) needs { Kernel } fails { Trouble } {
+    let p = Packet.new(.GemClose)
+    p.record.set("handle", b.handle.to_u64())
+    let _ = n.call(p)?
+}
+
+/// Gives the channel back and everything that is left with it.
+pub fn Nouveau.close(n: Nouveau) needs { Kernel } fails { Trouble } {
+    let p = Packet.new(.ChannelFree)
+    p.record.set("channel", n.channel)
+    let _ = n.call(p)?
+    n.leave()?
+}
+
+/// The file alone, for a card on which nothing was started.
+pub fn Nouveau.leave(n: Nouveau) needs { Kernel } fails { Trouble } { Kernel.close_file(n.file)? }

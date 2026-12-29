@@ -1,0 +1,6 @@
+namespace hostmath
+
+// Scalar math only. The diagnostic engine still computes its own state, projections, routes and scores.
+@export("fitq_test_exp") pub fn exponent(x: f32) -> f32 { std.f32.exp(x) }
+@export("fitq_test_log1p") pub fn logarithm(x: f32) -> f32 { std.f32.log1p(x) }
+@export("fitq_test_tanh") pub fn hyperbolic(x: f32) -> f32 { std.f32.tanh(x) }

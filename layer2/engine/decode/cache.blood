@@ -1,0 +1,79 @@
+namespace decode
+
+// What a session remembers of the tokens before. A step reads the cache and writes a draft. Only a finished step commits
+// its draft, and a commit cannot fail, so the cache always holds whole tokens in every layer.
+
+/// One layer. A recurrent one has `state` and `filter`, an attention one has a row for each position in the others.
+pub struct History {
+    /// [heads][key][value]
+    pub state: Vec<f32>
+    /// The last three inputs of each channel of the filter, the oldest first.
+    pub filter: Vec<f32>
+    pub keys: Vec<f32>
+    pub values: Vec<f32>
+    pub index: Vec<f32>
+}
+
+pub fn History.new() -> History { History { state: [], filter: [], keys: [], values: [], index: [] } }
+
+pub struct Cache {
+    pub layers: Vec<History>
+    /// Tokens in it.
+    pub past: u64
+    /// How often rows were dropped, by a clear or an edit. A copy of the rows elsewhere is stale if this has changed, or if
+    /// `past` went down.
+    pub clears: u64
+}
+
+pub fn Cache.new(layers: u64) -> Cache { Cache { layers: [History.new() for _ in 0..layers], past: 0, clears: 0 } }
+
+/// Forgets everything. A recurrent state cannot go back to an earlier token, so without a mark there is no other way back.
+pub fn Cache.clear(mut c: Cache) {
+    c.layers = [History.new() for _ in 0..c.layers.len()]
+    c.past = 0
+    c.clears += 1
+}
+
+/// Tokens on top of a cache that is left as it is. Recurrent layers have a whole state here once a token has touched them,
+/// attention layers only the new rows.
+pub struct Draft { layers: Vec<History>, added: u64 }
+
+pub fn Draft.new(c: Cache) -> Draft { Draft { layers: [History.new() for _ in 0..c.layers.len()], added: 0 } }
+
+/// Copies the recurrent state of a layer into the draft, unless it is there. Zeros before the first token.
+pub fn Draft.touch(mut d: Draft, c: Cache, layer: u64, state: u64, filter: u64) {
+    if d.layers[layer].state.len() > 0 { return }
+    let old = c.layers[layer].state.len() > 0
+    d.layers[layer].state = if old { c.layers[layer].state.clone() } else { Vec.filled(state, 0.0) }
+    d.layers[layer].filter = if old { c.layers[layer].filter.clone() } else { Vec.filled(filter, 0.0) }
+}
+
+/// Makes the tokens of the draft part of the cache.
+pub fn Cache.commit(mut c: Cache, move d: Draft) {
+    c.past += d.added
+    for l in 0..c.layers.len() {
+        if d.layers[l].state.len() > 0 {
+            c.layers[l].state = std.mem.take(mut d.layers[l].state)
+            c.layers[l].filter = std.mem.take(mut d.layers[l].filter)
+        }
+        c.layers[l].keys.append_copy(d.layers[l].keys)
+        c.layers[l].values.append_copy(d.layers[l].values)
+        c.layers[l].index.append_copy(d.layers[l].index)
+    }
+}
+
+/// Drops all tokens behind the first `keep` and makes those of the draft follow there. The draft brings the states of the
+/// recurrent layers with it, so it has to be one that began behind `keep` tokens.
+pub fn Cache.replace(mut c: Cache, keep: u64, move d: Draft) requires keep > 0 && keep <= c.past && d.added > 0 {
+    for h in mut c.layers {
+        truncate_rows(mut h.keys, c.past, keep)
+        truncate_rows(mut h.values, c.past, keep)
+        truncate_rows(mut h.index, c.past, keep)
+    }
+    c.past = keep
+    c.clears += 1
+    c.commit(move d)
+}
+
+/// `past` rows, down to the first `keep`.
+priv fn truncate_rows(mut rows: Vec<f32>, past: u64, keep: u64) { rows.truncate(rows.len() / past * keep) }

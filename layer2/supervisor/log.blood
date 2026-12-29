@@ -1,0 +1,102 @@
+/// The kernel's log, one record of `/dev/kmsg` at a time.
+///
+/// Only the kernel can write a record of facility 0, whatever a program puts into the device. Every record has a number, so nothing can be
+/// missing unnoticed.
+namespace supervisor
+
+@derive(Eq, Show)
+pub struct Record {
+    /// 0 is the kernel.
+    pub facility: u64
+    /// 3 is an error, 4 a warning, and lower is worse.
+    pub level: u64
+    pub number: u64
+    pub text: str
+    /// The PCI address of the device it is about.
+    pub device: Option<str>
+}
+
+/// `6,339,5140900,-,caller=T1;text`, then lines like ` DEVICE=+pci:0000:83:00.0`. There may be more fields before the `;` one day.
+pub fn parse_record(raw: str) -> Record fails { Odd } {
+    let lines = full_lines(raw)?
+    let head = std.text.split_once(lines[0], ";") catch { NotFound { .. } => fail Odd { what: "'${shown(lines[0])}' is no record" } }
+    let fields = head.before.split(",")
+    if fields.len() < 4 { fail Odd { what: "'${shown(lines[0])}' is no record" } }
+    let priority = decimal(fields[0])?
+    let _time = decimal(fields[2])?
+    let device: Option<str> = .None
+    for i in 1..lines.len() {
+        if !lines[i].starts_with(" ") { fail Odd { what: "'${shown(lines[i])}' after a record" } }
+        if lines[i].starts_with(" DEVICE=+pci:") { device = .Some(lines[i][13..].clone()) }
+    }
+    Record { facility: priority >> 3, level: priority & 7, number: decimal(fields[1])?, text: head.after.clone(), device }
+}
+
+/// PATCH_SPEC section 3 stops for these, whoever the record is about and whatever its level. Nobody can accept one beforehand.
+pub fn always_wrong(r: Record) -> bool {
+    let t = r.text
+    if t.starts_with("WARNING: ") || t.contains("BUG: ") || t.contains("kernel BUG at ") || t.contains("Oops: ") || t.contains("Kernel panic") { return true }
+    if t.contains("INFO: task ") || (t.contains("INFO: ") && t.contains(" stall")) || t.contains("hard LOCKUP") || t.contains("[Hardware Error]") { return true }
+    if t.contains("AER: ") && std.text.ascii_lower_str(t).contains("error") { return true }
+    if t.contains("containment event") || t.contains("may still be running") || t.contains("killed!") { return true }
+    // The NVIDIA driver has been on the card since the machine started.
+    if t.starts_with("NVRM: ") { return true }
+    // Below that level they tell what the IOMMU can do.
+    r.level <= 3 && (t.contains("DMAR: ") || t.contains("AMD-Vi: "))
+}
+
+/// The machine goes to sleep. The clocks don't always tell: most machines count whole seconds of a sleep, and a short one comes out as none.
+/// The kernel says the first two before it writes the files to disk, so there is often time to take the lease back. The third comes before
+/// every kind of sleep, right before all programs are stopped.
+pub fn falls_asleep(r: Record) -> bool {
+    let t = r.text
+    t.starts_with("PM: suspend entry") || t.starts_with("PM: hibernation: hibernation entry") || t.starts_with("Freezing user space processes")
+}
+
+/// A warning or an error about a watched device, or from nouveau about none.
+pub fn complaint(r: Record, watched: [str]) -> bool {
+    if r.level > 4 { return false }
+    if r.device is .Some(d) { for w in watched { if w == d { return true } } }
+    r.text.starts_with("nouveau")
+}
+
+/// A record that a person accepted. It counts once.
+priv struct Known {
+    text: str
+    seen: bool
+}
+
+pub struct KernelLog {
+    /// Number of the record that has to come next.
+    next: u64
+    watched: Vec<str>
+    known: Vec<Known>
+}
+
+pub fn KernelLog.new(watched: Vec<str>, known: Vec<str>) -> KernelLog {
+    KernelLog { next: 0, watched: watched.clone(), known: [Known { text: text.clone(), seen: false } for text in known] }
+}
+
+/// What is wrong with this record, if anything. `opening` is true for those that were there before the watch. A gap in the numbers is
+/// odd, because nobody knows what the missing records said.
+pub fn KernelLog.take(mut log: KernelLog, raw: str, opening: bool) -> Option<str> fails { Odd } {
+    let r = parse_record(raw)?
+    if r.number != log.next {
+        fail Odd { what: if log.next == 0 { "its first ${r.number} records are gone" } else { "record ${r.number} came instead of ${log.next}" } }
+    }
+    log.next += 1
+    if r.facility != 0 { return .None }
+    if always_wrong(r) { return .Some(shown(r.text)) }
+    // Every reading of a watch is younger than a sleep before it.
+    if !opening && falls_asleep(r) { return .Some(shown(r.text)) }
+    if !complaint(r, log.watched) { return .None }
+    if opening {
+        for i in 0..log.known.len() {
+            if !log.known[i].seen && log.known[i].text == r.text {
+                log.known[i].seen = true
+                return .None
+            }
+        }
+    }
+    .Some(shown(r.text))
+}

@@ -1,0 +1,195 @@
+/// Projections through `K80.open_qepler`, for check.py. It starts only on the fake libcuda.
+/// The ending of this file keeps it out of the package k80, which takes in every .blood file below it.
+///
+///   driver MODE FD VECTOR...    FD is the lease page, or 0 for a fixed lease
+namespace qdriver
+
+priv extern service Lock {
+    fn fake() -> i32 = "k80_fake_driver"
+}
+
+priv fn word(b: [u8], i: u64) -> u32 {
+    b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24)
+}
+
+priv fn take(b: [u8], mut at: u64, count: u64) -> Vec<u32> fails { k80.Fault } {
+    if at > b.len() || count > (b.len() - at) / 4 { fail .Bounds("short vector") }
+    let values = [word(b, at + 4 * i) for i in 0..count]
+    at += 4 * count
+    values
+}
+
+/// Both halves of one matrix with everything in host order. Streams are as stored (v1 to v3).
+priv struct Matrix {
+    code: u64
+    rows: [u64; 2]
+    cols: u64
+    masked: bool
+    x: Vec<u32>
+    scales: Vec<u32>
+    input_signs: Vec<u32>
+    output_signs: Vec<u32>
+    stored: Vec<Vec<u32>>
+    mask: Vec<u8>
+}
+
+priv fn parse(b: [u8]) -> Matrix fails { k80.Fault } {
+    let at: u64 = 0
+    let h = take(b, mut at, 5)?
+    let code = h[0].to_u64()
+    let cols = h[1].to_u64()
+    let rows = [h[2].to_u64(), h[3].to_u64()]
+    let total = rows[0] + rows[1]
+    let masked = h[4] == 1
+    let x = take(b, mut at, cols)?
+    let scales = take(b, mut at, total)?
+    let input_signs = take(b, mut at, cols / 32)?
+    let output_signs = take(b, mut at, total / 32)?
+    let stored: Vec<Vec<u32>> = []
+    for n in rows { stored.push(take(b, mut at, k80.plan_part(code, n, cols, 0, masked, 16)?.streams_bytes / 4)?) }
+    let mask: Vec<u8> = []
+    for v in b[at..b.len()] { mask.push(v) }
+    if mask.len() != (if masked { total } else { 0 }) { fail .Bounds("bad mask") }
+    Matrix { code, rows, cols, masked, x, scales, input_signs, output_signs, stored, mask }
+}
+
+priv fn emit(mut out: std.bytes.Bytes, w: u32) {
+    out.push_u64(w.to_u64())
+    out.push_byte('\n')
+}
+
+/// Uploads both halves at the same offset of each bank and projects once.
+priv fn project(
+    mut dev: k80.K80, m: Matrix, plans: [k80.PartPlan; 2], whole: bool, mut out: std.bytes.Bytes
+) needs { cuda.Api } fails { k80.Fault } {
+    let first: u64 = 0
+    for die in [k80.Die.Zero, .One] {
+        let i = die.index()
+        let p = plans[i].clone()
+        let stop = first + p.rows
+        if whole {
+            dev.upload_stored_streams(die, p, m.stored[i].view_of())?
+        } else {
+            // As the model worker does it: slabs of 128 rows by 16 inputs, put in order by the caller.
+            let slab = 8 * k80.TILE_WORDS[p.code]
+            let done: u64 = 0
+            while done < m.stored[i].len() {
+                let n = std.num.min(3 * slab, m.stored[i].len() - done)
+                let piece: Vec<u32> = []
+                for w in m.stored[i].view_of()[done..(done + n)] { piece.push(w) }
+                k80.reorder_streams(mut piece, n / slab * 128, 16, p.code)?
+                dev.upload_u32_chunked(die, p.streams + 4 * done, piece.view_of())?
+                done += n
+            }
+        }
+        let bank = dev.download_chunked(die, p.streams, p.streams_bytes)?
+        for n in 0..(p.streams_bytes / 4) { emit(mut out, word(bank.view_of(), 4 * n)) }
+        dev.upload_part_metadata(die, p, m.scales.view_of()[first..stop], m.input_signs.view_of(),
+            m.output_signs.view_of()[(first / 32)..(stop / 32)],
+            if m.masked { m.mask.view_of()[first..stop] } else { m.mask.view_of() })?
+        first = stop
+    }
+    for w in dev.run_dual_projection(plans, m.x.view_of())? { emit(mut out, w) }
+}
+
+priv fn file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { k80.Fault } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail .Bounds("missing file") }
+}
+
+priv fn run(
+    mode: str, paths: [str], lease: k80.LeaseSource
+) -> std.bytes.Bytes needs { std.sys.Fs, cuda.Api } fails { k80.Fault } {
+    let image = file("/qepler.cubin")?
+    let all: Vec<Matrix> = []
+    let bank: u64 = 16
+    for path in paths {
+        let m = parse(file(path)?.view_of())?
+        for rows in m.rows { bank = std.num.max(bank, k80.plan_part(m.code, rows, m.cols, 0, m.masked, 64)?.end_offset) }
+        all.push(move m)
+    }
+    let codes: Vec<u64> = if mode == "worker" { [n for n in 0..9] } else { [all[0].code] }
+    let cfg = k80.Config {
+        generation: 1, bank_bytes: [bank, bank],
+        headroom_bytes: k80.DEFAULT_HEADROOM, stage_bytes: 4096,
+        batch_enabled: false, two_streams: false, check_pci_bus: true,
+        wait_timeout_ms: k80.DEFAULT_WAIT_TIMEOUT_MS, ctx_flags: cuda.CTX_SCHED_SPIN,
+        lease: if mode == "stale" { .Snapshot { pace: 44, age_ms: 480 } } else { lease }
+        fitq_module: match mode {
+            "file" => .File("/qepler.cubin"),
+            "s30" => .S30(move image),
+            _ => .Bytes(move image),
+        }
+        resident_cubin: .None, codes
+    }
+    let dev = if mode == "plain" { k80.K80.open(cfg)? } else { k80.K80.open_qepler(cfg)? }
+    defer k80.K80.release(move dev)
+    let out = std.bytes.Bytes.new()
+    if mode == "worker" {
+        // One region for each die, and every matrix in the space of the one before.
+        let space = dev.reserve_bank(.Zero, bank - 16)?
+        let _ = dev.reserve_bank(.One, bank - 16)?
+        for m in all {
+            let plans = [
+                k80.plan_part(m.code, m.rows[0], m.cols, 0, m.masked, space.offset + 48)?
+                k80.plan_part(m.code, m.rows[1], m.cols, 0, m.masked, space.offset + 48)?
+            ]
+            project(mut dev, m, plans, false, mut out)?
+        }
+    } else {
+        let m: view Matrix = all[0]
+        if mode == "split" {
+            let used = dev.bank_used(.Zero)
+            let refused = (try dev.reserve_part(.Zero, m.code, m.rows[0], m.cols, 2, m.masked)) is .Err(.Bounds(_))
+            if !refused { fail .Order("a split of 2 was not refused") }
+            if dev.bank_used(.Zero) != used { fail .Order("a refused part took space") }
+            let bad = [
+                k80.plan_part(m.code, m.rows[0], m.cols, 4, m.masked, 16)?
+                k80.plan_part(m.code, m.rows[1], m.cols, 4, m.masked, 16)?
+            ]
+            let kept = (try dev.upload_stored_streams(.Zero, bad[0], m.stored[0].view_of())) is .Err(.Bounds(_))
+            if !kept { fail .Order("streams were taken for a split of 4") }
+            let still = (try dev.run_dual_projection(bad, m.x.view_of())) is .Err(.Bounds(_))
+            if !still { fail .Order("a split of 4 was launched") }
+        }
+        let split: u64 = if mode == "split" { 1 } else { 0 }
+        let plans = [
+            dev.reserve_part(.Zero, m.code, m.rows[0], m.cols, split, m.masked)?
+            dev.reserve_part(.One, m.code, m.rows[1], m.cols, split, m.masked)?
+        ]
+        if mode == "split" {
+            // Each reservation is valid by itself. Sharing its output or scratch across streams is not.
+            let job = k80.Expert { plans: plans.clone(), x: m.x.clone() }
+            let clash = try dev.run_experts([job.clone(), job])
+            if !(clash is .Err(.Bounds("overlapping experts"))) { fail .Order("expert buffers can alias") }
+        }
+        project(mut dev, m, plans, true, mut out)?
+    }
+    dev.close()?
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, cuda.Api, Lock } {
+        if Lock.fake() != 1 { return 4 }
+        let args = std.os.args()
+        if args.len() < 3 { return 2 }
+        let fd = std.num.parse_u64(args[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return 2 }
+        let paths = args.view_of()[2..args.len()]
+        let result = if fd == 0 {
+            try run(args[0], paths, .Snapshot { pace: 44, age_ms: 0 })
+        } else {
+            let page = cuda.ControlPage.map_fd(fd.to_i32()) catch { cuda.Refused { .. } => return 2 }
+            let r = try run(args[0], paths, .ControlPage(page))
+            cuda.ControlPage.unmap(move page) catch { cuda.Refused { .. } => return 2 }
+            r
+        }
+        match result {
+            .Ok(out) => std.sys.Stdio.write_out(out.view_of()) catch { std.sys.IoError { .. } => return 1 }
+            .Err(why) => {
+                std.sys.Stdio.eprintln("fault $why")
+                return 3
+            }
+        }
+        0
+    }
+}

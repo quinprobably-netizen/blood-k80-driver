@@ -1,0 +1,160 @@
+namespace k80
+
+test "an in-bounds part cannot overwrite its own weights, input, or result" {
+    let .Ok(p) = (try plan_part(1, 256, 384, 0, true, 16)) else {
+        assert false
+        return
+    }
+    let bank = p.end_offset + 4096
+    assert (try validate_part_plan(p, bank)).is_ok()
+    let bad = p.clone()
+    bad.scales = p.streams + 16
+    assert (try validate_part_plan(bad, bank)).is_err()
+    bad = p.clone()
+    bad.mask = p.input_signs
+    assert (try validate_part_plan(bad, bank)).is_err()
+    bad = p.clone()
+    bad.y = p.x
+    assert (try validate_part_plan(bad, bank)).is_err()
+    bad = p.clone()
+    bad.end_offset -= 16
+    assert (try validate_part_plan(bad, bank)).is_err()
+    assert (try validate_part_plan(p, p.end_offset - 1)).is_err()
+}
+
+test "lm_head 300MB fits without 16 MiB cap" {
+    // One K80 die half of lm_head: 131,072 rows x 3,072 cols, fq6 (code 8, 48 words/tile).
+    let .Ok(plan) = (try plan_part(8, 131072, 3072, 0, false, 16)) else {
+        assert false
+        return
+    }
+    assert plan.streams == 16
+    assert plan.streams_bytes == 301989888
+    assert plan.scales_bytes == 524288
+    assert plan.input_signs_bytes == 384
+    assert plan.output_signs_bytes == 16384
+    assert plan.mask == 0
+    assert plan.x_bytes == 12288
+    assert plan.y_bytes == 524288
+    assert plan.scratch_bytes == 12800
+    assert plan.end_offset == 303080336
+    // Far larger than the old 16 MiB cap (16,777,216), well inside 12 GiB GK210 die VRAM.
+    assert plan.end_offset > 16777216 * 18
+    assert plan.end_offset < MAX_DIE_VRAM
+}
+
+test "pinned slab stays bounded regardless of bank size" {
+    let .Ok(p) = (try PinnedLayout.new(DEFAULT_STAGE_BYTES, true)) else {
+        assert false
+        return
+    }
+    assert p.stage_bytes == 8388608
+    assert p.scalar_out_off == 8388608
+    assert p.scalar_in_off == 8388608 + 32768
+    assert p.batch_out_off == 8388608 + 98304
+    assert p.batch_in_off == 8388608 + 98304 + 2097152
+    assert p.total_bytes == 8388608 + 98304 + 3 * 2097152
+    assert p.total_bytes < 16777216
+}
+
+test "choose_warps matches fitq_projection defaults and clamps to limits" {
+    let .Ok(w_head) = (try choose_warps(131072, 3072, 0, 1024)) else {
+        assert false
+        return
+    }
+    assert w_head == 4
+    let .Ok(w_mid) = (try choose_warps(3072, 3072, 0, 1024)) else {
+        assert false
+        return
+    }
+    assert w_mid == 8
+    let .Ok(w_small) = (try choose_warps(768, 3072, 0, 1024)) else {
+        assert false
+        return
+    }
+    assert w_small == 32
+    let .Ok(w_clamped) = (try choose_warps(768, 3072, 0, 256)) else {
+        assert false
+        return
+    }
+    assert w_clamped == 8
+    let .Ok(w_explicit) = (try choose_warps(131072, 3072, 8, 1024)) else {
+        assert false
+        return
+    }
+    assert w_explicit == 8
+}
+
+test "exchange edge layouts match dual-die FITQ2 worker" {
+    assert edge_layout(.Router, .Zero, false) == (0, 640, 1280)
+    assert edge_layout(.Router, .One, false) == (640, 640, 1280)
+    assert edge_layout(.Mixer, .Zero, false) == (0, 3072, 7680)
+    assert edge_layout(.Mixer, .One, true) == (4608, 3072, 9216)
+    assert edge_layout(.MixerExperts, .One, true) == (3840, 3840, 9216)
+    assert edge_layout(.Attention(.Zero), .Zero, true) == (0, 3840, 9216)
+    assert edge_layout(.Attention(.Zero), .One, true) == (3840, 768, 9216)
+    assert edge_layout(.Attention(.One), .Zero, true) == (3072, 768, 9216)
+    assert edge_layout(.Attention(.One), .One, true) == (3840, 3840, 9216)
+    assert edge_layout(.Dense, .Zero, true) == (0, 3072, 9216)
+    assert edge_layout(.Dense, .One, true) == (6144, 3072, 9216)
+    assert edge_layout(.Shared, .Zero, true) == (0, 4608, 9216)
+    assert edge_layout(.Shared, .One, true) == (4608, 4608, 9216)
+}
+
+test "finite check rejects UNWRITTEN sentinel and NaNs" {
+    assert all_finite_words([0x3f800000, 0xbf800000, 0x00000000])
+    assert !all_finite_words([0x3f800000, UNWRITTEN, 0x00000000])
+    assert !all_finite_words([0x7f800000])
+    assert all_finite_le_bytes([0x00, 0x00, 0x80, 0x3f])
+    assert !all_finite_le_bytes([0xad, 0xde, 0xc0, 0x7f])
+}
+
+test "weights-only plan validates layout and reclaims workspace bytes from lm_head" {
+    let .Ok(w) = (try plan_weights(8, 131072, 3072, 0, false, 16)) else {
+        assert false
+        return
+    }
+    let .Ok(full) = (try plan_part(8, 131072, 3072, 0, false, 16)) else {
+        assert false
+        return
+    }
+    assert w.end_offset == full.end_offset - (full.x_bytes + full.y_bytes + full.scratch_bytes)
+    assert (try validate_weight_plan(w, w.end_offset)).is_ok()
+    assert (try validate_weight_plan(w, w.end_offset - 1)).is_err()
+    let bad = w.clone()
+    bad.scales = w.streams + 16
+    assert (try validate_weight_plan(bad, w.end_offset + 4096)).is_err()
+    bad = w.clone()
+    bad.end_offset -= 16
+    assert (try validate_weight_plan(bad, w.end_offset + 4096)).is_err()
+}
+
+test "workspace slot aligns 1-vec and 2-vec buffers and refuses bad extents or overlaps" {
+    let .Ok(ws1) = (try plan_workspace(131072, 3072, 1, 16)) else {
+        assert false
+        return
+    }
+    assert ws1.x_bytes == 12288 && ws1.y_bytes == 524288 && ws1.scratch_bytes == 12800
+    assert ws1.end_offset == 16 + 12288 + 524288 + 12800
+    assert (try validate_workspace(ws1, ws1.end_offset)).is_ok()
+    assert (try validate_workspace(ws1, ws1.end_offset - 1)).is_err()
+
+    let .Ok(ws2) = (try plan_workspace(131072, 3072, 2, 16)) else {
+        assert false
+        return
+    }
+    assert ws2.x_bytes == 2 * ws1.x_bytes && ws2.y_bytes == 2 * ws1.y_bytes && ws2.scratch_bytes == 2 * ws1.scratch_bytes
+    assert (try validate_workspace(ws2, ws2.end_offset)).is_ok()
+
+    assert (try plan_workspace(131072, 3072, 0, 16)).is_err()
+    assert (try plan_workspace(131072, 3072, 3, 16)).is_err()
+    assert (try plan_workspace(100, 3072, 1, 16)).is_err()
+    assert (try plan_workspace(131072, 3072, 1, 24)).is_err()
+
+    let bad = ws1.clone()
+    bad.y = bad.x
+    assert (try validate_workspace(bad, ws1.end_offset + 4096)).is_err()
+
+    assert ranges_overlap(16, 100, 99, 200)
+    assert !ranges_overlap(16, 100, 100, 200)
+}

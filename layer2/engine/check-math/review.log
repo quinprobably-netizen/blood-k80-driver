@@ -1,0 +1,30 @@
+Independent review of the five decoder kernels on 2026-12-28. No hardware or timing evidence.
+bash layer2/engine/check-math/check.sh --release
+check: ok: check
+lint: compiler/waits.blood:148:9: advice lint[manual_for_else] (fitq37.within): manual search loop sets `again` and breaks; use `for ... else` | fix: write `let again = for ... { ... break true } else { false }`
+test: ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0
+built
+177 checks of dot 106 instructions and 48 registers, mix 142 instructions and 44 registers, scale 48 instructions and 16 registers, rank 208 instructions and 45 registers, gather 103 instructions and 13 registers
+PASSED
+
+Additional decoder-math CLI probes. Grid inputs are (rows, width, count).
+Dot (17920,128,0), Mix (2048,256,0), Scale (1,64,0), Rank (513,1,0), Gather (17920,256,2048).
+dot bytes 1024 registers 48 blocks 1120 sha256 17002eabc2952d410396fffec7a34c3a862f1f8b8828d953af0f1dc95cdddccd
+mix bytes 1344 registers 44 blocks 2 sha256 c136364379c3b51af283725a15f94bbfc17ed3b29caea1626bcbb0517db325e7
+scale bytes 448 registers 16 blocks 1 sha256 b6430c07cad759ecbce06d62553e6c444e294e91bcfff055990200bcf3044fc7
+rank bytes 1920 registers 45 blocks 17 sha256 cf6d6d0a47df3669ebe1c550b322ea82868c8055aca70e36ada30c545a557b37
+gather bytes 960 registers 13 blocks 2048 sha256 50b611ea88bca019c49ef646dd9a93353bc0ddb8437756e116e34fb57234365b
+CLI checks passed for five grids, 15 invalid shapes, equal scores in rank, repeated and unsorted rows in gather, and an out-of-bounds gather row.
+
+Reviewed source files from project root
+dedd3e83eec72d0d504e3f8f6a817e24cfa9792a39551b5c767fa7302e92105a  layer2/fitq37/projection/compiler/decoder.blood
+5114f3cf317d64280985c57e62ba70888f7f2ffe02b55f820b88a4bbb38e2863  layer2/fitq37/projection/compiler/decoder_tests.blood
+f7026373aaeb4000fa9bed666aa5cc3bd7259e6a158af4aa8775404f529f2b56  layer2/engine/check-math/check.py
+b4745f167f407b8f6c72175d890b592245c9f38fe0b61a458d322249c26a6a63  layer2/engine/check-math/check.sh
+6c8b19ae01ca713417fdc211cdeefc245035f0ae5b1dde28582c4a3702c9a746  layer2/engine/check-math/tool/main.blood
+090fae11d7c3ab4e966d008aeaddcc083545bc2353f6cdc2566d881b18f4b9bb  layer2/engine/check-math/mutants.log
+a7564bf5dfb26cf9fb8ffc4c4861021c51a387651eccba0b6234b2d74575adfa  layer2/engine/arithmetic/math.blood
+fa3489a3b7931346bfe64c0e94ec1ad8bf9f7ea6b883369c004cf8baf04e35d9  layer2/engine/decode/math.blood
+007c607c7628c04f1f4ffee90a1721abb35938fb33b70000ede38730e728c92a  layer2/engine/decode/offload.blood
+33ef5e612735e092d063f454b211d210ea8faa7ec84ee93644f35748fb09a1ea  layer2/engine/worker/math.blood
+63d82e8493559fdc607506cb85fba6a3b693ecb2258a9f3b999da78e99865490  layer2/engine/execute/run.blood

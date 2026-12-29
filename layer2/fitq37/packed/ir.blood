@@ -1,0 +1,226 @@
+/// Typed kernel specifications, FITQ 2.0 code parameters, and CUDA 11.4 constant-bank ABI.
+namespace fitq37
+
+/// Parameter block base in c[0] matching CUDA 11.4 / frozen layer2/sm37.
+pub const CBANK_PARAM_BASE: u32 = 0x140
+
+/// FITQ 2.0 trellis phase hash constants (fitq_core.h, Morrowmake CC BY 4.0).
+pub const FITQ_K0: [u32; 4] = [0xa4b0a0d3, 0x56a38bfb, 0x67bc822d, 0xed744423]
+pub const FITQ_K1: [u32; 4] = [0xca260199, 0xe0a3bae7, 0x30541ca5, 0x6764aa37]
+
+/// Exact 2^85 unscale constant (`0x1p85f` = 0x6a000000; top 20 bits = 0x6a000).
+pub const UNSCALE_2P85_TOP20: u32 = 0x6a000
+
+/// FITQ 2.0 per-code scalar constants (fitq_core.h).
+pub const FQ2_WORDS: u32 = 16
+pub const FQ2_UNIT_BITS: u32 = 0x3e004030
+pub const FQ2_HALF_CENTRE2_BITS: u32 = 0x41b40000 // 22.5f = 0.5 * 45
+
+pub const FQ4_WORDS: u32 = 32
+pub const FQ4_UNIT_BITS: u32 = 0x3df62acf
+pub const FQ4_HALF_CENTRE2_BITS: u32 = 0x41e40000 // 28.5f = 0.5 * 57
+
+/// FITQ 2.0 v3/v4 subnormal-byte scratch scales per float4 lane (`fitq_projection.h`).
+pub const SCRATCH_SCALE_BITS: [u32; 4] = [0x5f800000, 0x5b800000, 0x57800000, 0x5f800000] // 2^64, 2^56, 2^48, 2^64
+
+/// Supported FITQ2 / packed-2-bit kernel variants compiled by fitq37.
+@derive(Copy, Eq, Show)
+pub enum KernelKind {
+    /// 4 packed 2-bit codes/byte -> 4 FP32 affine outputs: fmaf(f32(q) - zp, scale, bias).
+    Packed2Affine
+    /// 4 packed 2-bit codes/byte + float4 x -> 1 FP32 dot4: scale * sum_k (f32(q_k) - zp) * x_k.
+    Packed2Dot4
+    /// Real FITQ 2.0 fq2 (Step=8, Nibbles=3, Fine=0) multi-tile row partial (128 rows/CTA).
+    Fq2Partial
+    /// Real FITQ 2.0 fq4 (Step=8, Nibbles=3, Fine=2 packed 2-bit) multi-tile row partial (128 rows/CTA).
+    Fq4Partial
+    /// Real FITQ 2.0 fq2 multi-tile row partial + SHFL.BFLY warp-reduced centre + row_scale * Unit.
+    Fq2Affine
+    /// Real FITQ 2.0 fq4 multi-tile row partial + SHFL.BFLY warp-reduced centre + row_scale * Unit.
+    Fq4Affine
+}
+
+pub const ALL_KERNELS: [KernelKind; 6] = [
+    .Packed2Affine,
+    .Packed2Dot4,
+    .Fq2Partial,
+    .Fq4Partial,
+    .Fq2Affine,
+    .Fq4Affine,
+]
+
+/// One kernel launch parameter in c[0][CBANK_PARAM_BASE + offset].
+@derive(Eq, Show, std.Json)
+pub struct ParamSpec {
+    pub ordinal: u32
+    pub name: str
+    pub offset: u32
+    pub size: u32
+}
+
+/// Resource and ABI metadata for one compiled kernel (used for cubin linking, QMD, and CLI).
+@derive(Eq, Show, std.Json)
+pub struct KernelAbi {
+    pub symbol: str
+    pub description: str
+    pub regcount: u32
+    pub shared_bytes: u32
+    pub local_bytes: u32
+    pub barrier_count: u32
+    pub block_threads: u32
+    pub variable_block: bool
+    pub cbank_base: u32
+    pub cbank_param_size: u32
+    pub const0_size: u32
+    pub params: Vec<ParamSpec>
+}
+
+pub fn kernel_symbol(k: KernelKind) -> str {
+    match k {
+        .Packed2Affine => "packed2_affine"
+        .Packed2Dot4 => "packed2_dot4"
+        .Fq2Partial => "fq2_partial"
+        .Fq4Partial => "fq4_partial"
+        .Fq2Affine => "fq2_affine"
+        .Fq4Affine => "fq4_affine"
+    }
+}
+
+pub fn parse_kernel(name: str) -> KernelKind fails { Error } {
+    match name {
+        "packed2_affine" => .Packed2Affine
+        "packed2_dot4" => .Packed2Dot4
+        "fq2_partial" => .Fq2Partial
+        "fq4_partial" => .Fq4Partial
+        "fq2_affine" => .Fq2Affine
+        "fq4_affine" => .Fq4Affine
+        _ => fail .UnknownKernel(name.clone())
+    }
+}
+
+pub fn kernel_abi(k: KernelKind) -> KernelAbi {
+    match k {
+        .Packed2Affine => KernelAbi {
+            symbol: "packed2_affine"
+            description: "Packed 2-bit extraction (4 weights/byte, zero BFE) + affine fmaf(q - zp, scale, bias) -> ST.E.128"
+            regcount: 16
+            shared_bytes: 0
+            local_bytes: 0
+            barrier_count: 0
+            block_threads: 256
+            variable_block: true
+            cbank_base: CBANK_PARAM_BASE
+            cbank_param_size: 0x20
+            const0_size: CBANK_PARAM_BASE + 0x20
+            params: [
+                ParamSpec { ordinal: 0, name: "q", offset: 0x00, size: 8 },
+                ParamSpec { ordinal: 1, name: "scale", offset: 0x08, size: 4 },
+                ParamSpec { ordinal: 2, name: "zero_point", offset: 0x0c, size: 4 },
+                ParamSpec { ordinal: 3, name: "bias", offset: 0x10, size: 4 },
+                ParamSpec { ordinal: 4, name: "out", offset: 0x18, size: 8 },
+            ]
+        }
+        .Packed2Dot4 => KernelAbi {
+            symbol: "packed2_dot4"
+            description: "Packed 2-bit extraction (4 weights/byte, zero BFE) + affine scale/zp dot4 against float4 x -> ST.E"
+            regcount: 16
+            shared_bytes: 0
+            local_bytes: 0
+            barrier_count: 0
+            block_threads: 256
+            variable_block: true
+            cbank_base: CBANK_PARAM_BASE
+            cbank_param_size: 0x20
+            const0_size: CBANK_PARAM_BASE + 0x20
+            params: [
+                ParamSpec { ordinal: 0, name: "q", offset: 0x00, size: 8 },
+                ParamSpec { ordinal: 1, name: "scale", offset: 0x08, size: 4 },
+                ParamSpec { ordinal: 2, name: "zero_point", offset: 0x0c, size: 4 },
+                ParamSpec { ordinal: 3, name: "x", offset: 0x10, size: 8 },
+                ParamSpec { ordinal: 4, name: "out", offset: 0x18, size: 8 },
+            ]
+        }
+        .Fq2Partial => KernelAbi {
+            symbol: "fq2_partial"
+            description: "FITQ 2.0 fq2 (16 words/tile) multi-tile row partial: SHFL.IDX ring borrow, PRMT state, IMUL32I hash, subnormal FFMA loop"
+            regcount: 32
+            shared_bytes: 0
+            local_bytes: 0
+            barrier_count: 0
+            block_threads: 32
+            variable_block: false
+            cbank_base: CBANK_PARAM_BASE
+            cbank_param_size: 0x20
+            const0_size: CBANK_PARAM_BASE + 0x20
+            params: [
+                ParamSpec { ordinal: 0, name: "streams", offset: 0x00, size: 8 },
+                ParamSpec { ordinal: 1, name: "scratch", offset: 0x08, size: 8 },
+                ParamSpec { ordinal: 2, name: "out", offset: 0x10, size: 8 },
+                ParamSpec { ordinal: 3, name: "tiles_out", offset: 0x18, size: 4 },
+                ParamSpec { ordinal: 4, name: "k_tiles", offset: 0x1c, size: 4 },
+            ]
+        }
+        .Fq4Partial => KernelAbi {
+            symbol: "fq4_partial"
+            description: "FITQ 2.0 fq4 (32 words/tile, packed 2-bit fine refinement) multi-tile row partial: SHFL.IDX, PRMT, IMUL32I, subnormal FFMA loop"
+            regcount: 32
+            shared_bytes: 0
+            local_bytes: 0
+            barrier_count: 0
+            block_threads: 32
+            variable_block: false
+            cbank_base: CBANK_PARAM_BASE
+            cbank_param_size: 0x20
+            const0_size: CBANK_PARAM_BASE + 0x20
+            params: [
+                ParamSpec { ordinal: 0, name: "streams", offset: 0x00, size: 8 },
+                ParamSpec { ordinal: 1, name: "scratch", offset: 0x08, size: 8 },
+                ParamSpec { ordinal: 2, name: "out", offset: 0x10, size: 8 },
+                ParamSpec { ordinal: 3, name: "tiles_out", offset: 0x18, size: 4 },
+                ParamSpec { ordinal: 4, name: "k_tiles", offset: 0x1c, size: 4 },
+            ]
+        }
+        .Fq2Affine => KernelAbi {
+            symbol: "fq2_affine"
+            description: "FITQ 2.0 fq2 row partial + SHFL.BFLY 32-lane warp centre reduction + (acc - centre) * (row_scale * Unit)"
+            regcount: 32
+            shared_bytes: 0
+            local_bytes: 0
+            barrier_count: 0
+            block_threads: 32
+            variable_block: false
+            cbank_base: CBANK_PARAM_BASE
+            cbank_param_size: 0x28
+            const0_size: CBANK_PARAM_BASE + 0x28
+            params: [
+                ParamSpec { ordinal: 0, name: "streams", offset: 0x00, size: 8 },
+                ParamSpec { ordinal: 1, name: "scratch", offset: 0x08, size: 8 },
+                ParamSpec { ordinal: 2, name: "row_scales", offset: 0x10, size: 8 },
+                ParamSpec { ordinal: 3, name: "out", offset: 0x18, size: 8 },
+                ParamSpec { ordinal: 4, name: "tiles_out", offset: 0x20, size: 4 },
+                ParamSpec { ordinal: 5, name: "k_tiles", offset: 0x24, size: 4 },
+            ]
+        }
+        .Fq4Affine => KernelAbi {
+            symbol: "fq4_affine"
+            description: "FITQ 2.0 fq4 (packed 2-bit fine) row partial + SHFL.BFLY 32-lane warp centre reduction + (acc - centre) * (row_scale * Unit)"
+            regcount: 32
+            shared_bytes: 0
+            local_bytes: 0
+            barrier_count: 0
+            block_threads: 32
+            variable_block: false
+            cbank_base: CBANK_PARAM_BASE
+            cbank_param_size: 0x28
+            const0_size: CBANK_PARAM_BASE + 0x28
+            params: [
+                ParamSpec { ordinal: 0, name: "streams", offset: 0x00, size: 8 },
+                ParamSpec { ordinal: 1, name: "scratch", offset: 0x08, size: 8 },
+                ParamSpec { ordinal: 2, name: "row_scales", offset: 0x10, size: 8 },
+                ParamSpec { ordinal: 3, name: "out", offset: 0x18, size: 8 },
+                ParamSpec { ordinal: 4, name: "tiles_out", offset: 0x20, size: 4 },
+                ParamSpec { ordinal: 5, name: "k_tiles", offset: 0x24, size: 4 },
+            ]
+        }
+    }
+}

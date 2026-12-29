@@ -1,0 +1,401 @@
+/// The guard: a state machine over readings with timestamps. No I/O and no clock of its own.
+///
+/// It answers one question for each sample: how much work would have been allowed, as a percentage.
+/// That is advice about a recording. Nothing here grants a lease or changes a card.
+///
+/// The first fault trips it. After that every answer is zero and no later reading can change that.
+namespace hwmon
+
+const NS_PER_MS: u64 = 1_000_000
+const TRIM_PERCENT: u32 = 2
+const RISE_PERCENT: u32 = 1
+
+/// CLOCK_MONOTONIC of the machine that captured, right before and right after both dies were read.
+@derive(Copy, Eq, Show)
+pub struct Stamp {
+    pub began_ns: u64
+    pub ended_ns: u64
+}
+
+@std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub enum Zone { Clear, Hold, Trim, Halve, Stop }
+
+@std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, std.Json)
+pub enum TripReason {
+    ClockRegressed,
+    SampleStale,
+    SampleGap,
+    TraceBroken,
+    SensorFailed,
+    IdentityChanged,
+    PowerUnsupported,
+    CapUnsupported,
+    CapChanged,
+    Overheated,
+    DiePower,
+    BoardPower,
+    EccMissing,
+    EccStale,
+    EccBroken,
+    EccLost,
+    EccRegressed,
+    EccRose,
+    /// An earlier replay on this latch never finished.
+    Interrupted,
+    LatchUnreadable,
+}
+
+@std.Json(deny_unknown_fields)
+@derive(Eq, Show, std.Json)
+pub struct Trip {
+    pub reason: TripReason
+    pub detail: str
+    /// Time of the event that tripped it, on the capture's clock.
+    pub at_ns: u64
+    /// Which sample was being judged. `.None` for an event between samples or at the end.
+    pub sample: Option<u64>
+}
+
+/// Every counter is optional, because a source may not have it. It then counts as missing, never as zero.
+@std.Json(deny_unknown_fields)
+@derive(Eq, Show, std.Json)
+pub struct EccCounts {
+    pub volatile_corrected: Option<u64>
+    pub volatile_uncorrected: Option<u64>
+    pub lifetime_dram_corrected: Option<u64>
+    pub lifetime_dram_uncorrected: Option<u64>
+    pub retired_single_bit: Option<u64>
+    pub retired_double_bit: Option<u64>
+    pub retired_pending: Option<u64>
+}
+
+@std.Json(deny_unknown_fields)
+@derive(Eq, Show, std.Json)
+pub struct EccRecord {
+    pub at_ns: u64
+    pub die0: EccCounts
+    pub die1: EccCounts
+}
+
+/// Highest readings the guard judged.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Peak {
+    pub die0_millicelsius: u32
+    pub die1_millicelsius: u32
+    pub die0_microwatts: u64
+    pub die1_microwatts: u64
+    pub board_microwatts: u64
+}
+
+pub struct Guard {
+    config: GuardConfig
+    /// True if there is an ECC capture. It then has to keep up, even when the config doesn't need one.
+    ecc_given: bool
+    trip: Option<Trip>
+    samples: u64
+    /// Samples judged before the trip, the tripping one included.
+    judged: u64
+    last: Option<Stamp>
+    chips: Option<(str, str)>
+    peak: Option<Peak>
+    ecc_records: u64
+    ecc: Option<EccRecord>
+    zone: Zone
+    /// Zero until the warm-up is over.
+    pace: u32
+    warm: u64
+    /// When the pace last moved, and since when every reading has been clear.
+    stepped_ns: u64
+    clear_ns: Option<u64>
+}
+
+/// Why a reading, a record or a capture trips the guard.
+pub struct Fault {
+    pub reason: TripReason
+    pub detail: str
+}
+
+pub fn Guard.new(move config: GuardConfig, ecc_given: bool) -> Guard {
+    Guard {
+        config, ecc_given, trip: .None, samples: 0, judged: 0, last: .None, chips: .None, peak: .None,
+        ecc_records: 0, ecc: .None, zone: .Clear, pace: 0, warm: 0, stepped_ns: 0, clear_ns: .None
+    }
+}
+
+/// Judges one look at the board and answers the pace that holds until the next one.
+pub fn Guard.sample(mut g: Guard, s: Stamp, reading: Result<BoardReport, ReadError>) -> u32 {
+    if g.trip is .Some(_) { return g.pass_over() }
+    let index = g.samples
+    g.samples += 1
+    g.judged += 1
+    let zone = judge_sample(mut g, s, reading) catch {
+        Fault { reason, detail } => {
+            g.trip_at(s.ended_ns, .Some(index), reason, detail)
+            return 0
+        }
+    }
+    g.last = .Some(s)
+    g.move_pace(zone, s.began_ns)
+    g.pace
+}
+
+/// Why every answer is zero from here on, if anything tripped.
+pub fn Guard.first_fault(g: Guard) -> Option<Trip> { g.trip.clone() }
+
+/// Counts a sample after the trip, which nothing judges any more.
+pub fn Guard.pass_over(mut g: Guard) -> u32 {
+    g.samples += 1
+    0
+}
+
+/// Takes the next record of the ECC capture. Every record is judged, not only the latest before a sample.
+pub fn Guard.ecc_record(mut g: Guard, r: EccRecord) {
+    g.ecc_records += 1
+    if g.trip is .Some(_) { return }
+    judge_ecc(g, r) catch {
+        Fault { reason, detail } => {
+            g.trip_at(r.at_ns, .None, reason, detail)
+            return
+        }
+    }
+    g.ecc = .Some(r.clone())
+}
+
+/// The capture ended at `end_ns`. A sampler that had already been silent for too long trips here.
+pub fn Guard.finish(mut g: Guard, end_ns: u64) {
+    if g.trip is .Some(_) { return }
+    judge_end(g, end_ns) catch {
+        Fault { reason, detail } => g.trip_at(end_ns, .None, reason, detail)
+    }
+}
+
+/// A fault of the capture itself, such as a line that can't be read. It counts from the last judged event.
+pub fn Guard.capture_fault(mut g: Guard, reason: TripReason, detail: str) {
+    let at = match g.last {
+        .Some(s) => s.ended_ns
+        .None => 0
+    }
+    g.trip_at(at, .None, reason, detail)
+}
+
+/// Only the first fault is kept. There is no function that clears it.
+priv fn Guard.trip_at(mut g: Guard, at_ns: u64, sample: Option<u64>, reason: TripReason, detail: str) {
+    if g.trip is .Some(_) { return }
+    g.trip = .Some(Trip { reason, detail: detail.clone(), at_ns, sample })
+    g.pace = 0
+    g.zone = .Stop
+}
+
+priv fn hold_to(ok: bool, reason: TripReason, detail: str) fails { Fault } {
+    if !ok { fail Fault { reason, detail: detail.clone() } }
+}
+
+priv fn judge_sample(mut g: Guard, s: Stamp, reading: Result<BoardReport, ReadError>) -> Zone fails { Fault } {
+    check_time(g, s)?
+    check_ecc_age(g, s.ended_ns)?
+    match reading {
+        .Err(e) => fail Fault { reason: .SensorFailed, detail: e.describe() }
+        .Ok(board) => judge_board(mut g, board)?
+    }
+}
+
+priv fn stale_ns(g: Guard) -> u64 { g.config.stale_ms * NS_PER_MS }
+
+priv fn check_time(g: Guard, s: Stamp) fails { Fault } {
+    hold_to(0 < s.began_ns && s.began_ns <= s.ended_ns, .ClockRegressed, "sample from ${s.began_ns} to ${s.ended_ns} ns")?
+    let stale = stale_ns(g)
+    let took = s.ended_ns - s.began_ns
+    if g.last is .Some(last) {
+        hold_to(last.ended_ns <= s.began_ns, .ClockRegressed, "sample began at ${s.began_ns} ns, the one before ended at ${last.ended_ns} ns")?
+    }
+    hold_to(took < stale, .SampleStale, "both dies took ${took / NS_PER_MS} ms to read")?
+    if g.last is .Some(last) {
+        let since = s.ended_ns - last.began_ns
+        hold_to(since < stale, .SampleGap, "${since / NS_PER_MS} ms since the sample before began")?
+    }
+}
+
+/// An expected ECC source has to have spoken before the first sample, and must not fall silent.
+priv fn check_ecc_age(g: Guard, now_ns: u64) fails { Fault } {
+    if !g.config.require_ecc && !g.ecc_given { return }
+    let .Some(r) = g.ecc else {
+        fail Fault {
+            reason: .EccMissing
+            detail: if g.ecc_given { "the ECC capture has no record before the first sample ended" } else { "no ECC capture, and nouveau has no ECC counters" }
+        }
+    }
+    let age = if now_ns > r.at_ns { now_ns - r.at_ns } else { 0 }
+    hold_to(age < stale_ns(g), .EccStale, "the last ECC record is ${age / NS_PER_MS} ms old")?
+}
+
+priv fn judge_board(mut g: Guard, b: BoardReport) -> Zone fails { Fault } {
+    if g.chips is .Some((chip0, chip1)) {
+        hold_to(chip0 == b.die0.hwmon_chip && chip1 == b.die1.hwmon_chip, .IdentityChanged,
+            "the chips were $chip0 and $chip1, now ${b.die0.hwmon_chip} and ${b.die1.hwmon_chip}: nouveau started again")?
+    } else {
+        g.chips = .Some((b.die0.hwmon_chip.clone(), b.die1.hwmon_chip.clone()))
+    }
+    if g.config.require_enforced_cap {
+        let .Some(cap) = g.config.enforced_cap else {
+            fail Fault { reason: .CapUnsupported, detail: "the config relies on an enforced power cap and doesn't say which" }
+        }
+        check_cap("die 0", b.die0.power_cap_microwatts, cap.die0_microwatts)?
+        check_cap("die 1", b.die1.power_cap_microwatts, cap.die1_microwatts)?
+    }
+    let .Some(p0) = b.die0.power_microwatts else { fail no_power("die 0") }
+    let .Some(p1) = b.die1.power_microwatts else { fail no_power("die 1") }
+    let sum = p0 + p1
+    let t0 = b.die0.temp_millicelsius
+    let t1 = b.die1.temp_millicelsius
+    let was = g.peak ?? Peak { die0_millicelsius: 0, die1_millicelsius: 0, die0_microwatts: 0, die1_microwatts: 0, board_microwatts: 0 }
+    g.peak = .Some(Peak {
+        die0_millicelsius: std.num.max(was.die0_millicelsius, t0)
+        die1_millicelsius: std.num.max(was.die1_millicelsius, t1)
+        die0_microwatts: std.num.max(was.die0_microwatts, p0)
+        die1_microwatts: std.num.max(was.die1_microwatts, p1)
+        board_microwatts: std.num.max(was.board_microwatts, sum)
+    })
+    let c = g.config
+    let heat = c.heat_millicelsius.zone(std.num.max(t0, t1).to_u64())
+    let die0 = c.die0_microwatts.zone(p0)
+    let die1 = c.die1_microwatts.zone(p1)
+    let board = c.board_microwatts.zone(sum)
+    hold_to(heat < .Stop, .Overheated, "dies at $t0 and $t1 mC, the limit is ${c.heat_millicelsius.stop} mC")?
+    hold_to(die0 < .Stop, .DiePower, "die 0 at $p0 uW, its limit is ${c.die0_microwatts.stop} uW")?
+    hold_to(die1 < .Stop, .DiePower, "die 1 at $p1 uW, its limit is ${c.die1_microwatts.stop} uW")?
+    hold_to(board < .Stop, .BoardPower, "both dies together at $sum uW, the limit is ${c.board_microwatts.stop} uW")?
+    std.num.max(std.num.max(heat, board), std.num.max(die0, die1))
+}
+
+/// A cap that somebody moved is no cap to rely on, also if it is lower now.
+priv fn check_cap(die: str, cap: Option<u64>, want: u64) fails { Fault } {
+    let .Some(now) = cap else {
+        fail Fault { reason: .CapUnsupported, detail: "$die has no power1_cap, and the config relies on an enforced power cap" }
+    }
+    hold_to(now == want, .CapChanged, "$die has a power cap of $now uW, the config relies on $want uW")?
+}
+
+priv fn no_power(die: str) -> Fault {
+    Fault { reason: .PowerUnsupported, detail: "$die has no power1_input, so its budget can't be checked" }
+}
+
+priv fn Ladder.zone(l: Ladder, value: u64) -> Zone {
+    if value >= l.stop { return .Stop }
+    if value >= l.halve { return .Halve }
+    if value >= l.trim { return .Trim }
+    if value >= l.hold { return .Hold }
+    .Clear
+}
+
+/// A cut applies at once when readings enter its zone from below, then once a step. A rise needs the
+/// settling time with every reading clear, and then goes one percent a step.
+priv fn Guard.move_pace(mut g: Guard, zone: Zone, now_ns: u64) {
+    let entered = zone > g.zone
+    g.zone = zone
+    if zone == .Clear {
+        if g.clear_ns is .None { g.clear_ns = .Some(now_ns) }
+    } else {
+        g.clear_ns = .None
+    }
+    if g.pace == 0 {
+        g.warm = if zone == .Clear { g.warm + 1 } else { 0 }
+        if g.warm >= g.config.warm_samples {
+            g.pace = g.config.start_pace_percent
+            g.stepped_ns = now_ns
+        }
+        return
+    }
+    let due = now_ns - g.stepped_ns >= g.config.step_ms * NS_PER_MS
+    let next = g.pace
+    match zone {
+        .Halve | .Stop => if entered || due { next = std.num.max(PACE_PERCENT_FLOOR, g.pace / 2) }
+        .Trim => if entered || due { next = std.num.max(PACE_PERCENT_FLOOR, std.num.max(g.pace, TRIM_PERCENT) - TRIM_PERCENT) }
+        .Hold => {}
+        .Clear => {
+            let clear_for = now_ns - (g.clear_ns ?? now_ns)
+            if due && clear_for >= g.config.settle_ms * NS_PER_MS {
+                next = std.num.min(g.config.max_pace_percent, g.pace + RISE_PERCENT)
+            }
+        }
+    }
+    if next != g.pace {
+        g.pace = next
+        g.stepped_ns = now_ns
+    }
+}
+
+// --- Memory errors
+
+const ECC_COUNTERS: u64 = 7
+
+/// Name, value and whether it counts corrected errors.
+priv fn counter(c: EccCounts, i: u64) -> (str, Option<u64>, bool) {
+    match i {
+        0 => ("volatile_corrected", c.volatile_corrected, true)
+        1 => ("volatile_uncorrected", c.volatile_uncorrected, false)
+        2 => ("lifetime_dram_corrected", c.lifetime_dram_corrected, true)
+        3 => ("lifetime_dram_uncorrected", c.lifetime_dram_uncorrected, false)
+        4 => ("retired_single_bit", c.retired_single_bit, false)
+        5 => ("retired_double_bit", c.retired_double_bit, false)
+        _ => ("retired_pending", c.retired_pending, false)
+    }
+}
+
+pub fn DieBaseline.counts(b: DieBaseline) -> EccCounts {
+    EccCounts {
+        volatile_corrected: .Some(b.volatile_corrected)
+        volatile_uncorrected: .Some(0)
+        lifetime_dram_corrected: .Some(b.lifetime_dram_corrected)
+        lifetime_dram_uncorrected: .Some(b.lifetime_dram_uncorrected)
+        retired_single_bit: .Some(b.retired_single_bit)
+        retired_double_bit: .Some(b.retired_double_bit)
+        retired_pending: .Some(0)
+    }
+}
+
+priv fn judge_ecc(g: Guard, r: EccRecord) fails { Fault } {
+    let .Some(base) = g.config.ecc_baseline else {
+        fail Fault { reason: .EccMissing, detail: "there is no ECC baseline to compare with" }
+    }
+    let was0: Option<EccCounts> = .None
+    let was1: Option<EccCounts> = .None
+    if g.ecc is .Some(last) {
+        hold_to(last.at_ns < r.at_ns, .ClockRegressed, "ECC record at ${r.at_ns} ns, the one before at ${last.at_ns} ns")?
+        let silent = r.at_ns - last.at_ns
+        hold_to(silent < stale_ns(g), .EccStale, "${silent / NS_PER_MS} ms between ECC readings")?
+        was0 = .Some(last.die0.clone())
+        was1 = .Some(last.die1.clone())
+    }
+    judge_die_ecc("die 0", g.config, base.die0.counts(), was0, r.die0)?
+    judge_die_ecc("die 1", g.config, base.die1.counts(), was1, r.die1)?
+}
+
+priv fn judge_die_ecc(die: str, c: GuardConfig, base: EccCounts, was: Option<EccCounts>, now: EccCounts) fails { Fault } {
+    for i in 0..ECC_COUNTERS {
+        let (name, value, corrected) = counter(now, i)
+        let before: Option<u64> = match was {
+            .Some(w) => counter(w, i).1
+            .None => .None
+        }
+        let floor = counter(base, i).1 ?? 0
+        if value is .Some(v) {
+            hold_to(floor <= v, .EccRegressed, "$die $name is $v, below its baseline $floor: another card, or somebody cleared it")?
+            hold_to((before ?? floor) <= v, .EccRegressed, "$die $name fell from ${before ?? floor} to $v")?
+            let allowed = if corrected { c.corrected_rise_max } else { 0 }
+            hold_to(v - floor <= allowed, .EccRose, "$die $name rose from $floor to $v, allowed are $allowed")?
+        } else {
+            hold_to(before is .None, .EccLost, "$die $name is gone, the record before had it")?
+            hold_to(!c.require_ecc, .EccMissing, "$die $name is not in the ECC capture")?
+        }
+    }
+}
+
+priv fn judge_end(g: Guard, end_ns: u64) fails { Fault } {
+    let .Some(last) = g.last else { fail Fault { reason: .TraceBroken, detail: "the trace has no samples" } }
+    hold_to(last.ended_ns <= end_ns, .ClockRegressed, "the trace ended at $end_ns ns, its last sample at ${last.ended_ns} ns")?
+    let since = end_ns - last.began_ns
+    hold_to(since < stale_ns(g), .SampleGap, "${since / NS_PER_MS} ms since the last sample when the trace ended")?
+    check_ecc_age(g, end_ns)?
+}

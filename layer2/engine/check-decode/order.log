@@ -1,0 +1,47 @@
+Offline projection arithmetic controls, 2026-12-28
+Two-die v4c fixture. Each control result must match the interpreter exactly. The count is how many FP32 values differ from the pinned C++ CPU output.
+fq1p5 1024 bytes agree in sm37 order, differences from C++ fallback in 236 of 256 values
+fq1p75 1536 bytes agree in sm37 order, differences from C++ fallback in 274 of 384 values
+fq2 1024 bytes agree in sm37 order, differences from C++ fallback in 235 of 256 values
+fq2p5 1024 bytes agree in sm37 order, differences from C++ fallback in 249 of 256 values
+fq4 1024 bytes agree in sm37 order, differences from C++ fallback in 190 of 256 values
+fq4p5 1024 bytes agree in sm37 order, differences from C++ fallback in 232 of 256 values
+fq5 1024 bytes agree in sm37 order, differences from C++ fallback in 239 of 256 values
+fq5p5 1024 bytes agree in sm37 order, differences from C++ fallback in 185 of 256 values
+fq6 1024 bytes agree in sm37 order, differences from C++ fallback in 233 of 256 values
+
+Published config and shapes, pooled synthetic weights (seed 5), feeds 5,262143 and 1000.
+Both runs use the same unmodified C++ decoder. Only the ordered run uses the arithmetic transform of order.py.
+The two traces are each byte-identical to the corresponding trace from a second independently written control.
+1bae3c4660dc60851f593628008843f04cf4024caff8d9295bd191e8173ce738  large/index
+f963249b02a3351cdb9e44fd4b786418ae16760450f362afa5698218cc273e2c ordered.bin
+4fe7312660d05bcfbf96b0ad6030a9b929770a88c623a008c35eeb8f64b476ea original.bin
+  scores after run 1: distance 1.7e-04, best token 224719 and 224719, best 20 the same
+  scores after run 2: distance 1.6e-04, best token 38729 and 38729, best 20 the same
+  layer 25 state: distance 0.00010701 exceeds the limit
+  layer 26 state: distance 0.000112863 exceeds the limit
+  layer 28 state: distance 0.000115359 exceeds the limit
+  layer 29 state: distance 0.000129841 exceeds the limit
+  layer 30 state: distance 0.000130079 exceeds the limit
+  layer 31 state: distance 0.000132626 exceeds the limit
+  layer 33 state: distance 0.000141386 exceeds the limit
+  layer 34 state: distance 0.000149334 exceeds the limit
+  layer 34 filter: distance 0.000105767 exceeds the limit
+  layer 35 state: distance 0.000165355 exceeds the limit
+  layer 35 filter: distance 0.000117047 exceeds the limit
+  layer 36 keys: distance 0.000112247 exceeds the limit
+  layer 36 values: distance 0.000121017 exceeds the limit
+  layer 36 index: distance 0.000120283 exceeds the limit
+  layer 37 state: distance 0.000166051 exceeds the limit
+  layer 37 filter: distance 0.000118564 exceeds the limit
+  layer 38 state: distance 0.000199342 exceeds the limit
+  layer 38 filter: distance 0.000135307 exceeds the limit
+  layer 39 state: distance 0.000195707 exceeds the limit
+  layer 39 filter: distance 0.000133838 exceeds the limit
+  largest distance in scores: 1.7e-04 (scores after run 1)
+  largest distance in state: 2.0e-04 (layer 38 state)
+  largest distance in filter: 1.4e-04 (layer 38 filter)
+  largest distance in keys: 1.1e-04 (layer 36 keys)
+  largest distance in values: 1.2e-04 (layer 36 values)
+  largest distance in index: 1.2e-04 (layer 36 index)
+Control vs unmodified C++ (limit 0.0001): ['scores after run 1: 0.000171917 >= 0.0001', 'layer 38 state: 0.000199342 >= 0.0001', 'layer 38 filter: 0.000135307 >= 0.0001', 'layer 36 keys: 0.000112247 >= 0.0001', 'layer 36 values: 0.000121017 >= 0.0001', 'layer 36 index: 0.000120283 >= 0.0001']

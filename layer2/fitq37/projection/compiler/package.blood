@@ -1,0 +1,5 @@
+Package {
+    name: "fitq37"
+    entry: "fitq37.main"
+    test_deps: [Dep { name: "sm37", source: .Path { path: "../sm37" } }]
+}

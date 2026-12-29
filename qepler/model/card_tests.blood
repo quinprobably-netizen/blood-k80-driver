@@ -1,0 +1,72 @@
+namespace qmodel
+
+test "both dies together have every row once, and 128 rows twice" {
+    assert split(128) == [(0, 128), (0, 128)]
+    for groups in 2u64..2050 {
+        let parts = split(128 * groups)
+        let (first, left) = parts[0]
+        let (second, right) = parts[1]
+        assert first == 0 && second == left && left + right == 128 * groups
+        assert left % 128 == 0 && left > 0 && (right == left || right == left + 128)
+    }
+    // The output head of the published model.
+    assert split(262144) == [(0, 131072), (131072, 131072)]
+}
+
+test "words can start anywhere" {
+    let b: [u8] = [9, 9, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert words(b[2..10]) == [0x04030201, 0x08070605]
+    assert words(b[1..5]) == [0x03020109]
+}
+
+test "options come first, once each" {
+    assert options(["trace"]).is_some() && options([]).is_some()
+    let .Some((o, n)) = options(["--unchecked", "--bank", "4096", "trace", "--bank"]) else { assert false; return }
+    assert !o.replay && o.bank == 4096 && n == 3
+    assert options(["--bank"]).is_none() && options(["--bank", "-1"]).is_none() && options(["--fast"]).is_none()
+    assert options(["--bank", "1", "--bank", "1"]).is_none() && options(["--unchecked", "--unchecked"]).is_none()
+    assert o.progress is .None
+    let .Some((told, m)) = options(["--progress", "a b", "--bank", "4096", "trace"]) else { assert false; return }
+    assert told.progress == .Some("a b") && told.replay && told.bank == 4096 && m == 4
+    assert options(["--progress"]).is_none() && options(["--progress", "a", "--progress", "b"]).is_none()
+}
+
+test "grouped experts require every row to be checked" {
+    let .Some((o, n)) = options(["--group-experts", "--bank", "4096", "trace"]) else { assert false; return }
+    assert o.group && o.replay && !o.exact && o.bank == 4096 && n == 3
+    assert options(["--group-experts", "--group-experts"]).is_none()
+    assert options(["--group-experts", "--unchecked"]).is_none()
+    assert options(["--unchecked", "--group-experts"]).is_none()
+}
+
+test "exact mode selects compat and rejects duplicate or unchecked" {
+    let .Some((o, n)) = options(["--exact", "--group-experts", "--bank", "4096", "trace"]) else { assert false; return }
+    assert o.exact && o.group && o.replay && !o.parallel_replay && o.bank == 4096 && n == 4
+    assert options(["--exact", "--exact"]).is_none()
+    assert options(["--exact", "--unchecked"]).is_none()
+    assert options(["--unchecked", "--exact"]).is_none()
+}
+
+test "parallel replay is opt-in and rejects duplicate or unchecked" {
+    let .Some((o, n)) = options(["--exact", "--parallel-replay", "--group-experts", "trace"]) else { assert false; return }
+    assert o.exact && o.parallel_replay && o.group && o.replay && n == 3
+    assert options(["--parallel-replay", "--parallel-replay"]).is_none()
+    assert options(["--parallel-replay", "--unchecked"]).is_none()
+    assert options(["--unchecked", "--parallel-replay"]).is_none()
+}
+
+test "shared workspace is opt-in and rejects duplicate or unchecked" {
+    let .Some((o, n)) = options(["--shared-workspace", "--group-experts", "check"]) else { assert false; return }
+    assert o.shared_ws && o.group && o.replay && n == 2
+    assert options(["--shared-workspace", "--shared-workspace"]).is_none()
+    assert options(["--shared-workspace", "--unchecked"]).is_none()
+    assert options(["--unchecked", "--shared-workspace"]).is_none()
+}
+
+test "fuse-pairs is opt-in and rejects duplicate or unchecked" {
+    let .Some((o, n)) = options(["--fuse-pairs", "--exact", "--group-experts", "--parallel-replay", "trace"]) else { assert false; return }
+    assert o.fuse_pairs && o.exact && o.group && o.parallel_replay && o.replay && n == 4
+    assert options(["--fuse-pairs", "--fuse-pairs"]).is_none()
+    assert options(["--fuse-pairs", "--unchecked"]).is_none()
+    assert options(["--unchecked", "--fuse-pairs"]).is_none()
+}

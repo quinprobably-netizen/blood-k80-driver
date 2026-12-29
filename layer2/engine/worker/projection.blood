@@ -1,0 +1,89 @@
+namespace drm_ffi
+
+// A matrix has one slab on each participating die. File offsets, never addresses,
+// come from stdin. Both the size calculation and the launches go through planner.
+priv const MAX_PACKET: u64 = 1 << 30
+priv const MAX_RESULT: u64 = 64 << 20
+priv const HEADER: u64 = 20
+
+@derive(Copy, Eq, Show)
+priv enum Invalid { Frame, Shape, Length, Number, Format, Mismatch(u64) }
+
+priv struct Part {
+    rows: u64
+    size: [u64; 8]
+    from: [u64; 5]
+}
+
+priv struct Request {
+    parts: Vec<Part>
+    inputs: u64
+    frames: u64
+    x: u64
+    bytes: u64
+}
+
+priv fn field(data: [u8], i: u64) -> u64 { std.bytes.load_u32_le(data, 4*i).to_u64() }
+
+priv fn finite(data: [u8]) -> bool {
+    if data.len() % 4 != 0 { return false }
+    for i in 0..data.len()/4 {
+        if !f32.from_bits(std.bytes.load_u32_le(data, 4*i)).is_finite() { return false }
+    }
+    true
+}
+
+priv fn parse(name: str, dual: bool, data: [u8]) -> Request fails { Invalid } {
+    if data.len() < HEADER || data.len() > MAX_PACKET { fail .Length }
+    let left = field(data, 0)
+    let right = field(data, 1)
+    let inputs = field(data, 2)
+    let masked = field(data, 3)
+    let frames = field(data, 4)
+    if (right != 0) != dual || masked > 1 || frames == 0 || frames > 1024 { fail .Frame }
+    let out = (left + right) * frames * 4
+    if out > MAX_RESULT { fail .Length }
+    let cursor = HEADER + inputs/8
+    let parts: Vec<Part> = []
+    for rows in [left, right] {
+        if rows == 0 && !parts.is_empty() { break }
+        let size = planner.layout(name, rows, inputs, masked == 1) catch { _ => fail .Shape }
+        let at: [u64; 5] = [0; 5]
+        at[2] = HEADER
+        for i in [0u64, 1, 3, 4] {
+            at[i] = cursor
+            cursor += size[i]
+            if cursor > data.len() { fail .Length }
+        }
+        if !finite(data[at[1]..at[1]+size[1]]) { fail .Number }
+        parts.push(Part { rows, size, from: at })
+    }
+    if cursor + frames * inputs * 4 != data.len() { fail .Length }
+    if !finite(data[cursor..]) { fail .Number }
+    Request { parts: move parts, inputs, frames, x: cursor, bytes: out }
+}
+
+priv fn words(data: [u8]) -> Vec<u32> {
+    [std.bytes.load_u32_le(data, i*4) for i in 0..data.len()/4]
+}
+
+priv fn part_words(data: [u8], p: Part, i: u64) -> Vec<u32> {
+    words(data[p.from[i]..p.from[i]+p.size[i]])
+}
+
+// The standalone diagnostic independently recomputes every answer. See
+// checked_rows for the bounded comparison of a mapped matrix.
+priv fn compare(name: str, part: Part, data: [u8], x: [u8], y: [u8]) fails { Invalid } {
+    let k = fitq37.kernel("fitq_project_$name") catch { _ => fail .Format }
+    let .Project(code) = k else { fail .Format }
+    let scratch = fitq37.rotate(part_words(data, part, 2), words(x)) catch { _ => fail .Number }
+    let expected = fitq37.project(fitq37.Job {
+        code, rows: part.rows, inputs: x.len()/4, streams: part_words(data, part, 0)
+        row_scales: part_words(data, part, 1), output_signs: part_words(data, part, 3)
+        mask: data[part.from[4]..part.from[4]+part.size[4]].to_vec(), scratch: move scratch
+    }) catch { _ => fail .Number }
+    if y.len() != 4*part.rows || expected.len() != part.rows { fail .Length }
+    for i in 0..part.rows {
+        if expected[i] != std.bytes.load_u32_le(y, 4*i) { fail .Mismatch(i) }
+    }
+}

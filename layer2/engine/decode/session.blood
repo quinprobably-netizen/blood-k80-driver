@@ -1,0 +1,79 @@
+namespace decode
+
+// One conversation. Every operation either happens as a whole or leaves the session as it was: the cache, the scores, the
+// random numbers and the mark. After an error the same operation can be tried again, also with another projector.
+
+pub struct Session {
+    pub cache: Cache
+    /// Of the token that follows the last one. Empty if nobody asked for them.
+    pub scores: Vec<f32>
+    pub random: Twister
+    /// Where an edit goes back to. A clear or a start drops it.
+    priv mark: Option<Mark>
+    /// The ID of the last mark, also when that is gone. The next one has to be higher.
+    priv mark_id: u32
+}
+
+pub fn Session.new(m: Model, seed: u32) -> Session {
+    Session { cache: Cache.new(m.plan.layers.len()), scores: [], random: Twister.new(seed), mark: .None, mark_id: 0 }
+}
+
+/// Forgets all tokens and the mark. The random numbers go on.
+pub fn Session.clear(mut s: Session) {
+    s.cache.clear()
+    s.scores = []
+    s.mark = .None
+}
+
+/// Adds tokens. `want` asks for the scores of the one that follows.
+pub fn Session.feed(mut s: Session, m: Model, w: Weights, tokens: [u32], want: bool) needs { Projector } fails { Error } {
+    let (draft, scores) = forward(m, w, s.cache, tokens, want)?
+    s.cache.commit(move draft)
+    s.scores = scores
+}
+
+/// Clears the session and adds tokens. If that fails, the old conversation is still there, and so is its mark.
+pub fn Session.start(mut s: Session, m: Model, w: Weights, tokens: [u32], want: bool) needs { Projector } fails { Error } {
+    let empty = Cache.new(m.plan.layers.len())
+    let (draft, scores) = forward(m, w, empty, tokens, want)?
+    s.clear()
+    s.cache.commit(move draft)
+    s.scores = scores
+}
+
+/// Chooses the next token and adds it. A token that is returned is in the cache. Nothing is returned, and nothing
+/// changes, if the choice is to stop.
+pub fn Session.next(mut s: Session, m: Model, w: Weights, how: Choice) -> Option<u32> needs { Projector } fails { Error } {
+    if s.scores.is_empty() || !how.right() { fail .Scores }
+    let random = s.random.clone()
+    let token = choose(s.scores, how, mut random)
+    if how.stop == Option<u32>.Some(token) { return .None }
+    s.feed(m, w, [token], true)?
+    s.random = random
+    .Some(token)
+}
+
+priv fn tokens(words: [str]) -> Vec<u32> fails { Error } {
+    [std.num.parse_u32(t) catch { _ => fail Error.Token } for t in words]
+}
+
+priv fn put(mut out: std.bytes.Bytes, x: [f32]) { for v in x { out.push_u32_le(v.to_bits()) } }
+
+/// The scores after each run, then what each layer remembers: state, filter, keys, values, index. FP32, little-endian.
+pub fn trace(m: Model, w: Weights, runs: [str]) -> std.bytes.Bytes needs { Projector } fails { Error } {
+    let s = Session.new(m, 0)
+    let out = std.bytes.Bytes.new()
+    for r in runs {
+        let parts = r.split(",")
+        s.feed(m, w, tokens(parts)?, true)?
+        put(mut out, s.scores)
+    }
+    for h in s.cache.layers {
+        put(mut out, h.state)
+        put(mut out, h.filter)
+        put(mut out, h.keys)
+        put(mut out, h.values)
+        put(mut out, h.index)
+    }
+    out
+}

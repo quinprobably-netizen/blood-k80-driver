@@ -1,0 +1,287 @@
+namespace qmodel
+
+// Where a run is and where its time went, for whoever watches it from outside. Off unless the command line names a file.
+//
+// A guard that runs out of patience kills the process, so there is no last word to wait for. Every change of phase writes a
+// whole record, with a number and a checksum, over the older of two. The newest whole one outlives whatever ended the run.
+// progress.py reads it, and README.md says what its fields mean.
+//
+// Records may not end a run or change what it does. A write that fails turns them off, and no sum or index here can trap.
+
+/// The file and the clocks. Only the thread that owns the card uses them.
+extern service Recorder {
+    fn open(path: std.ffi.CStr, bytes: u64) -> i32 = "qmodel_progress_open"
+    fn clock(mut now: [u64]) = "qmodel_progress_clock"
+    fn put(fd: i32, words: [u64], at: u64) -> i32 = "qmodel_progress_put"
+    fn stdin_ready(timeout_ms: i32) -> i32 = "qmodel_progress_stdin_ready"
+}
+
+/// What a run does at a time. In the order of PHASES in progress.py.
+@derive(Copy, Eq)
+enum Phase { Load, Compile, Open, Host, Check, Place, Read, Order, Upload, Project, Replay, Close, Write }
+
+priv fn Phase.number(p: Phase) -> u64 {
+    match p {
+        .Load => 0, .Compile => 1, .Open => 2, .Host => 3, .Check => 4, .Place => 5, .Read => 6, .Order => 7, .Upload => 8
+        .Project => 9, .Replay => 10, .Close => 11, .Write => 12
+    }
+}
+priv const PHASES: u64 = 13
+
+/// The work in flight. Layer, call, matrix, format and die count from 1 here, so that 0 is none.
+priv struct Spot {
+    phase: Phase
+    layer: u64 = 0
+    stage: u64 = 0
+    call: u64 = 0
+    calls: u64 = 0
+    matrix: u64 = 0
+    rows: u64 = 0
+    inputs: u64 = 0
+    format: u64 = 0
+    die: u64 = 0
+    done: u64 = 0
+    of: u64 = 0
+}
+
+/// Where in the network a matrix is used. The decoder sends each one in one stage of one layer.
+@derive(Copy)
+priv struct Use { layer: u64, stage: u64, routed: bool }
+
+@derive(Copy)
+priv struct Spent { visits: u64, wall: u64, cpu: u64, faults: u64 }
+
+@derive(Copy)
+priv struct LayerTime { projections: u64, host: u64, load: u64, project: u64, replay: u64 }
+
+struct Meter {
+    /// Negative if nobody asked for records, or if one could not be written.
+    priv fd: i32
+    priv number: u64
+    priv began: u64
+    /// The clocks when the running phase began.
+    priv since: [u64; 3]
+    /// When the last record was written.
+    priv written: u64
+    priv at: Spot
+    priv stopped: Option<Spot>
+    /// The exit status and 1.
+    priv exit: u64
+    priv layers: u64
+    priv planned: u64
+    priv stages: u64
+    priv sent: u64
+    priv pace: u64
+    priv work: Work
+    priv uses: Vec<Use>
+    priv spent: Vec<Spent>
+    priv rows: Vec<LayerTime>
+    priv words: Vec<u64>
+}
+
+/// Bytes between the two records. Each lies in a page of its own.
+priv const SLOT: u64 = 4096
+priv const MAGIC: u64 = 0x3150_6c65_646f_6d71 // "qmodelP1"
+/// Layers with a row of their own. Later ones share the last of these rows. The output head has the one behind them.
+priv const OWN_ROWS: u64 = 64
+/// Nanoseconds between two records of one phase.
+priv const PATIENCE: u64 = 10_000_000
+
+/// Never looks at a clock.
+fn Meter.off() -> Meter {
+    Meter {
+        fd: -1, number: 0, began: 0, since: [0, 0, 0], written: 0, at: Spot { phase: .Load }, stopped: .None, exit: 0, layers: 0, planned: 0
+        stages: 0, sent: 0, pace: 0, work: Work { projections: 0, placed: 0, evicted: 0, checked_rows: 0, sent: 0 }
+        uses: [], spent: [], rows: [], words: []
+    }
+}
+
+/// Starts a file that must be new or empty, and writes the first record. Nothing if that cannot be done.
+fn Meter.open(path: str) -> Option<Meter> needs { Recorder } {
+    let fd: i32 = provide { std.mem.Arena } {
+        Recorder.open(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .None }, 2 * SLOT)
+    }
+    if fd < 0 { return .None }
+    let m = Meter.off()
+    m.fd = fd
+    m.spent = Vec.filled(PHASES, Spent { visits: 0, wall: 0, cpu: 0, faults: 0 })
+    m.rows = Vec.filled(OWN_ROWS + 1, LayerTime { projections: 0, host: 0, load: 0, project: 0, replay: 0 })
+    Recorder.clock(mut m.since)
+    m.began = m.since[0]
+    m.write(m.began)
+    if m.fd < 0 { return .None }
+    .Some(m)
+}
+
+/// Tells where each matrix belongs, and that `tokens` will go through all layers and `heads` scores will be made.
+fn Meter.plan(mut m: Meter, p: decode.Plan, tensors: u64, tokens: u64, heads: u64) {
+    if m.fd < 0 { return }
+    m.layers = p.layers.len()
+    m.uses = Vec.filled(tensors, Use { layer: 0, stage: 0, routed: false })
+    let each: u64 = 0
+    for l in 0..p.layers.len() {
+        let first: Vec<u64> = match p.layers[l].mixing {
+            .Recurrent(r) => [r.query, r.key, r.value, r.gate]
+            .Attention(a) => [a.query, a.key, a.value]
+        }
+        for matrix in first { m.use(matrix, l, 1, false) }
+        m.use(match p.layers[l].mixing { .Recurrent(r) => r.out, .Attention(a) => a.out }, l, 3, false)
+        each += first.len() + 1
+        // Such a layer has zeros for the matrices behind the mixer.
+        if p.config.blocks[l].after is .Nothing { continue }
+        m.use(p.layers[l].after.first, l, 4, false)
+        m.use(p.layers[l].after.second, l, 5, false)
+        each += 2
+        if p.layers[l].experts is .Some(e) {
+            m.use(e.down, l, 1, false)
+            m.use(e.up, l, 4, false)
+            for pair in e.all {
+                m.use(pair.first, l, 2, true)
+                m.use(pair.second, l, 3, true)
+            }
+            each += 2 + 2 * p.config.chosen
+        }
+    }
+    m.use(p.head, p.layers.len(), 0, false)
+    m.planned = tokens * each + heads
+}
+
+priv fn Meter.use(mut m: Meter, matrix: u64, layer: u64, stage: u64, routed: bool) {
+    if matrix < m.uses.len() { m.uses[matrix] = Use { layer: layer + 1, stage, routed } }
+}
+
+/// A phase that belongs to no stage.
+fn Meter.enter(mut m: Meter, phase: Phase) needs { Recorder } { m.next(Spot { phase }) }
+
+/// The decoder works on the last answer.
+fn Meter.host(mut m: Meter) needs { Recorder } { m.next(Spot { phase: .Host, layer: m.at.layer, stage: m.at.stage }) }
+
+/// A stage arrives. Its first matrix tells where it belongs.
+fn Meter.stage(mut m: Meter, stage: decode.Stage) needs { Recorder } {
+    let use = Use { layer: 0, stage: 0, routed: false }
+    if !stage.calls.is_empty() && stage.calls[0].matrix < m.uses.len() { use = m.uses[stage.calls[0].matrix] }
+    m.next(Spot { phase: .Check, layer: use.layer, stage: use.stage, calls: stage.calls.len() })
+}
+
+/// The next call of the stage begins with its place on the card. Which experts a token goes to depends on the token, so for
+/// those neither the matrix nor its format is told.
+fn Meter.call(mut m: Meter, number: u64, id: u64, t: decode.Tensor) needs { Recorder } {
+    let call = Spot { phase: .Place, layer: m.at.layer, stage: m.at.stage, calls: m.at.calls, call: number + 1, rows: t.rows, inputs: t.inputs }
+    if id >= m.uses.len() || !m.uses[id].routed {
+        call.matrix = id + 1
+        if t.kind is .Packed(f) { call.format = f.code + 1 }
+    }
+    m.next(move call)
+}
+
+/// One half goes to a die. `step` counts the inputs whose weights have been read from the file.
+fn Meter.half(mut m: Meter, die: k80.Die) needs { Recorder } {
+    m.next(Spot { phase: .Read, die: if die == .Zero { 1 } else { 2 }, done: 0, of: m.at.inputs, ..m.at })
+}
+
+/// The next piece of work on the same half.
+fn Meter.load(mut m: Meter, phase: Phase) needs { Recorder } { m.next(Spot { phase, ..m.at }) }
+
+fn Meter.project(mut m: Meter) needs { Recorder } { m.next(Spot { phase: .Project, die: 0, done: 0, of: 0, ..m.at }) }
+
+/// `step` counts the rows that were equal.
+fn Meter.replay(mut m: Meter) needs { Recorder } { m.next(Spot { phase: .Replay, die: 0, done: 0, of: m.at.rows, ..m.at }) }
+
+/// How far the running phase has come. A record only if the last one is old, so a small matrix costs a look at the clock.
+fn Meter.step(mut m: Meter, done: u64) needs { Recorder } {
+    if m.fd < 0 { return }
+    m.at.done = done
+    let now: [u64; 1] = [0]
+    Recorder.clock(mut now)
+    if later(now[0], m.written) >= PATIENCE { m.write(now[0]) }
+}
+
+/// What the card has done, for the next record. The bytes wait for the end of the stage: from one record to the next they
+/// would tell the format of a single expert.
+fn Meter.count(mut m: Meter, work: Work, pace: u32) {
+    if m.fd < 0 { return }
+    if m.at.layer != 0 { m.rows[m.row()].projections += later(work.projections, m.work.projections) }
+    m.work = work
+    m.pace = pace.to_u64()
+}
+
+fn Meter.staged(mut m: Meter) {
+    if m.fd < 0 { return }
+    m.stages += 1
+    m.sent = m.work.sent
+}
+
+/// The work in flight has failed. The first failure counts, whatever is given back or withheld after it.
+fn Meter.stop(mut m: Meter) { if m.fd >= 0 && m.stopped is .None { m.stopped = .Some(m.at.clone()) } }
+
+/// The last record. The process is about to end with this status.
+fn Meter.end(mut m: Meter, status: u8) needs { Recorder } {
+    if status != 0 { m.stop() }
+    m.exit = status.to_u64() + 1
+    let last = m.at.clone()
+    m.next(move last)
+}
+
+/// Ends the running phase and begins the next. The time that the record takes belongs to the next.
+priv fn Meter.next(mut m: Meter, move to: Spot) needs { Recorder } {
+    if m.fd < 0 { return }
+    let now: [u64; 3] = [0, 0, 0]
+    Recorder.clock(mut now)
+    let wall = later(now[0], m.since[0])
+    let phase = m.at.phase.number()
+    m.spent[phase].visits += 1
+    m.spent[phase].wall += wall
+    m.spent[phase].cpu += later(now[1], m.since[1])
+    m.spent[phase].faults += later(now[2], m.since[2])
+    if m.at.layer != 0 {
+        let row = m.row()
+        match m.at.phase {
+            .Host => m.rows[row].host += wall
+            .Place | .Read | .Order | .Upload => m.rows[row].load += wall
+            .Project => m.rows[row].project += wall
+            .Replay => m.rows[row].replay += wall
+            _ => {}
+        }
+    }
+    m.since = now
+    m.at = to
+    m.write(now[0])
+}
+
+/// A clock that failed reads 0. That must not look like a negative time.
+priv fn later(now: u64, then: u64) -> u64 { if now > then { now - then } else { 0 } }
+
+/// The row of the layer in flight.
+priv fn Meter.row(m: Meter) -> u64 { if m.at.layer > m.layers { OWN_ROWS } else { std.num.min(m.at.layer, OWN_ROWS) - 1 } }
+
+/// In the order in which progress.py reads them: 417 words, or 3336 bytes of a slot.
+priv fn Meter.write(mut m: Meter, now: u64) needs { Recorder } {
+    m.number += 1
+    m.written = now
+    let out = std.mem.take(mut m.words)
+    out.clear()
+    for v in [MAGIC, m.number, m.began, now, m.since[0], m.exit, m.layers] { out.push(v) }
+    m.at.put(mut out)
+    if m.stopped is .Some(spot) { spot.put(mut out) } else { for _ in 0..12 { out.push(0) } }
+    for v in [m.stages, m.work.projections, m.planned, m.work.checked_rows, m.work.placed, m.work.evicted, m.sent, m.pace] { out.push(v) }
+    for s in m.spent { for v in [s.visits, s.wall, s.cpu, s.faults] { out.push(v) } }
+    for r in m.rows { for v in [r.projections, r.host, r.load, r.project, r.replay] { out.push(v) } }
+    out.push(checksum(out))
+    if Recorder.put(m.fd, out, m.number % 2 * SLOT) != 0 { m.fd = -1 }
+    m.words = out
+}
+
+priv fn Spot.put(s: Spot, mut out: Vec<u64>) {
+    for v in [s.phase.number() + 1, s.layer, s.stage, s.call, s.calls, s.matrix, s.rows, s.inputs, s.format, s.die, s.done, s.of] { out.push(v) }
+}
+
+/// Every step can be undone, so a changed word always shows.
+@overflow(wrap)
+priv fn checksum(words: [u64]) -> u64 {
+    let all: u64 = 0
+    for w in words {
+        let mixed = all ^ w
+        all = ((mixed << 27) | (mixed >> 37)) * 0x9e37_79b9_7f4a_7c15
+    }
+    all
+}

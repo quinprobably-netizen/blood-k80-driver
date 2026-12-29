@@ -1,0 +1,69 @@
+namespace decode
+
+priv fn near(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !(std.f32.abs(a[i] - b[i]) <= 0.000001 * std.f32.max(1.0, std.f32.abs(b[i]))) { return false } }
+    true
+}
+
+test "dot products with a rest" {
+    let a: Vec<f32> = [(i + 1).to_f32() for i in 0..11]
+    assert dot(a, a) == 506.0
+    let b: Vec<f32> = [(i + 1).to_f32() for i in 0..16]
+    let half = std.bytes.Bytes.new()
+    for v in b { half.push_u16_le((0.5 * v).to_f16().to_bits()) }
+    assert dot_half(half.view_of(), b) == 748.0
+}
+
+test "norms" {
+    let x: Vec<f32> = [3.0, 4.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+    let weight: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]
+    // Root mean squares of the two groups: 2.5 and 1. No device takes groups of 4, so none is asked.
+    provide { Projector.Dead } { rms(mut x, weight, 4, 0.0, 0, 1)? }
+    assert near(x, [1.2, 3.2, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0])
+    let y: Vec<f32> = [1.0, 3.0]
+    centered(mut y, [2.0, 3.0], [0.5, 0.25], 0.0)
+    assert near(y, [-1.5, 3.25])
+    let z: Vec<f32> = [3.0, 4.0]
+    unit_length(mut z)
+    assert near(z, [0.6, 0.8])
+}
+
+test "the activation is flat below 0 and bends towards the square of the clamp" {
+    let x: Vec<f32> = [-3.0, 0.0, 16.0, 1000.0]
+    activate(mut x, 16.0)
+    // 16 * tanh(1) is 12.185506, its square 148.486556.
+    assert near(x, [0.0, 0.0, 148.486556, 256.0])
+}
+
+test "softmax, also of large scores, and not of a NaN" {
+    let x: Vec<f32> = [1000.0, 1000.0 + std.f32.ln(3.0)]
+    assert softmax(mut x)
+    assert std.f32.abs(x[0] - 0.25) < 0.0001 && std.f32.abs(x[1] - 0.75) < 0.0001
+    let bad: Vec<f32> = [1.0, std.f32.NAN]
+    assert !softmax(mut bad)
+    let none: Vec<f32> = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    assert !softmax(mut none)
+}
+
+test "a NaN or an infinity is not finite" {
+    assert finite([]) && finite([1.0, -3.4e38])
+    for v in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] { assert !finite([0.0, v, 1.0]) }
+}
+
+test "the largest, equal ones from the lowest place" {
+    let x: Vec<f32> = [2.0, 7.0, 7.0, -1.0, 7.0]
+    assert ranked(x) == [1u64, 2, 4, 0, 3]
+    assert largest(x, 2) == [1u64, 2]
+    assert largest(x, 4) == [0u64, 1, 2, 4]
+}
+
+test "the bias chooses an expert and does not weigh it" {
+    // Shares 0.5, 0.75 and 0.8, a bias that lifts the first above the second.
+    let third: f32 = std.f32.ln(3.0)
+    let fourth: f32 = std.f32.ln(4.0)
+    let got = provide { Projector.Plain } { routes([0.0, third, fourth], [0.28, 0.0, 0.0], 2, 2.6, 0)? }
+    assert got.len() == 2
+    assert got[0].expert == 2 && got[1].expert == 0
+    assert near([got[0].weight, got[1].weight], [1.6, 1.0])
+}

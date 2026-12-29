@@ -1,0 +1,204 @@
+/// Native Blood unit and adversarial tests for `fitq37`.
+namespace fitq37
+
+test "exact sm_37 instruction encodings match CUDA 11.4 SASS observations" {
+    // Frozen layer2/sm37 reference words
+    assert encode(inst_d_bank(.MovBank, 1, 0x44))? == 0x64c03c00089c0006
+    assert encode(inst_d_sr(7, SR_TID_X))? == 0x86400000109c001e
+    assert encode(inst_d_imm(.MovImm, 8, 4))? == 0x74000000021fc022
+    assert encode(inst_da_bank(.AddBankCarry, 2, 7, 0x140))? == 0x60840000281c1c0a
+    assert encode(inst_da_bank(.AddBankHigh, 3, RZ, 0x144))? == 0x60804000289ffc0e
+    assert encode(inst_dac_bank(.ScaleAddBankCarry, 4, 7, 0x150, 2))? == 0x60c408002a1c1c12
+    assert encode(inst_dac_bank(.UMulHighBank, 5, 7, 0x154, 8))? == 0x921020002a9c1c16
+    assert encode(inst_da_imm(.LoadU8, 2, 2, 0))? == 0xc0800000001c0808
+    assert encode(inst_d_reg(.I2fU16, 0, 2))? == 0xe5c00000011c1802
+    assert encode(inst_da_bank(.FmulBank, 0, 0, 0x148))? == 0x63400000291c0002
+    assert encode(inst_da_imm(.Store32, 0, 6, 0))? == 0xe4800000001c1800
+
+    // Real FITQ 2.0 fitq_projection.sass observations
+    // IMUL32I R22, R20, 0xa4b0a0d3 (-0x5b4f5f2d)
+    assert encode(inst_da_imm(.MulImm, 22, 20, 0xa4b0a0d3))? == 0x2e525850699c505a
+    // PRMT R18, R9, 0x6543, R8
+    assert encode(inst_dac_imm(.Prmt, 18, 9, 0x6543, 8))? == 0xb6002032a19c2449
+    // PRMT R28, RZ, 0x7, R20
+    assert encode(inst_dac_imm(.Prmt, 28, RZ, 0x0007, 20))? == 0xb6005000039ffc71
+    // LOP32I.AND R23, R22, 0x0f0f0f0f
+    assert encode(inst_da_imm(.AndImm, 23, 22, 0x0f0f0f0f))? == 0x20078787879c585c
+    // SHR.U32 R84, R22, 0x4
+    assert encode(inst_da_imm(.UShrImm, 84, 22, 4))? == 0xc1400000021c5951
+    // FFMA R4, R24, R106, R4 (non-FTZ)
+    assert encode(inst_dac_reg(.Ffma, 4, 24, 106, 4))? == 0xcc001000351c6012
+    // FMUL R24, R6, 0x1p85f (top20 = 0x6a000)
+    assert encode(inst_da_imm(.FmulImm20, 24, 6, 0x6a000))? == 0xc3400350001c1861
+    // FMUL32I R45, R45, 0x3db504f3
+    assert encode(inst_da_imm(.FmulImm32, 45, 45, 0x3db504f3))? == 0x201eda82799cb4b6
+    // SHFL.IDX PT, R35, R11, R48, 0x1c1f
+    assert encode(inst_da_reg(.ShflIdxW4, 35, 11, 48))? == 0x78bb83e1181c2c8e
+    // SHFL.BFLY PT, R44, R19, 0x1, 0x1f
+    assert encode(inst_da_imm(.ShflBfly, 44, 19, 1))? == 0x78b803e7809c4cb2
+    // LD.E.128 R20, [R54+0x10]
+    assert encode(inst_da_imm(.Load128, 20, 54, 0x10))? == 0xc6800000081cd850
+    // ST.E.128 [R12], R48
+    assert encode(inst_da_imm(.Store128, 48, 12, 0))? == 0xe6800000001c30c0
+    // ISETP.GE.U32.AND P0, PT, R5, R9, PT
+    assert encode(inst_da_reg(.IsetpGeU32Reg, 0, 5, 9))? == 0xdb601c00049c141e
+    // ISETP.GT.U32.AND P1, PT, R12, R5, PT
+    assert encode(inst_da_reg(.IsetpGtU32Reg, 1, 12, 5))? == 0xdb401c00029c303e
+    // @P1 IADD32I R8.CC, R22, 0x4
+    let cc_add = inst_da_imm(.AddImmCarry, 8, 22, 4)
+    assert encode(Inst { guard: guard_true(1), ..cc_add })? == 0x4080000002045821
+    // EXIT and BRA self
+    assert encode(inst_none(.Exit, GUARD_PT))? == WORD_EXIT
+    assert encode(inst_bra(GUARD_PT, -8)?)? == WORD_BRA_SELF
+    assert encode(inst_none(.Nop, GUARD_PT))? == WORD_NOP
+}
+
+test "encode rejects misaligned registers, bad guards, bad offsets and wide immediates" {
+    assert (try encode(inst_none(.Nop, 15))) is .Err(.InvalidGuard(15))
+    assert (try encode(inst_none(.Nop, 16))) is .Err(.InvalidGuard(16))
+    // 64-bit address pair must be even and not RZ
+    assert (try encode(inst_da_imm(.Load32, 0, 3, 0))) is .Err(.UnalignedRegister { reg: 3, align: 2 })
+    assert (try encode(inst_da_imm(.Load32, 0, RZ, 0))) is .Err(.UnalignedRegister { reg: 255, align: 2 })
+    // 128-bit load/store data reg must be 4-aligned
+    assert (try encode(inst_da_imm(.Load128, 2, 4, 0))) is .Err(.UnalignedRegister { reg: 2, align: 4 })
+    assert (try encode(inst_da_imm(.Store128, 6, 4, 0))) is .Err(.UnalignedRegister { reg: 6, align: 4 })
+    // Unaligned memory offsets refused
+    assert (try encode(inst_da_imm(.Load32, 0, 4, 2))) is .Err(.ImmediateOutOfRange(2))
+    assert (try encode(inst_da_imm(.Load128, 4, 4, 8))) is .Err(.ImmediateOutOfRange(8))
+    // Bad bank0 offset
+    assert (try encode(inst_d_bank(.MovBank, 0, 0x142))) is .Err(.BankOffsetInvalid(0x142))
+    assert (try encode(inst_d_bank(.MovBank, 0, 0x10000))) is .Err(.BankOffsetInvalid(0x10000))
+    // Bad shift / immediate widths
+    assert (try encode(inst_da_imm(.ShlImm, 0, 1, 32))) is .Err(.ImmediateOutOfRange(32))
+    assert (try encode(inst_da_imm(.ShflBfly, 0, 1, 32))) is .Err(.ImmediateOutOfRange(32))
+    assert (try encode(inst_dac_imm(.Prmt, 0, 1, 0x10000, 2))) is .Err(.ImmediateOutOfRange(0x10000))
+    assert (try encode(inst_da_imm(.FmulImm20, 0, 1, 0x100000))) is .Err(.ImmediateOutOfRange(0x100000))
+    // Bad ISETP destination predicate
+    assert (try encode(inst_da_reg(.IsetpEqReg, 7, 1, 2))) is .Err(.InvalidOperand(_))
+    // Bad branch displacement
+    assert (try inst_bra(GUARD_PT, 4)) is .Err(.BranchOutOfRange(4))
+    assert (try inst_bra(GUARD_PT, 0x800000)) is .Err(.BranchOutOfRange(0x800000))
+    assert (try inst_bra(GUARD_PT, -0x800008)) is .Err(.BranchOutOfRange(-0x800008))
+}
+
+test "all six kernels compile, round-trip decode, pass validation, and link valid ELF cubins" {
+    for kind in ALL_KERNELS {
+        let asm = compile_code(kind)?
+        assert asm.words.len() % 8 == 0
+        assert asm.abi.regcount % 8 == 0
+        // Every non-control word must decode and re-encode identically
+        for k in 0..asm.words.len() {
+            if k % 8 == 0 {
+                let cw = asm.words[k]
+                assert (cw >> 58) == 2
+                assert (cw & 3) == 0
+            } else {
+                let dec = decode(asm.words[k])?
+                assert encode(dec)? == asm.words[k]
+            }
+        }
+        // Listing must start with qlinic-compatible header and control-word line 0x0
+        let listing = format_listing(asm)?
+        assert listing.starts_with("# ${asm.abi.symbol}, ${asm.abi.regcount} registers\n# shared 0 bytes\n0x0 ")
+        assert listing.contains(" waits ")
+        // Cubin must start with CUDA ELF64 header
+        let cubin = link_cubin(asm)
+        assert cubin.len() > 512
+        assert cubin.view_of()[0] == 0x7f && cubin.view_of()[1] == 'E' && cubin.view_of()[2] == 'L' && cubin.view_of()[3] == 'F'
+    }
+}
+
+test "validator rejects tampered control words, out-of-range registers, bad BRA targets and corrupted tails" {
+    let asm = compile_code(.Fq2Partial)?
+    // 1. Corrupt control word top bits
+    let bad_cw = asm.words.clone()
+    bad_cw[0] = bad_cw[0] ^ (1 << 58)
+    assert (try validate_words(bad_cw.view_of(), asm.abi, asm.exit_offset)) is .Err(.ValidationFailed(_))
+
+    // 2. Inject dual-issue 0x04 hint
+    let bad_pair = asm.words.clone()
+    let hints = unpack_control_word(bad_pair[0])
+    hints[0] = 0x04
+    bad_pair[0] = pack_control_word(hints)
+    assert (try validate_words(bad_pair.view_of(), asm.abi, asm.exit_offset)) is .Err(.ValidationFailed(_))
+
+    // 3. Corrupt instruction to reference R32 (>= regcount 32)
+    let bad_reg = asm.words.clone()
+    bad_reg[1] = encode(inst_d_bank(.MovBank, 32, 0x44))?
+    assert (try validate_words(bad_reg.view_of(), asm.abi, asm.exit_offset)) is .Err(.RegisterOutOfRange { reg: 32, limit: 32 })
+
+    // 4. Corrupt bank offset outside ABI param window
+    let bad_bank = asm.words.clone()
+    bad_bank[1] = encode(inst_d_bank(.MovBank, 1, 0x180))?
+    assert (try validate_words(bad_bank.view_of(), asm.abi, asm.exit_offset)) is .Err(.BankOffsetInvalid(0x180))
+
+    // 5. Corrupt trailing BRA-self into NOP
+    let bad_tail = asm.words.clone()
+    bad_tail[(asm.exit_offset / 8).to_u64() + 1] = WORD_NOP
+    assert (try validate_words(bad_tail.view_of(), asm.abi, asm.exit_offset)) is .Err(.ValidationFailed(_))
+
+    // 6. Corrupt BRA target to land on +8 (forbidden slot-0 target)
+    let bad_bra = asm.words.clone()
+    bad_bra[1] = encode(inst_bra(GUARD_PT, -8)?)? // pc=0x08 -> target=0x08 (0x08 % 64 == 8!)
+    assert (try validate_words(bad_bra.view_of(), asm.abi, asm.exit_offset)) is .Err(.ValidationFailed(_))
+}
+
+test "CPU oracle verifies packed2_affine, packed2_dot4, and FITQ 2.0 fq2/fq4 level decode and fine sensitivity" {
+    // Packed 2-bit extraction: byte 0xe4 = 0b11_10_01_00 -> codes [0, 1, 2, 3]
+    let p2 = oracle_packed2_affine([0xe4u8], 0.5, 1.5, 1.0)?
+    assert p2.len() == 4
+    assert p2[0] == 0.25 && p2[1] == 0.75 && p2[2] == 1.25 && p2[3] == 1.75
+
+    // Packed 2-bit dot4: codes [0,1,2,3] - 1.5 = [-1.5, -0.5, 0.5, 1.5] dot [2, 4, 6, 8] = 10.0 * 0.5 = 5.0
+    let d4 = oracle_packed2_dot4([0xe4u8], [2.0, 4.0, 6.0, 8.0], 0.5, 1.5)?
+    assert d4.len() == 1 && d4[0] == 5.0
+
+    // Non-finite scalar refused
+    assert (try oracle_packed2_affine([0u8], f32.from_bits(0x7fc00000), 0.0, 0.0)) is .Err(.ValidationFailed(_))
+
+    // FITQ 2.0 level range bounds: fq2 in 0..=45, fq4 in 0..=57; zero tile produces 0 levels
+    let zeros32: [u32; 32] = [0; 32]
+    let z2 = fitq_decode_group(zeros32[0..16], 0, false)
+    let z4 = fitq_decode_group(zeros32[0..32], 0, true)
+    for i in 0u64..64 {
+        assert z2[i] == 0 && z4[i] == 0
+    }
+
+    // Flipping a single 2-bit fine refinement in fq4 (f[r=1], step t=4*1+2=6 -> bits [5:4] of byte 2)
+    // must raise ONLY row 1, col 4*2+2=10 by +4 * fine (fine=3 -> +12)!
+    let tile_a: Vec<u32> = [0x12345678u32 ^ (i * 0x9e3779b1).to_u32() for i in 0u64..32]
+    let tile_b = tile_a.clone()
+    // Group g=2, fine word f[1] sits at tile[16 + 2*4 + 1] = tile[25]; step q=2 is bits [5:4] of byte 2 (shift 16+4=20)
+    let clear_mask: u32 = (0x3u32 << 20) ^ 0xffffffff
+    tile_a[25] = tile_a[25] & clear_mask
+    tile_b[25] = tile_a[25] | (3u32 << 20)
+    let dec_a = fitq_decode_group(tile_a.view_of(), 2, true)
+    let dec_b = fitq_decode_group(tile_b.view_of(), 2, true)
+    for idx in 0u64..64 {
+        assert dec_a[idx] <= 57 && dec_b[idx] <= 57
+        if idx == 1 * 16 + 2 * 4 + 2 {
+            assert dec_b[idx] == dec_a[idx] + 12
+        } else {
+            assert dec_b[idx] == dec_a[idx]
+        }
+    }
+
+    // Zero k_tiles returns exact zeros for both partial and affine modes
+    let empty_u32: Vec<u32> = []
+    let empty_f32: Vec<f32> = []
+    let scales128: Vec<f32> = [1.0 for _ in 0..128]
+    let r_part = oracle_fitq(false, false, empty_u32.view_of(), empty_f32.view_of(), empty_f32.view_of(), empty_f32.view_of(), 128, 0)?
+    let r_aff = oracle_fitq(true, true, empty_u32.view_of(), empty_f32.view_of(), empty_f32.view_of(), scales128.view_of(), 128, 0)?
+    assert r_part.len() == 128 && r_aff.len() == 128
+    for i in 0u64..128 {
+        assert r_part[i] == 0.0 && r_aff[i] == 0.0
+    }
+}
+
+test "affine rounds just once at an FP32 midpoint" {
+    // The product alone is exactly halfway. A tiny negative bias changes
+    // the correct FP32 rounding while leaving a binary64 sum unchanged.
+    let q: [u8; 1] = [2]
+    let got = oracle_packed2_affine(q, f32.from_bits(0x3f800001), 0.5, -f32.from_bits(0x1c800000))?
+    assert got[0].to_bits() == 0x3fc00001
+}

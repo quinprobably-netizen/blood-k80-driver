@@ -1,0 +1,157 @@
+namespace execute
+
+// A run without the input transform. The caller has left in the scratch what the input kernel would have. The card gets three EXECs:
+// projection, health and health.
+
+priv fn turned(k: Case) -> Case { Case { turned: true, ..k.clone() } }
+
+/// For one token and for two.
+priv fn turned_cases() -> Vec<Case> { [turned(small()), turned(twice(small()))] }
+
+/// What is in the buffer of each slot, nothing for an absent mask.
+priv fn contents(at: view std.sync.Mutex<Card>, slots: [buffers.Mapping]) -> Vec<Vec<u8>> {
+    at.with { mut c => [if absent(m) { [] } else { c.objects[(m.buffer.window >> 32) - 1].bytes.clone() } for m in slots] }
+}
+
+test "the projection alone gives the same y" {
+    let blank = new_card()?
+    for k in every() {
+        let o = attempt(blank, turned(k), .None, 0, .None)?
+        assert o.got is .Ok(y) && y == expected(k)?
+        assert o.execs == 3
+        // y, code, bank, descriptor, commands and fence of the projection.
+        let stores: u64 = 0
+        for name in o.calls {
+            assert name is "store" | "load" | "drm_nouveau_exec" | "drm_nouveau_gem_cpu_prep"
+            if name == "store" { stores += 1 }
+        }
+        assert stores == 6 && o.calls[o.calls.len() - 1] == "drm_nouveau_gem_cpu_prep"
+    }
+}
+
+test "what only the input transform needs is left alone, and so is the scratch" {
+    let blank = new_card()?
+    for k in turned_cases() {
+        let m = std.sync.Mutex.new(blank.clone())
+        defer drop_card(move m)
+        provide { Bench(m) } {
+            let d = queue.Nouveau.open()?
+            d.start()?
+            let slots = allocate(d, k)?
+            fill(d, slots, k)?
+            let before = contents(m, slots)
+            assert alone(d, k, slots, 7, PATIENCE)? == expected(k)?
+            let after = contents(m, slots)
+            // y, then code, bank, descriptor, commands and fence of the projection.
+            let changed: Vec<u64> = [6, 11, 12, 13, 16, 18]
+            for i in 0..SLOTS { assert (before[i] != after[i]) == changed.contains(i) }
+            // Of its two numbers the second is in the fence.
+            assert fence(d, slots, 18)? == 8
+        }
+    }
+}
+
+test "runs with and without the input transform in turns on the same mappings" {
+    let m = std.sync.Mutex.new(new_card()?)
+    defer drop_card(move m)
+    provide { Bench(m) } {
+        let d = queue.Nouveau.open()?
+        d.start()?
+        let slots = allocate(d, twice(small()))?
+        let cache = Cache.new()
+        for x in 0u64..12 {
+            // One and two tokens, and all four after each other.
+            let now = Case { x, vectors: 1 + x % 2, turned: x % 3 != 0, ..small() }
+            fill(d, slots, Case { vectors: 2, ..now.clone() })?
+            assert go(mut cache, d, now, slots, (1 + 2 * x).to_u32(), PATIENCE)? == expected(now)?
+        }
+        assert cache.codes.count() == 4
+    }
+}
+
+test "without the input transform the first trouble is the last call too" {
+    let blank = new_card()?
+    for k in turned_cases() {
+        let whole = attempt(blank, k, .None, 0, .None)?
+        let want = expected(k)?
+        assert whole.got is .Ok(y) && y == want
+        let lost: u64 = 0
+        for i in 0..whole.calls.len() {
+            for how in [How.Refuse(5), .Refuse(19), .Vanish, .Refuse(16)] {
+                let o = attempt(blank, k, .None, 0, .Some((i, how)))?
+                if how is .Refuse(16) && whole.calls[i] == "drm_nouveau_gem_cpu_prep" {
+                    assert o.got is .Ok(y) && y == want
+                    continue
+                }
+                assert o.calls.len() == i + 1
+                let trouble: queue.Trouble = match how { .Refuse(errno) => .Refused(errno), _ => .Silent }
+                assert why(o) is .Some(.At(_, t)) && t == trouble
+                    || how is .Refuse(19) && whole.calls[i] == "drm_nouveau_exec" && why(o) is .Some(.Faulted(_))
+            }
+            if whole.calls[i] != "store" { continue }
+            let o = attempt(blank, k, .None, 0, .Some((i, .Hollow)))?
+            assert why(o) is .Some(.NotWritten(_)) && o.execs == 0
+            lost += 1
+        }
+        assert lost == 6
+    }
+}
+
+test "a projection alone that went wrong" {
+    let blank = new_card()?
+    for k in turned_cases() { for (ill, sick, want) in [
+        (Ill.Trap, 0u64, Error.Unwritten(.Project, 64)), (.Skips(0), 0, .Unwritten(.Project, 0)), (.Word(127, queue.UNWRITTEN), 0, .Unwritten(.Project, 127))
+        (.Word(5, 0xffc00000), 0, .NotFinite(.Project, 5)), (.Lost, 0, .GivenUp(.Project)), (.Stuck, 0, .Late(.Project)), (.Hangs, 0, .Late(.Project))
+        (.Stuck, 1, .Late(.Project)), (.Stuck, 2, .Late(.Project))
+        // The number that the input transform would have had.
+        (.Foreign(7), 0, .Foreign(.Project, 7)), (.Dies, 0, .Faulted(.Project)), (.Dies, 1, .Faulted(.Project))
+    ] {
+        let o = attempt(blank, k, ill, sick, .None)?
+        assert why(o) == .Some(want)
+        assert o.execs == sick + 1
+    } }
+    // The second y, and the first word behind either.
+    let two = turned(twice(small()))
+    for (k, ill, want) in [
+        (two.clone(), Ill.Skips(1), Error.Unwritten(.Project, 128)), (two.clone(), .Word(255, 0x7f800000), .NotFinite(.Project, 255))
+        (two.clone(), .Word(256, 0), .Overrun(.Project, 256)), (turned(small()), .Word(128, 0), .Overrun(.Project, 128))
+    ] { assert why(attempt(blank, k, ill, 0, .None)?) == .Some(want) }
+}
+
+test "a projection alone keeps to the order of its pieces and to its numbers" {
+    let m = std.sync.Mutex.new(new_card()?)
+    defer drop_card(move m)
+    provide { Bench(m) } {
+        let d = queue.Nouveau.open()?
+        d.start()?
+        let k = turned(small())
+        let slots = allocate(d, twice(small()))?
+        fill(d, slots, turned(twice(small())))?
+        let cache = Cache.new()
+        let at = count(m)
+        // One vector or two, and what `stage` refuses.
+        for vectors in [0u64, 3, std.u64.MAX] {
+            assert (try stage_turned(mut cache, d, k.format, k.rows, k.inputs, vectors, slots, 1, PATIENCE)) is .Err(Error.Request)
+        }
+        assert (try stage_turned(mut cache, d, k.format, k.rows, k.inputs, 1, slots, 1, 0)) is .Err(Error.Request)
+        assert (try stage_turned(mut cache, d, k.format, k.rows, k.inputs, 1, slots, 0, PATIENCE)) is .Err(Error.Request)
+        assert (try stage_turned(mut cache, d, k.format, k.rows, 64, 1, slots, 1, PATIENCE)) is .Err(Error.Planner(_))
+        assert (try stage_turned(mut cache, d, "fq3", k.rows, k.inputs, 1, slots, 1, PATIENCE)) is .Err(Error.Request)
+        assert count(m) == at
+
+        // Its number is there before it has begun.
+        let early = ready(mut cache, d, k, slots, 1, PATIENCE)?
+        assert (try early.poll()) is .Err(Error.Request)
+        d.write(slots[18].buffer, 0, little([2]))?
+        for _ in 0..2 { assert (try early.begin()) is .Err(Error.NotWritten(18)) }
+        assert (try early.finish()) is .Err(Error.NotWritten(18))
+        m.with { mut c => assert c.execs == 0 }
+
+        let f = ready(mut cache, d, k, slots, 3, PATIENCE)?
+        f.begin()?
+        assert works(m) && (try f.begin()) is .Err(Error.Request)
+        fly(mut f)?
+        assert f.poll()? is .Done && f.finish()? == expected(k)?
+        m.with { mut c => assert c.execs == 3 }
+    }
+}

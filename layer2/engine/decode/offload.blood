@@ -1,0 +1,156 @@
+namespace decode
+
+// The math between two stages that a device can take over: five operations on words, most of them FP32 bits. `math_ref`
+// defines each of them. A size that is not in this contract, a size that the provider refuses and numbers that are not
+// finite stay on this host, with the code of the reference. So nobody can tell from the bits who did the work.
+
+priv const NO_FACTOR: u32 = 0
+
+priv fn bits(x: [f32]) -> Vec<u32> { [v.to_bits() for v in x] }
+
+priv fn reals(x: [u32]) -> Vec<f32> { [std.f32.from_bits(v) for v in x] }
+
+/// `finite` for bits. A sum of integers, as this also looks through whole caches.
+priv fn finite_bits(x: [u32]) -> bool {
+    let bad: u32 = 0
+    for v in x { bad |= (v & 0x7fffffff) + 0x00800000 }
+    bad < 0x80000000
+}
+
+/// What a device may be asked for. `a` has `rows` times `width` words.
+/// Dot, Mix, Scale and Gather want a width that 32 divides, Scale one row, Rank the width 1. All numbers are finite.
+pub fn math_fits(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> bool {
+    if rows == 0 || width == 0 || a.len() % width != 0 || a.len() / width != rows { return false }
+    let wide = width % 32 == 0
+    match op {
+        .Dot => wide && b.len() == width && finite_bits(a) && finite_bits(b),
+        .Mix => wide && b.len() == rows && finite_bits(a) && finite_bits(b),
+        .Scale => wide && rows == 1 && b.len() == width && finite_bits(a) && finite_bits(b) && finite_bits([k]),
+        .Rank => width == 1 && b.len() == rows && finite_bits(a) && finite_bits(b),
+        .Gather => wide && !b.is_empty() && std.slice.all(b, { i => i < rows }),
+    }
+}
+
+/// The CPU reference of the math, bit for bit what a device has to give, or `Refused` for what `math_fits` rules out.
+///
+/// - Dot, `rows` words: each row of `a` times the one vector `b`, in the eight running sums of `dot`.
+/// - Mix, `width` words: from +0, one row after the other, sum = fma(b[row], a[row][i], sum).
+/// - Scale, `width` words: a[i] * (b[i] * k), rounded twice.
+/// - Rank, `rows` words: the place of each row by a + b, 0 for the largest. Of equal sums the lower row comes first.
+/// - Gather, `b.len()` times `width` words: the rows of `a` that `b` names, in that order.
+///
+/// Only Scale reads `k`.
+pub fn math_ref(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { Fault } {
+    if !math_fits(op, rows, width, a, b, k) { fail .Refused }
+    on_host(op, rows, width, a, b, k)
+}
+
+/// The same for any width and any numbers. The lengths have to be right.
+priv fn on_host(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> {
+    match op {
+        .Dot => {
+            let x = reals(a)
+            let y = reals(b)
+            [dot(x.view_of()[(r * width)..((r + 1) * width)], y).to_bits() for r in 0..rows]
+        },
+        .Mix => {
+            let x = reals(a)
+            let sum: Vec<f32> = Vec.filled(width, 0.0)
+            for r in 0..rows { add_scaled(mut sum, std.f32.from_bits(b[r]), x.view_of()[(r * width)..((r + 1) * width)]) }
+            bits(sum)
+        },
+        .Scale => {
+            let factor = std.f32.from_bits(k)
+            [(std.f32.from_bits(a[i]) * (std.f32.from_bits(b[i]) * factor)).to_bits() for i in 0..width]
+        },
+        .Rank => {
+            let sum: Vec<f32> = [std.f32.from_bits(a[i]) + std.f32.from_bits(b[i]) for i in 0..rows]
+            let order = ranked(sum)
+            let place: Vec<u32> = Vec.filled(rows, 0)
+            for i in 0..rows { place[order[i]] = i.to_u32() }
+            place
+        },
+        .Gather => {
+            let out: Vec<u32> = Vec.with_capacity(b.len() * width)
+            for i in b { for v in a[(i.to_u64() * width)..((i.to_u64() + 1) * width)] { out.push(v) } }
+            out
+        },
+    }
+}
+
+/// Each number from 0 up to the length once.
+priv fn is_order(place: [u32]) -> bool {
+    let seen: Vec<bool> = Vec.filled(place.len(), false)
+    for p in place {
+        if p >= place.len() || seen[p.to_u64()] { return false }
+        seen[p.to_u64()] = true
+    }
+    true
+}
+
+/// One operation for the inputs of a stage.
+priv fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32, layer: u64, stage: u64) -> Vec<u32> needs { Projector } fails { Error } {
+    offloaded(.None, op, rows, width, a, b, k, layer, stage)?
+}
+
+/// The same over the first rows of a table, for the third stage of an attention layer.
+priv fn recalled(part: Part, op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], layer: u64) -> Vec<u32> needs { Projector } fails { Error } {
+    offloaded(.Some(part), op, rows, width, a, b, NO_FACTOR, layer, 3)?
+}
+
+/// Believes nothing of the answer that shows without doing the work again.
+/// A device answers only for numbers that are finite, so one that is not has to be what this host gets as well.
+priv fn offloaded(from: Option<Part>, op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32, layer: u64, stage: u64)
+    -> Vec<u32> needs { Projector } fails { Error } {
+    if !math_fits(op, rows, width, a, b, k) { return on_host(op, rows, width, a, b, k) }
+    let out = answer(from, op, rows, width, a, b, k, layer) catch {
+        // Nothing has run, and there is one right answer. Who gives it doesn't matter.
+        Fault.Refused => return on_host(op, rows, width, a, b, k),
+        Fault.Lost => fail .Projection { layer, stage, fault: .Lost },
+    }
+    let words = match op { .Dot | .Rank => rows, .Mix | .Scale => width, .Gather => b.len() * width }
+    if out.len() != words { fail .Answer { layer, stage } }
+    let right = if op is .Rank { is_order(out) } else { finite_bits(out) || std.slice.eq(out, on_host(op, rows, width, a, b, k)) }
+    if !right { fail .Answer { layer, stage } }
+    out
+}
+
+priv fn answer(from: Option<Part>, op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32, layer: u64) -> Vec<u32> needs { Projector } fails { Fault } {
+    if from is .Some(part) { return Projector.recall(Table { layer, part }, op, rows, width, a, b)? }
+    Projector.math(op, rows, width, a, b, k)?
+}
+
+/// Each run of `group` values over its root mean square, times the weights.
+priv fn rms(mut x: [f32], weight: [f32], group: u64, eps: f32, layer: u64, stage: u64) needs { Projector } fails { Error }
+    requires x.len() == weight.len() && group > 0 && x.len() % group == 0 {
+    for g in 0..(x.len() / group) {
+        let from = g * group
+        let part = bits(x[from..(from + group)])
+        let square = std.f32.from_bits(math(.Dot, 1, group, part, part, NO_FACTOR, layer, stage)?[0])
+        let k = 1.0 / std.f32.sqrt(square / group.to_f32() + eps)
+        let y = math(.Scale, 1, group, part, bits(weight[from..(from + group)]), k.to_bits(), layer, stage)?
+        for i in 0..group { x[from + i] = std.f32.from_bits(y[i]) }
+    }
+}
+
+@derive(Copy)
+priv struct Route { weight: f32, expert: u64 }
+
+/// The experts of a token, the best first. The bias counts for the choice and not for the weight.
+priv fn routes(scores: [f32], bias: [f32], chosen: u64, scale: f64, layer: u64) -> Vec<Route> needs { Projector } fails { Error }
+    requires scores.len() == bias.len() && chosen <= scores.len() {
+    routes_by(.Native, scores, bias, chosen, scale, layer)?
+}
+
+/// `routes` with the sigmoid of either arithmetic.
+priv fn routes_by(how: Arithmetic, scores: [f32], bias: [f32], chosen: u64, scale: f64, layer: u64) -> Vec<Route> needs { Projector } fails { Error }
+    requires scores.len() == bias.len() && chosen <= scores.len() {
+    let share = [sigmoid_by(how, v) for v in scores]
+    let place = math(.Rank, share.len(), 1, bits(share), bits(bias), NO_FACTOR, layer, 2)?
+    let order: Vec<u64> = Vec.filled(chosen, 0)
+    for i in 0..place.len() { if place[i] < chosen { order[place[i].to_u64()] = i } }
+    let sum: f64 = 0.0
+    for i in order { sum += share[i].to_f64() }
+    let factor = scale / std.f64.max(1.0 / 16384.0, sum)
+    [Route { weight: (share[i].to_f64() * factor).to_f32(), expert: i } for i in order]
+}

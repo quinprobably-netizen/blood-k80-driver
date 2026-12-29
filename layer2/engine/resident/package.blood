@@ -1,0 +1,4 @@
+Package {
+    name: "resident"
+    deps: [Dep { name: "buffers", caps: [] }, Dep { name: "queue", caps: [] }, Dep { name: "submission", caps: [] }]
+}

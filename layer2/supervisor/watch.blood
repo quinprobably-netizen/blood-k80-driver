@@ -1,0 +1,202 @@
+/// One look after the other, and a lease for as long as each is complete and finds nothing wrong.
+///
+/// A look asks in a fixed order: the kernel's log, the PCIe errors, the taint mask, then for each die its identity, temperature, power,
+/// cap and memory. The lease carries the time when that began, so nothing behind it is older than it says.
+namespace supervisor
+
+const PERIOD_NS: u64 = 100_000_000
+/// Longest time to read the log up to now, enough for 200,000 records. The guard waits 10 s for the first line.
+const LOG_NS: u64 = 5_000_000_000
+/// Two clocks are read one after the other, and so much can come between. They may miss a sleep that the log has.
+const SLEEP_NS: i64 = 10_000_000
+/// NVIDIA 10de, GK210 102d, as the first four bytes of a die's configuration space. One that has fallen off the bus reads as ones.
+const IDENTITY: [u8; 4] = b"\xde\x10\x2d\x10"
+
+/// What a look found out about a die.
+@derive(Eq, Show, std.Json)
+pub struct DieLook {
+    pub temp_millicelsius: u32
+    pub power_microwatts: u64
+    pub power_cap_microwatts: u64
+    pub memory: hwmon.EccCounts
+    pub retired_excluded: u64
+}
+
+pub struct Watch {
+    files: Files
+    board: Board
+    log: KernelLog
+    guard: hwmon.Guard
+    stale_ns: u64
+    synthetic: bool
+    /// Until the first look is complete, a source that can't be read is one that was never there.
+    opening: bool
+    began_ns: u64
+    pace: u32
+    taint: u64
+    slept_ns: i64
+}
+
+/// Opens the board and reads the kernel's log up to now.
+pub fn Watch.open(die0: str, die1: str, policy: Policy, synthetic: bool) -> Watch needs { Shim } fails { Stop } {
+    let board = find_board(die0, die1, policy)?
+    let w = Watch {
+        files: Files.new(Shim.now() + LOG_NS)
+        log: KernelLog.new(board.devices, policy.known_log)
+        board
+        guard: hwmon.Guard.new(policy.guard.clone(), true)
+        stale_ns: policy.guard.stale_ms * 1_000_000
+        synthetic
+        opening: true
+        began_ns: 0
+        pace: 0
+        taint: 0
+        slept_ns: Shim.slept()
+    }
+    read_past(mut w) catch {
+        Refused { why } => fail Stop.Lacking { what: [why] }
+        _ => ?
+    }
+    w
+}
+
+/// The log up to now, and what the kernel has seen since it started.
+priv fn read_past(mut w: Watch) needs { Shim } fails { Stop, Refused } {
+    read_log(mut w.files, mut w.log, true)?
+    w.taint = number(mut w.files, "the taint mask", w.board.taint)?
+    if worst_taint(w.taint) is .Some(name) { fail Stop.Breach { why: "the kernel's taint mask is ${w.taint}: it has seen $name since it started" } }
+}
+
+/// One look. It is judged as well, and then `pace` says how much work it allows.
+pub fn Watch.look(mut w: Watch) -> (DieLook, DieLook) needs { Shim } fails { Stop } {
+    let seen = w.look_once() catch {
+        Refused { why } => fail if w.opening { Stop.Lacking { what: [why] } } else { Stop.Breach { why } }
+        _ => ?
+    }
+    w.opening = false
+    seen
+}
+
+priv fn Watch.look_once(mut w: Watch) -> (DieLook, DieLook) needs { Shim } fails { Stop, Refused } {
+    let began = Shim.now()
+    // The last lease ends when what is behind it gets too old, so by then this look has to be over.
+    w.files.until_ns = (if w.opening { began } else { w.began_ns }) + w.stale_ns
+    w.began_ns = began
+    look_at_machine(mut w)?
+    let (die0, at0) = look_at_die(mut w.files, w.board.die0, w.synthetic)?
+    let (die1, at1) = look_at_die(mut w.files, w.board.die1, w.synthetic)?
+    let ended = Shim.now()
+
+    w.guard.ecc_record(hwmon.EccRecord { at_ns: std.num.min(at0, at1), die0: die0.memory.clone(), die1: die1.memory.clone() })
+    let report = hwmon.BoardReport.of(reading(w.board.die0, die0), reading(w.board.die1, die1))
+    w.pace = w.guard.sample(hwmon.Stamp { began_ns: began, ended_ns: ended }, .Ok(report))
+    if w.guard.first_fault() is .Some(t) { fail Stop.Breach { why: t.detail } }
+    (die0, die1)
+}
+
+/// The log, the PCIe errors, the taint mask and the machine's sleep.
+priv fn look_at_machine(mut w: Watch) needs { Shim } fails { Stop, Refused } {
+    read_log(mut w.files, mut w.log, false)?
+    for c in w.board.counters {
+        let text = w.files.text(c.name, c.slot)?
+        let error = first_error(text, c.errors) catch { Odd { what } => fail Refused { why: "${c.name}: $what" } }
+        if error is .Some(line) { fail Stop.Breach { why: "${c.name}: $line" } }
+    }
+    for (name, slot) in w.board.totals {
+        let count = number(mut w.files, name, slot)?
+        if count != 0 { fail Stop.Breach { why: "$name: $count" } }
+    }
+    // The kernel counts an error that it hears about and takes it out of the device. Any other is still there.
+    for r in w.board.registers {
+        let now = w.files.bytes(r.name, r.config, r.at, ERRORS_BYTES)?
+        let error = parse_errors(now) catch { Odd { what } => fail Refused { why: "${r.name}: $what" } }
+        if error is .Some(what) { fail Stop.Breach { why: "${r.name}: $what" } }
+    }
+    let taint = number(mut w.files, "the taint mask", w.board.taint)?
+    if taint != w.taint { fail Stop.Breach { why: "the kernel's taint mask went from ${w.taint} to $taint" } }
+    let slept = Shim.slept() - w.slept_ns
+    if slept > SLEEP_NS || slept < 0 - SLEEP_NS { fail Stop.Breach { why: "the machine slept for ${slept / 1_000_000} ms" } }
+}
+
+priv fn read_log(mut f: Files, mut log: KernelLog, opening: bool) needs { Shim } fails { Stop, Refused } {
+    while f.record()? is .Some(raw) {
+        let wrong = log.take(raw, opening) catch { Odd { what } => fail Refused { why: "$KERNEL_LOG: $what" } }
+        if wrong is .Some(text) { fail Stop.Breach { why: "$KERNEL_LOG: $text" } }
+    }
+}
+
+priv fn number(mut f: Files, name: str, slot: u32) -> u64 needs { Shim } fails { Stop, Refused } {
+    let text = f.text(name, slot)?
+    one_number(text) catch { Odd { what } => fail Refused { why: "$name: $what" } }
+}
+
+priv fn look_at_die(mut f: Files, d: Die, synthetic: bool) -> (DieLook, u64) needs { Shim } fails { Stop, Refused } {
+    let name = "${d.name} config"
+    let id = f.bytes(name, d.config, 0, 4)?
+    if std.enc.hex_str(id) != std.enc.hex_str(IDENTITY) {
+        fail Stop.Breach { why: "$name: it begins with ${std.enc.hex_str(id)} and not ${std.enc.hex_str(IDENTITY)}, so the die is gone or another" }
+    }
+
+    name = "${d.name} temp1_input"
+    let heat = f.text(name, d.temperature)?
+    let temp_millicelsius = hwmon.parse_temp_millicelsius(heat) catch { _ => fail no_reading(name, heat) }
+    name = "${d.name} power1_input"
+    let draw = f.text(name, d.power)?
+    let power_microwatts = hwmon.parse_power_microwatts(draw) catch { _ => fail no_reading(name, draw) }
+    name = "${d.name} power1_cap"
+    let limit = f.text(name, d.cap)?
+    let power_cap_microwatts = hwmon.parse_power_microwatts(limit) catch { _ => fail no_reading(name, limit) }
+
+    name = "${d.name} memory_health"
+    let asked = Shim.now()
+    let text = f.text(name, d.health)?
+    let answered = Shim.now()
+    let h = parse_health(text) catch { Odd { what } => fail Refused { why: "$name: $what" } }
+    let .Some(at) = h.sampled.within(asked, answered, synthetic) else {
+        fail Refused { why: "$name: its numbers weren't read off the card for this question" }
+    }
+    if retired_in_use(h) is .Some(why) { fail Stop.Breach { why: "$name: $why" } }
+    (DieLook { temp_millicelsius, power_microwatts, power_cap_microwatts, memory: h.counts, retired_excluded: h.excluded }, at)
+}
+
+/// nouveau can pass an error on as if it were the reading, so a read that succeeds isn't enough.
+priv fn no_reading(name: str, text: str) -> Refused { Refused { why: "$name: '${shown(text.trim())}' is no reading" } }
+
+priv fn reading(d: Die, l: DieLook) -> hwmon.DieReading {
+    hwmon.DieReading {
+        pci_dir: d.folder.clone()
+        vendor_id: hwmon.PCI_VENDOR_NVIDIA
+        device_id: hwmon.PCI_DEVICE_K80
+        hwmon_chip: d.chip.clone()
+        driver_name: hwmon.HWMON_DRIVER_NAME
+        temp_millicelsius: l.temp_millicelsius
+        power_microwatts: .Some(l.power_microwatts)
+        power_cap_microwatts: .Some(l.power_cap_microwatts)
+    }
+}
+
+/// Watches until somebody asks for the end or something is wrong. `hello` is the only line on standard output, and it comes after the
+/// first look, so whoever reads it knows that every source has answered once.
+pub fn Watch.keep(mut w: Watch, hello: str) needs { Shim, std.sys.Stdio } fails { Stop } {
+    let _first = w.look()?
+    std.sys.Stdio.write_out(std.bytes.of_str("$hello\n")) catch {
+        std.sys.IoError { .. } => fail Stop.Unusable { why: "nobody reads standard output" }
+    }
+    while true {
+        if w.pace > 0 {
+            match Shim.lease_renew(w.began_ns, w.pace, w.stale_ns) {
+                0 => {}
+                1 => fail Stop.Breach { why: "somebody else wrote the lease" }
+                3 => fail Stop.Breach { why: "the look took too long for a lease" }
+                _ => fail Stop.Breach { why: "the lease was revoked already" }
+            }
+        }
+        Shim.phase(std.bytes.of_str("waiting"))
+        match Shim.wait(w.began_ns + PERIOD_NS) {
+            0 => {}
+            1 => fail Stop.Asked { code: Shim.ended() }
+            _ => fail Stop.Breach { why: "the reader ended" }
+        }
+        let _next = w.look()?
+    }
+}

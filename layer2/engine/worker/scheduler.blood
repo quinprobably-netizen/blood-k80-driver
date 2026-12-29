@@ -1,0 +1,222 @@
+namespace drm_ffi
+
+// The projections of one stage, on both dies at once, by one host thread.
+//
+// drm_worker.c makes every call into the kernel on one thread of its own, and
+// callers wait for it in line. So a host thread for each die would gain
+// nothing. What can run side by side are the cards: EXEC only queues work.
+// This loop submits to one die, then to the other, and looks at both in turn.
+//
+//   1. A die has at most one EXEC under way, the ones that ask for health
+//      included. `execute` submits the next only after the kernel is idle.
+//   2. While a launch runs, the next one of that die is written into its other
+//      workspace and read back. It begins as soon as the first one is over.
+//   3. Weights are loaded before the first EXEC. No VM_BIND runs beside work.
+//   4. Each die takes its slabs in the order of the calls, at its own pace.
+//      An answer goes to its call and rows, whenever it comes.
+//   5. The CPU checks rows while the dies work. Nobody gets any answer before
+//      all rows of the stage are checked.
+//   6. The first trouble on either die is the last call for both. What the
+//      other one was doing goes on without us, in memory that is never freed.
+//   7. After `Native.fuse_pairs` two calls for one matrix share a launch on each
+//      die. Each vector goes to its own call and is checked like any other.
+//   8. A stage of turned inputs goes to the projection kernel alone, one launch
+//      instead of two. It is checked against the same words that were sent.
+
+/// The rows that a die computes in one launch, for one call or for two that
+/// want the same matrix.
+@derive(Copy)
+priv struct Half {
+    call: u64
+    // The other call, if there is one.
+    twin: Option<u64>
+    // Its slab of the matrix.
+    slab: u64
+    // Where its rows start in either answer.
+    first: u64
+}
+
+/// The inputs of a launch by their numbers, as they lie in x one behind the
+/// other, or in the scratch if the host has turned them.
+@derive(Copy, Eq)
+priv struct Inputs { first: u64, second: Option<u64> }
+
+priv struct Flown {
+    half: u64
+    lane: u64
+    flight: execute.Flight
+}
+
+/// One die during a stage.
+priv struct Track {
+    halves: Vec<Half>
+    // The next one to write.
+    next: u64
+    // At most two launches, each in a workspace of its own, the older first.
+    line: Vec<Flown>
+    // Whether the first in line has been submitted.
+    begun: bool
+    // The inputs of this stage that lie in each workspace.
+    x: [Option<Inputs>; 2]
+}
+
+/// Rows that came back and that nobody has compared yet.
+@derive(Copy)
+priv struct Unchecked {
+    call: u64
+    from: u64
+    to: u64
+}
+
+/// The launches of a stage in the order of its calls: a call, and the one that
+/// goes along if `fused`. That is the next one for the same matrix, wherever it
+/// is in the stage. The last of an odd number goes alone.
+priv fn partners(calls: [decode.Call], fused: bool) -> Vec<(u64, Option<u64>)> {
+    let out: Vec<(u64, Option<u64>)> = []
+    // For each matrix, the launch that has room for one more.
+    let open: Map<u64, u64> = Map.new()
+    for call in 0..calls.len() {
+        if fused {
+            if open.remove(calls[call].matrix) is .Some(launch) {
+                out[launch].1 = .Some(call)
+                continue
+            }
+            open.insert(calls[call].matrix, out.len())
+        }
+        out.push((call, .None))
+    }
+    out
+}
+
+priv fn tracks(dies: u64, stage: decode.Stage, slabs: Vec<Vec<Slab>>, fused: bool) -> Vec<Track> {
+    let out: Vec<Track> = [Track { halves: [], next: 0, line: [], begun: false, x: [.None, .None] } for _ in 0..dies]
+    for (call, twin) in partners(stage.calls.view_of(), fused) {
+        let first: u64 = 0
+        let parts = slabs[stage.calls[call].matrix].view_of()
+        for slab in 0..parts.len() {
+            out[slab].halves.push(Half { call, twin, slab, first })
+            first += parts[slab].rows
+        }
+    }
+    out
+}
+
+/// The die that needs its next launch written most: one with nothing to do,
+/// or else one that has nothing to go on with.
+priv fn hungry(all: Vec<Track>) -> Option<u64> {
+    for waiting in 0u64..2 {
+        for side in 0..all.len() {
+            if all[side].line.len() == waiting && all[side].next < all[side].halves.len() { return .Some(side) }
+        }
+    }
+    .None
+}
+
+/// Whether a launch finds its inputs there. A single one may have another
+/// behind it that is of no use to it.
+priv fn holds(there: Option<Inputs>, want: Inputs) -> bool {
+    there is .Some(x) && x.first == want.first && (want.second.is_none() || x.second == want.second)
+}
+
+/// Writes the next launch of a die into the workspace that its running one
+/// does not use.
+priv fn Board.prepare(mut b: Board, mut t: Track, side: u64, w: decode.Weights, slabs: Vec<Vec<Slab>>, stage: decode.Stage, form: Form, xs: Vec<Vec<u8>>)
+    needs { queue.Kernel } fails { Stop } {
+    let half = t.halves[t.next]
+    let c = stage.calls[half.call]
+    let .Packed(f) = w.index.tensors[c.matrix].kind else { fail .Invalid(.Format) }
+    let want = Inputs { first: c.input, second: if half.twin is .Some(call) { .Some(stage.calls[call].input) } else { .None } }
+    // Of two free ones, the one that has x.
+    let lane: u64 = if t.line.is_empty() { if holds(t.x[1], want) { 1 } else { 0 } } else { 1 - t.line[0].lane }
+    let sent = holds(t.x[lane], want)
+    // Before the write, so that a failed one leaves no claim behind.
+    t.x[lane] = .None
+    let slab = slabs[c.matrix].view_of()[half.slab]
+    let twin: [u8] = if want.second is .Some(input) { xs[input].view_of() } else { [] }
+    let (x, weights) = (xs[c.input].view_of(), slab.weights.view_of())
+    let flight = try {
+        match form {
+            .Plain => b.dies[side].stage(mut b.cache, lane, f.name(), slab.rows, x, twin, sent, weights, b.order)?
+            .Turned => b.dies[side].stage_turned(mut b.cache, lane, f.name(), slab.rows, x, twin, sent, weights, b.order)?
+        }
+    } catch {
+        Stop.Launch(why) => fail .Die(side, why)
+        why => fail why
+    }
+    t.x[lane] = .Some(want)
+    t.line.push(Flown { half: t.next, lane, flight: move flight })
+    t.next += 1
+}
+
+/// Every call has rows of its own slabs on the dies already. Both are idle
+/// before and after, unless this fails. Then the caller has to poison them.
+fn Board.fly(mut b: Board, w: decode.Weights, slabs: Vec<Vec<Slab>>, stage: decode.Stage, form: Form) -> Vec<Vec<f32>>
+    needs { queue.Kernel } fails { Stop } {
+    let all = tracks(b.dies.len(), stage, slabs, b.fused)
+    let xs = [little(x.view_of()) for x in stage.inputs]
+    let out: Vec<Vec<f32>> = [Vec.filled(w.index.tensors[c.matrix].rows, 0.0) for c in stage.calls]
+    // What the projection of each call has read, once it is needed.
+    let turned: Vec<Vec<u32>> = [[] for _ in stage.calls]
+    let unchecked: Vec<Unchecked> = []
+    let checked: u64 = 0
+    loop {
+        let moved = false
+        // The dies first. Host work comes in pieces, and only between two looks.
+        for side in 0..all.len() {
+            if all[side].begun {
+                match (all[side].line[0].flight.poll() catch { why => fail .Die(side, why) }) {
+                    .Waiting => {}
+                    .Moved => { moved = true }
+                    .Done => {
+                        // Of two at most, so the other one comes to the front.
+                        let one = all[side].line.swap_remove(0) catch { NotFound => fail .Lost }
+                        all[side].begun = false
+                        moved = true
+                        let Flown { half, lane: _, flight } = move one
+                        let h = all[side].halves[half]
+                        let y = execute.Flight.finish(move flight) catch { why => fail .Die(side, why) }
+                        let rows = slabs[stage.calls[h.call].matrix].view_of()[h.slab].rows
+                        // A vector for each call, one behind the other.
+                        let calls: Vec<u64> = if h.twin is .Some(twin) { [h.call, twin] } else { [h.call] }
+                        if y.len() != 4 * rows * calls.len() { fail .Invalid(.Length) }
+                        for v in 0..calls.len() {
+                            let call = calls[v]
+                            for i in 0..rows { out[call][h.first + i] = f32.from_bits(std.bytes.load_u32_le(y, 4 * (v * rows + i))) }
+                            unchecked.push(Unchecked { call, from: h.first, to: h.first + rows })
+                        }
+                    }
+                }
+            }
+            if !all[side].begun && !all[side].line.is_empty() {
+                all[side].line[0].flight.begin() catch { why => fail .Die(side, why) }
+                all[side].begun = true
+                moved = true
+            }
+        }
+        if hungry(all) is .Some(side) {
+            b.prepare(mut all[side], side, w, slabs, stage, form, xs)?
+            continue
+        }
+        if checked < unchecked.len() {
+            let u = unchecked[checked]
+            let c = stage.calls[u.call]
+            if turned[u.call].is_empty() {
+                turned[u.call] = match form { .Plain => rotated(w, c.matrix, stage.inputs[c.input].view_of(), b.order)?, .Turned => words(xs[c.input].view_of()) }
+            }
+            check_group(w, c.matrix, u.from, turned[u.call], out[u.call].view_of()[u.from..u.from + GROUP], b.order)?
+            unchecked[checked].from += GROUP
+            if unchecked[checked].from >= u.to { checked += 1 }
+            continue
+        }
+        let over = true
+        for t in all { if !t.line.is_empty() { over = false } }
+        if over { return out }
+        if !moved { queue.Kernel.sleep() }
+    }
+}
+
+priv fn little(x: [f32]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(4 * x.len())
+    for v in x { bytes.push_u32_le(v.to_bits()) }
+    bytes.into_vec()
+}

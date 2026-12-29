@@ -1,0 +1,172 @@
+Offline comparison of parity with the original engine, 2026-12-29. No checkpoint weights and no GPU.
+Published config and shapes, 40 layers, 29,664 tensors, pooled synthetic weights with seed 5, as in published.log and compat.log.
+Feeds 5,262143 and 1000 in one session. Each trace is 33,812,480 bytes, FP32 little-endian.
+The C++ engine is unchanged. The limit is that of published.py: the same top token, and each relative L2 distance below 0.0001.
+Result PASS. Both score vectors and all 88 cache arrays are within the limit. The largest distance is 0.0000183, and it is not 0.
+The three traces of parity are the same bytes: two from the instructions of the kernels, one from the scalar decoder.
+No kernel image was changed.
+
+Command, in the box and without network, on an AMD Ryzen 5 8500G
+./parity.sh config.json layout.txt 5,262143 1000
+
+Output
+ok: built decode.main -> ./decode-run
+ok: built fitq37.main -> ./fitq37
+g++ (GCC) 16.2.1 20260810, ldd (GNU libc) 2.44
+  2c285a010ac3cc47a1ca2404ac968986952d6efa6fd884e94d870b6199f1c865  program
+  57f50b581f6effb1c833ead813d96c0d3de614444b5abbc03a3ad108c2efca04  config
+  8e9a41b70799e1eb3cc11b68ed90f2d1e54d3a087ca1a7c4b187d1721ac20b92  layout
+  1bae3c4660dc60851f593628008843f04cf4024caff8d9295bd191e8173ce738  index of the synthetic model
+40 layers, 32 of them recurrent, 29664 tensors, each with its place and its shape
+  original.bin: 73 s, 33812480 bytes, SHA-256 4fe7312660d05bcfbf96b0ad6030a9b929770a88c623a008c35eeb8f64b476ea
+  one-bit.bin: 42 s, 33812480 bytes, SHA-256 55a67459db3dbe43433c5734b9d70dc28276a3bfa5deec573ec0473c74563b25
+Control only, that engine after a change in one bit against the original engine
+  scores after run 1: distance 1.40603e-05, best token 224719 and 224719, best 20 the same
+  scores after run 2: distance 1.46777e-05, best token 38729 and 38729, best 20 the same
+  largest distance in scores: 1.46777e-05 (scores after run 2)
+  largest distance in state: 1.79248e-05 (layer 39 state)
+  largest distance in filter: 1.1786e-05 (layer 39 filter)
+  largest distance in keys: 1.01111e-05 (layer 36 keys)
+  largest distance in values: 1.01078e-05 (layer 36 values)
+  largest distance in index: 9.88075e-06 (layer 36 index)
+  d69e05f92a48e4ade1376504d29bcb96ed1c308b577a4b018214fb02b7b8f2d5  image for 1 a launch
+  5236 launches of 1 vector, 15935488 rows, 5328996064 instructions
+  launches-1.bin: 90 s, 33812480 bytes, SHA-256 2e9bc09a6b926815be4431265ecb935af4eb9f079b4ce95c45b325a002cb5e00
+The kernels' instructions, one launch a part, against the original engine
+  scores after run 1: distance 1.46894e-05, best token 224719 and 224719, best 20 the same
+  scores after run 2: distance 1.55225e-05, best token 38729 and 38729, best 20 the same
+  largest distance in scores: 1.55225e-05 (scores after run 2)
+  largest distance in state: 1.8283e-05 (layer 39 state)
+  largest distance in filter: 1.20025e-05 (layer 39 filter)
+  largest distance in keys: 9.4903e-06 (layer 36 keys)
+  largest distance in values: 1.07452e-05 (layer 36 values)
+  largest distance in index: 1.0556e-05 (layer 36 index)
+  435eb5a4bcf7543383e6f452630da2cbbd3d9696697002f8378903e668e4e786  image for 2 a launch
+  2618 launches of 2 vectors, 15935488 rows, 3246882896 instructions
+  launches-2.bin: 106 s, 33812480 bytes, SHA-256 2e9bc09a6b926815be4431265ecb935af4eb9f079b4ce95c45b325a002cb5e00
+The kernels' instructions, one launch for both parts, against the original engine
+  scores after run 1: distance 1.46894e-05, best token 224719 and 224719, best 20 the same
+  scores after run 2: distance 1.55225e-05, best token 38729 and 38729, best 20 the same
+  largest distance in scores: 1.55225e-05 (scores after run 2)
+  largest distance in state: 1.8283e-05 (layer 39 state)
+  largest distance in filter: 1.20025e-05 (layer 39 filter)
+  largest distance in keys: 9.4903e-06 (layer 36 keys)
+  largest distance in values: 1.07452e-05 (layer 36 values)
+  largest distance in index: 1.0556e-05 (layer 36 index)
+  parity.bin: 2233 s, 33812480 bytes, SHA-256 2e9bc09a6b926815be4431265ecb935af4eb9f079b4ce95c45b325a002cb5e00
+Blood against the original engine
+  scores after run 1: distance 1.46894e-05, best token 224719 and 224719, best 20 the same
+  scores after run 2: distance 1.55225e-05, best token 38729 and 38729, best 20 the same
+  largest distance in scores: 1.55225e-05 (scores after run 2)
+  largest distance in state: 1.8283e-05 (layer 39 state)
+  largest distance in filter: 1.20025e-05 (layer 39 filter)
+  largest distance in keys: 9.4903e-06 (layer 36 keys)
+  largest distance in values: 1.07452e-05 (layer 36 values)
+  largest distance in index: 1.0556e-05 (layer 36 index)
+  the same bytes from the instructions, one or two vectors a launch, and from Blood: yes
+PASS: the original comparison at the published size, for parity
+
+SHA-256 of what ran. published.py, reference.py and k80_engine.cc have the digests of published.log
+7f18c2f8b5ecf8b516cf4fb08a840695a31c4c54c4a716a404c28970f7363649  parity.sh
+42f187da395d4cfef630b128c6ed2560312d829e4196964cd098539a0144e860  parity.py
+bde71c476dbfd2fa76b7f475e2b8cc6613865f4cbecbbfde848662197d17715b  launch.hpp
+8b63aa0180619cca9e3a8e69bc119b9716519b50188cb3e22528afd86632e914  published.py
+88e5acb7d5ed5e6e1f62c05bb0bf6e221273a5b839500cfed5f683f0aead0050  reference.py
+bce5652909e71620ba288b5bad720d2d475727cef77e5668cb01e97a1aab3404  check_compat.py
+f7a008b0ab0d90ee920b6ef7ee8df4b0630bf8d551cd2ecc9910e19c342b2795  k80_engine.cc
+d0d6d7bac2e63eb3bd3088c4c6165c91ed95c5cfc80c15c009a616e65661d385  ../../../fake/sm37_cpu.c
+7640e60ea5ecf0f6a1afee0c17a1e50513d061de2f4fea66d644f1dbdfebad88  ../../../fake/sm37_cpu.h
+048c7c0abdf73379f635cfeb318be335c84aab59a20860b6bef29c9674877f44  ../decode/parity.blood
+
+`trace` has not moved. check_compat.py finds its digests, and published.log has what it does at this size.
+
+Other weights and a longer text, on an AMD Ryzen 5 8500G
+The unchanged C++ engine against itself with the instructions of the two-vector kernels in parity, and with the sums of one
+launch for each projection as in order.py. experts.py makes these runs. Its output for seed 5:
+seed 5, 3 tokens, 84 choices of ten experts. From the tenth to the eleventh it is 0.0028 in the middle and 3.1e-05 at least, in choice 46
+  435eb5a4bcf7543383e6f452630da2cbbd3d9696697002f8378903e668e4e786  image for 2 a launch
+parity, against the original engine
+  scores after run 1: distance 1.46894e-05, best token 224719 and 224719, best 20 the same
+  scores after run 2: distance 1.55225e-05, best token 38729 and 38729, best 20 the same
+  largest distance in scores: 1.55225e-05 (scores after run 2)
+  largest distance in state: 1.8283e-05 (layer 39 state)
+  largest distance in filter: 1.20025e-05 (layer 39 filter)
+  largest distance in keys: 9.4903e-06 (layer 36 keys)
+  largest distance in values: 1.07452e-05 (layer 36 values)
+  largest distance in index: 1.0556e-05 (layer 36 index)
+  within the limit, with other experts in 0 choices
+  the gaps moved by 5.8e-07, at most by 3.9e-06. At that rate it takes another expert once in 801 tokens
+single launches, against the original engine
+  scores after run 1: distance 0.000171917, best token 224719 and 224719, best 20 the same
+  scores after run 2: distance 0.000157143, best token 38729 and 38729, best 20 the same
+  layer 25 state: distance 0.00010701 exceeds the limit
+  layer 26 state: distance 0.000112863 exceeds the limit
+  layer 28 state: distance 0.000115359 exceeds the limit
+  layer 29 state: distance 0.000129841 exceeds the limit
+  layer 30 state: distance 0.000130079 exceeds the limit
+  layer 31 state: distance 0.000132626 exceeds the limit
+  layer 33 state: distance 0.000141386 exceeds the limit
+  layer 34 state: distance 0.000149334 exceeds the limit
+  layer 34 filter: distance 0.000105767 exceeds the limit
+  layer 35 state: distance 0.000165355 exceeds the limit
+  layer 35 filter: distance 0.000117047 exceeds the limit
+  layer 36 keys: distance 0.000112247 exceeds the limit
+  layer 36 values: distance 0.000121017 exceeds the limit
+  layer 36 index: distance 0.000120283 exceeds the limit
+  layer 37 state: distance 0.000166051 exceeds the limit
+  layer 37 filter: distance 0.000118564 exceeds the limit
+  layer 38 state: distance 0.000199342 exceeds the limit
+  layer 38 filter: distance 0.000135307 exceeds the limit
+  layer 39 state: distance 0.000195707 exceeds the limit
+  layer 39 filter: distance 0.000133838 exceeds the limit
+  largest distance in scores: 0.000171917 (scores after run 1)
+  largest distance in state: 0.000199342 (layer 38 state)
+  largest distance in filter: 0.000135307 (layer 38 filter)
+  largest distance in keys: 0.000112247 (layer 36 keys)
+  largest distance in values: 0.000121017 (layer 36 values)
+  largest distance in index: 0.000120283 (layer 36 index)
+  outside the limit, with other experts in 0 choices
+  the gaps moved by 5.9e-06, at most by 3e-05. At that rate it takes another expert once in 79 tokens
+the original with that choice made the other way, against the original engine
+  scores after run 1: distance 0.264382, best token 258789 and 224719, best 20 differ
+  scores after run 2: distance 0.220008, best token 196940 and 38729, best 20 differ
+  layer 33 state: distance 0.0744804 exceeds the limit
+  layer 33 filter: distance 0.0464661 exceeds the limit
+  layer 34 state: distance 0.145227 exceeds the limit
+  layer 34 filter: distance 0.0941586 exceeds the limit
+  layer 35 state: distance 0.240239 exceeds the limit
+  layer 35 filter: distance 0.149701 exceeds the limit
+  layer 36 keys: distance 0.14554 exceeds the limit
+  layer 36 values: distance 0.163106 exceeds the limit
+  layer 36 index: distance 0.162269 exceeds the limit
+  layer 37 state: distance 0.292287 exceeds the limit
+  layer 37 filter: distance 0.192993 exceeds the limit
+  layer 38 state: distance 0.399982 exceeds the limit
+  layer 38 filter: distance 0.256887 exceeds the limit
+  layer 39 state: distance 0.393035 exceeds the limit
+  layer 39 filter: distance 0.250141 exceeds the limit
+  largest distance in scores: 0.264382 (scores after run 1)
+  largest distance in state: 0.399982 (layer 38 state)
+  largest distance in filter: 0.256887 (layer 38 filter)
+  largest distance in keys: 0.14554 (layer 36 keys)
+  largest distance in values: 0.163106 (layer 36 values)
+  largest distance in index: 0.162269 (layer 36 index)
+  outside the limit, with other experts in 9 choices, the first of them 46
+The other seeds, and 24 tokens with the weights of seed 5, in the feeds
+5,262143 1000 77,40321,9 150000 200123,31,8191,65536,12 3 99999 262000,18,1024,55555 7 230001 45,46,47,48
+  seed 5, 24 tokens  parity: 0 of 99 arrays at or beyond 0.0001, largest 1.83e-05. One launch each: 33 of 99, largest 0.000215
+                     672 choices, the nearest two 1.1e-05 apart, none different. Moved by 5.7e-07 and by 6.2e-06 on average
+  seed 6, 3 tokens   parity: 0 of 90, largest 1.37e-05. One launch each: 17 of 90, largest 0.000178. 84 choices, none different
+  seed 7, 3 tokens   parity: 0 of 90, largest 2.03e-05. One launch each: 22 of 90, largest 0.000208. 84 choices, none different
+  seed 8, 3 tokens   parity: 0 of 90, largest 1.63e-05. One launch each: 20 of 90, largest 0.000201. 84 choices, none different
+
+How near could another sum come? The unchanged engine against itself with other projections, seed 5, 3 tokens
+  every product and sum in FP64, and one rounding at the end: 0 of 90 arrays at or beyond 0.0001, largest 1.72e-05
+  FP32 sums of 128 products, and these in FP64: 0 of 90, largest 4.05e-05
+These two were tried before the design and have no script here.
+
+The worker with --parity on the simulated card, from ../check.sh with the entry points of 5de323a, on an Intel Core i5-10400H
+  parity: 136064 bytes agree with decode parity, 302 projections alone, 151 in pairs, also with every other option. A wrong word in the second part withholds the trace
+
+Mistakes planted in ../decode/parity.blood, one at a time, by ./check.sh --mutants on an AMD Ryzen 5 8500G
+  34 planted mistakes, all caught

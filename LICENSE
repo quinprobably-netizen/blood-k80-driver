@@ -1,0 +1,36 @@
+MIT License
+
+Copyright (c) 2026 FrankenLABS
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+Upstream license note for kernel patch files under `layer2/nouveau-gk210/`:
+- `gk210-bringup.patch` modifies 22 files under `drivers/gpu/drm/nouveau` in
+  Linux 7.4-rc7: 21 carry MIT license headers, and 1 header
+  (`drivers/gpu/drm/nouveau/nvkm/engine/fifo/runl.h`) carries no file-level
+  SPDX/license header and is therefore covered by the Linux kernel's default
+  GPL-2.0-only terms.
+- `l23-powercap.patch` modifies 6 files under `drivers/gpu/drm/nouveau` in
+  Linux 7.4-rc7, all 6 carrying MIT license headers.
+Hunks targeting `nvkm/engine/fifo/runl.h` follow GPL-2.0-only (full text in
+`LICENSES/GPL-2.0-only.txt`); all other hunks and original code in this
+repository are MIT-licensed. See `THIRD-PARTY.md` for per-file upstream details
+and notices.

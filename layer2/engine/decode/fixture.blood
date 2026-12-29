@@ -1,0 +1,180 @@
+namespace decode
+
+// A decoder of four small layers with random weights, one of each kind: recurrent and dense, recurrent alone, attention
+// with experts, recurrent with experts. The names, types and signs are laid out like those of the published model.
+// There is nothing learned in it. It is for tests, here and in the package of a device.
+
+pub struct Fixture {
+    /// config.json and the index
+    pub config: str
+    pub index: str
+    /// The eleven files of the index, most of them empty.
+    pub files: Vec<Vec<u8>>
+}
+
+/// 80 positions at most, more than a group of tokens. Attention picks 6 as soon as there are more.
+priv const FIXTURE_CONFIG: str = """
+{"text_config": {
+  "hybrid_layer_pattern": "M-M*EME", "num_hidden_layers": 4, "hidden_size": 128, "vocab_size": 256, "max_position_embeddings": 80,
+  "gdp_n_qk_heads": 2, "gdp_n_v_heads": 2, "gdp_qk_head_dim": 64, "gdp_v_head_dim": 64, "gdp_num_householder": 3,
+  "gdp_conv_kernel_size": 4, "gdp_decay_lower_bound": null,
+  "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128,
+  "dsa_n_heads": 4, "dsa_head_dim": 32, "dsa_topk": 6, "dsa_norm_eps": 1e-06,
+  "moe_num_experts": 8, "moe_num_experts_per_tok": 3, "moe_num_shared_experts": 1, "moe_expert_latent_dim": 128,
+  "moe_expert_hidden_dim": 128, "moe_routed_scale": 3.16, "moe_router_bias_space": "score",
+  "intermediate_size": 256, "ffn_type": "squared_relu", "squared_relu_tanh_clamp_scale": 16.0,
+  "rms_norm_eps": 1e-05, "wide_residual_num_streams": 3, "wide_residual_max_forget": 0.1
+}}
+"""
+
+/// Units as the published index writes them.
+priv const UNIT_TEXT: [str; 9] = [
+    "0.150325134", "0.161062643", "0.125244856", "0.130254656", "0.120198838", "0.12347699", "0.0330174901", "0.0385400467", "0.0354977548",
+]
+
+priv struct Maker { random: Twister, lines: Vec<str>, files: Vec<Vec<u8>>, formats: Vec<Format>, packed: u64 }
+
+/// Evenly from -size to size.
+priv fn Maker.number(mut m: Maker, size: f32) -> f32 {
+    ((m.random.next().to_f64() / 2147483648.0 - 1.0) * size.to_f64()).to_f32()
+}
+
+/// The end of file `n`, moved to a multiple of `align`, as the index writes it.
+priv fn Maker.place(mut m: Maker, n: u64, align: u64) -> u64 {
+    while m.files[n].len() % align != 0 { m.files[n].push(0xee) }
+    n * PLACE + m.files[n].len()
+}
+
+/// A packed matrix whose rows have about the length `size`, so that a normed input gives numbers of that size.
+priv fn Maker.matrix(mut m: Maker, name: str, rows: u64, inputs: u64, size: f32) {
+    let f = m.formats[m.packed % m.formats.len()]
+    m.packed += 1
+    // Two files, as a wrong file number should be noticed.
+    let n = 1 + m.packed % 2 * 2
+    let data = m.place(n, 4)
+    for _ in 0..(rows / 16 * (inputs / 16) * f.words()) { m.files[n].push_u32_le(m.random.next()) }
+    let scales = m.place(n, 4)
+    let each = size / std.f32.sqrt(inputs.to_f32())
+    for _ in 0..rows { m.files[n].push_u32_le((each * (1.0 + m.number(0.5))).to_bits()) }
+    // Signs of the published files don't start at a word.
+    m.files[n].push_u16_le(0xeeee)
+    let input_signs = m.place(n, 2)
+    for _ in 0..(inputs / 32) { m.files[n].push_u32_le(m.random.next()) }
+    let output_signs = m.place(n, 2)
+    for _ in 0..(rows / 32) { m.files[n].push_u32_le(m.random.next()) }
+    let mask: u64 = 0
+    if m.packed % 3 == 0 {
+        mask = m.place(n, 1)
+        for _ in 0..rows { m.files[n].push(if m.random.next() < 0x20000000 { 0 } else { 1 }) }
+    }
+    let unit = UNIT_TEXT[f.code]
+    m.lines.push("$name P $rows $inputs ${f.words()} $unit $data $scales $input_signs $output_signs $mask")
+}
+
+/// Numbers around `middle`.
+priv fn Maker.numbers(mut m: Maker, name: str, kind: Kind, rows: u64, inputs: u64, middle: f32, size: f32) {
+    let data = m.place(4, if kind is .Full { 4 } else { 2 })
+    for _ in 0..(rows * inputs) {
+        let x = middle + m.number(size)
+        match kind {
+            .Half => m.files[4].push_u16_le(x.to_f16().to_bits()),
+            .Brain => m.files[4].push_u16_le((x.to_bits() >> 16).to_u16()),
+            _ => m.files[4].push_u32_le(x.to_bits()),
+        }
+    }
+    let word = match kind { .Half => "F16", .Brain => "BF16", _ => "F32" }
+    m.lines.push("$name $word $rows $inputs $data")
+}
+
+priv fn Maker.connection(mut m: Maker, p: str) {
+    m.numbers("$p.reader.read_logit", .Brain, 3, 1, 0.0, 2.0)
+    m.numbers("$p.writer.retention_logit", .Brain, 3, 1, 0.0, 2.0)
+    m.numbers("$p.writer.write_logit", .Brain, 3, 1, 0.0, 2.0)
+}
+
+/// `formats` names the packed formats by the words of a tile. The matrices take them in turn.
+pub fn Fixture.make(seed: u32, formats: [u64]) -> Fixture fails { Unusable } {
+    let used: Vec<Format> = []
+    for words in formats {
+        let .Some(f) = Format.of(words) else { fail Unusable { what: "no format has $words words" } }
+        used.push(f)
+    }
+    if used.is_empty() { fail Unusable { what: "a fixture needs a format" } }
+    let c = Config.parse(FIXTURE_CONFIG)?
+    let m = Maker { random: Twister.new(seed), lines: [], files: [[] for _ in 0..FILES], formats: used, packed: 0 }
+    let root = 1.7320508 / std.f32.sqrt(c.hidden.to_f32()) // a row of numbers this size has the length 1
+    m.numbers("embed_tokens.weight", .Brain, c.vocabulary, c.hidden, 0.0, 1.7)
+    for l in 0..c.blocks.len() {
+        let p = "layers.$l"
+        m.connection("$p.attention_connection")
+        m.numbers("$p.attention_norm.weight", .Brain, c.hidden, 1, 1.0, 0.5)
+        let x = "$p.mixer"
+        if c.blocks[l].mixer is .Recurrent {
+            let out = c.state_heads * c.state_value
+            m.matrix("$x.q_proj", c.state_heads * c.state_key, c.hidden, 1.0)
+            m.matrix("$x.k_proj", c.state_heads * c.updates * c.state_key, c.hidden, 1.0)
+            m.matrix("$x.v_proj", c.state_heads * c.updates * c.state_value, c.hidden, 2.0)
+            m.matrix("$x.o_gate_proj", out, c.hidden, 1.5)
+            m.matrix("$x.o_proj", c.hidden, out, 1.0)
+            m.numbers("$x.beta_proj.weight", .Half, c.state_heads * c.updates, c.hidden, 0.0, 1.5 * root)
+            m.numbers("$x.decay_proj.weight", .Half, c.state_heads, c.hidden, 0.0, root)
+            m.numbers("$x.conv1d.weight", .Brain, c.channels(), c.taps, 0.2, 0.8)
+            m.numbers("$x.A_log", .Brain, c.state_heads, 1, 0.5, 0.5)
+            m.numbers("$x.dt_bias", .Brain, c.state_heads, 1, 0.0 - 2.5, 1.0)
+            m.numbers("$x.o_norm.weight", .Brain, out, 1, 1.0, 0.5)
+        } else {
+            m.matrix("$x.q_proj", c.heads * c.head, c.hidden, 1.5)
+            m.matrix("$x.k_proj", c.head, c.hidden, 1.5)
+            m.matrix("$x.v_proj", c.head, c.hidden, 1.0)
+            m.matrix("$x.o_proj", c.hidden, c.heads * c.head, 1.5)
+            m.numbers("$x.indexer_wk.weight", .Half, c.index_head, c.hidden, 0.0, root)
+            m.numbers("$x.indexer_k_norm.weight", .Half, c.index_head, 1, 1.0, 0.5)
+            m.numbers("$x.indexer_k_norm.bias", .Half, c.index_head, 1, 0.0, 0.5)
+            m.numbers("$x.indexer_wq_b.weight", .Half, c.index_heads * c.index_head, c.hidden, 0.0, root)
+            m.numbers("$x.indexer_q_input_norm.weight", .Half, c.hidden, 1, 1.0, 0.5)
+            m.numbers("$x.indexer_q_input_norm.bias", .Half, c.hidden, 1, 0.0, 0.5)
+            m.numbers("$x.indexer_weights_proj.weight", .Half, c.index_heads, c.hidden, 0.0, root)
+        }
+        if c.blocks[l].after is .Nothing { continue }
+        m.connection("$p.ffn_connection")
+        m.numbers("$p.ffn_norm.weight", .Brain, c.hidden, 1, 1.0, 0.5)
+        if c.blocks[l].after is .Dense {
+            m.matrix("$p.ffn.w1", c.dense_hidden, c.hidden, 1.0)
+            m.matrix("$p.ffn.w2", c.hidden, c.dense_hidden, 0.7)
+            continue
+        }
+        m.matrix("$p.ffn.shared_w1", c.expert_hidden, c.hidden, 1.0)
+        m.matrix("$p.ffn.shared_w2", c.hidden, c.expert_hidden, 0.7)
+        m.numbers("$p.ffn.shortcut_moe_reader.read_logit", .Brain, 3, 1, 0.0, 2.0)
+        m.numbers("$p.ffn.shortcut_moe_pre_norm.weight", .Brain, c.hidden, 1, 1.0, 0.5)
+        m.numbers("$p.ffn.gate.weight", .Half, c.experts, c.hidden, 0.0, 1.5 * root)
+        m.numbers("$p.ffn.router_biases", .Full, c.experts, 1, 0.0, 0.1)
+        m.matrix("$p.ffn.routed_expert_down_proj", c.latent, c.hidden, 1.0)
+        m.matrix("$p.ffn.routed_expert_up_proj", c.hidden, c.latent, 0.7)
+        m.numbers("$p.ffn.routed_expert_norm.weight", .Brain, c.latent, 1, 1.0, 0.5)
+        for e in 0..c.experts {
+            m.matrix("$p.ffn.experts.$e.w1", c.expert_hidden, c.latent, 1.0)
+            m.matrix("$p.ffn.experts.$e.w2", c.latent, c.expert_hidden, 1.0)
+        }
+    }
+    m.numbers("wide_residual_readout.read_logit", .Brain, 3, 1, 0.0, 2.0)
+    m.numbers("norm.weight", .Brain, c.hidden, 1, 1.0, 0.5)
+    m.matrix("lm_head", c.vocabulary, c.hidden, 2.0)
+
+    let index = "nano1 ${m.lines.len()}"
+    for f in m.files { index.push(" ${f.len()}") }
+    for line in m.lines { index.push("\n$line") }
+    index.push("\n")
+    Fixture { config: FIXTURE_CONFIG, index, files: std.mem.take(mut m.files) }
+}
+
+/// The weights and the model. Close the weights.
+pub fn Fixture.load(f: Fixture) -> (Weights, Model) fails { Unusable } {
+    let c = Config.parse(f.config)?
+    let w = Weights.hold(Index.parse(f.index)?, f.files)?
+    let m = Model.load(c, w) catch { Unusable { what } => {
+        w.close()
+        fail Unusable { what }
+    } }
+    (w, m)
+}

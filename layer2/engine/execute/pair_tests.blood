@@ -1,0 +1,162 @@
+namespace execute
+
+// What only two tokens can get wrong: where the second vector lies, what lies around it, and a second vector left over from the run
+// before. What a run for one token has as well is in run_tests and flight_tests, which go through both.
+//
+// Most of it is for 128 rows by 128 inputs. Then the scratch is 129 words and 127 of padding, twice. y is 128 words, twice, and
+// behind them, in a buffer of a page, 128 that nobody may write.
+
+/// What goes wrong in the next run, on a card that has done others. `Card.sick` counts from its first EXEC.
+priv fn sicken(at: view std.sync.Mutex<Card>, ill: Ill, sick: u64) {
+    at.with { mut c =>
+        c.ill = ill
+        c.sick = c.execs + sick
+    }
+}
+
+/// What has to come of this word at this place of the stage's output.
+priv fn verdict(s: Stage, i: u64, word: u32) -> Option<Error> {
+    let ours = if s is .Input { i % 256 <= 128 } else { i < 256 }
+    if word == queue.UNWRITTEN { return if ours { .Some(.Unwritten(s, i)) } else { .None } }
+    if !ours { return .Some(.Overrun(s, i)) }
+    if word & 0x7f800000 == 0x7f800000 { .Some(.NotFinite(s, i)) } else { .None }
+}
+
+test "both vectors count to their last word, and nothing beside them" {
+    let k = twice(small())
+    let m = std.sync.Mutex.new(new_card()?)
+    defer drop_card(move m)
+    provide { Bench(m) } {
+        let d = queue.Nouveau.open()?
+        d.start()?
+        let slots = allocate(d, k)?
+        fill(d, slots, k)?
+        let cache = Cache.new()
+        let first: u32 = 1
+        for (s, sick, all) in [(Stage.Input, INPUT, 512u64), (.Project, PROJECT, 384)] {
+            for i in 0..all {
+                // The four words on either side of every multiple of 128.
+                if i % 128 >= 4 && i % 128 < 124 { continue }
+                for word in [queue.UNWRITTEN, 0x7f800000, 0xffc00000, 0] {
+                    sicken(m, .Word(i, word), sick)
+                    let got: Option<Error> = if (try go(mut cache, d, k, slots, first, PATIENCE)) is .Err(e) { .Some(e) } else { .None }
+                    assert got == verdict(s, i, word)
+                    first += 2
+                }
+            }
+        }
+        sicken(m, .None, 0)
+        assert go(mut cache, d, k, slots, first, PATIENCE)? == expected(k)?
+    }
+}
+
+// After a whole run both vectors of the scratch and of y are full of good numbers. They must not pass for those of the next.
+test "a vector left over from the run before" {
+    let blank = new_card()?
+    let k = twice(small())
+    for (v, sick, want) in [
+        (0u64, INPUT, Error.Unwritten(.Input, 0)), (1, INPUT, .Unwritten(.Input, 256))
+        (0, PROJECT, .Unwritten(.Project, 0)), (1, PROJECT, .Unwritten(.Project, 128))
+    ] {
+        let m = std.sync.Mutex.new(blank.clone())
+        defer drop_card(move m)
+        provide { Bench(m) } {
+            let d = queue.Nouveau.open()?
+            d.start()?
+            let slots = allocate(d, k)?
+            fill(d, slots, k)?
+            let cache = Cache.new()
+            assert go(mut cache, d, k, slots, 1, PATIENCE)? == expected(k)?
+            let now = Case { x: 1, ..k.clone() }
+            fill(d, slots, now)?
+            sicken(m, .Skips(v), sick)
+            assert (try go(mut cache, d, now, slots, 3, PATIENCE)) is .Err(e) && e == want
+        }
+    }
+}
+
+// The same after a run for one token, which leaves a whole first vector and never touches the second, and the other way round.
+test "one token and two in turns on the same mappings" {
+    let two = twice(small())
+    let m = std.sync.Mutex.new(new_card()?)
+    defer drop_card(move m)
+    provide { Bench(m) } {
+        let d = queue.Nouveau.open()?
+        d.start()?
+        let slots = allocate(d, two)?
+        let cache = Cache.new()
+        let first: u32 = 1
+        for x in 0u64..6 {
+            let now = Case { x, vectors: 1 + x % 2, ..small() }
+            fill(d, slots, Case { x, ..two.clone() })?
+            assert go(mut cache, d, now, slots, first, PATIENCE)? == expected(now)?
+            first += 2
+        }
+        // Were the second vector missing after the run for one, its place would hold what that run was told to find there: nothing.
+        for (sick, want) in [(INPUT, Error.Unwritten(.Input, 256)), (PROJECT, .Unwritten(.Project, 128))] {
+            sicken(m, .None, 0)
+            assert go(mut cache, d, small(), slots, first, PATIENCE)?.len() == 512
+            sicken(m, .Skips(1), sick)
+            assert (try go(mut cache, d, two, slots, first + 2, PATIENCE)) is .Err(e) && e == want
+            first += 4
+        }
+        assert cache.codes.count() == 4
+    }
+}
+
+// The limit that `run` names, for each vector by itself. Every check passes, and the second half answers the question from before.
+test "an old second x is wrong in the second half alone" {
+    let k = twice(small())
+    let now = Case { x: 1, ..k.clone() }
+    let m = std.sync.Mutex.new(new_card()?)
+    defer drop_card(move m)
+    provide { Bench(m) } {
+        let d = queue.Nouveau.open()?
+        d.start()?
+        let slots = allocate(d, k)?
+        let cache = Cache.new()
+        fill(d, slots, k)?
+        let old = go(mut cache, d, k, slots, 1, PATIENCE)?
+        fill(d, slots, now)?
+        sicken(m, .Old, INPUT)
+        let y = go(mut cache, d, now, slots, 3, PATIENCE)?
+        let want = expected(now)?
+        assert y.len() == 1024 && old == expected(k)?
+        assert y.view_of()[..512] == want.view_of()[..512] && y.view_of()[512..] == old.view_of()[512..] && old.view_of()[512..] != want.view_of()[512..]
+    }
+}
+
+test "mappings for one token are refused for two before any call" {
+    // With these sizes either vector fills its page.
+    let one = case("fq4", 1024, 1024, false)
+    let two = twice(one)
+    let least = paper(one)?
+    let slots = paper(two)?
+    let cache = Cache.new()
+    assert refused(one, least, 7) == .None && refused(two, slots, 7) == .None && refused(one, slots, 7) == .None
+    assert refused(two, least, 7) == .Some(.Planner(.OutOfRange))
+    for i in 5u64..8 {
+        let small = buffers.Mapping { buffer: queue.Buffer { bytes: least[i].buffer.bytes, ..slots[i].buffer }, ..slots[i] }
+        assert small.buffer.bytes < slots[i].buffer.bytes && refused(two, changed(slots, i, small), 7) == .Some(.Planner(.OutOfRange))
+    }
+    // Exactly as much as there is of y, and a block more only if the buffer has it.
+    let writes = prepare(mut cache, two.format, two.rows, two.inputs, 2, slots, 7)?
+    assert writes[0].slot == Y && writes[0].bytes.len() == 8192 && writes[1].slot == SCRATCH && writes[1].bytes.len() == 9216
+}
+
+// The program can only learn from the bank that there are two, and the card what to run from the descriptor alone.
+test "the bank says how many there are" {
+    let k = small()
+    let slots = paper(twice(k))?
+    let cache = Cache.new()
+    let banks: Vec<Vec<u8>> = []
+    for vectors in 1u64..=2 {
+        for w in prepare(mut cache, k.format, k.rows, k.inputs, vectors, slots, 7)? { if w.slot == 9 || w.slot == 12 { banks.push(w.bytes.clone()) } }
+    }
+    assert banks.len() == 4 && banks[0] == banks[1] && banks[2] == banks[3]
+    assert std.bytes.load_u32_le(banks[0], 0x18c) == 0 && std.bytes.load_u32_le(banks[2], 0x18c) == 2
+    // Sizes are those of one token for either.
+    for bank in banks { assert std.bytes.load_u32_le(bank, 0x180) == 128 && std.bytes.load_u32_le(bank, 0x184) == 128 }
+    banks[0][0x18c] = 2
+    assert banks[0] == banks[2]
+}

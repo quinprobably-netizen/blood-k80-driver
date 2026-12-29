@@ -1,0 +1,28 @@
+Package {
+    name: "nvml"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "nvmlInit_v2", "nvmlShutdown", "nvmlSystemGetDriverVersion",
+            "nvmlDeviceGetHandleByIndex_v2", "nvmlDeviceGetHandleByPciBusId_v2",
+            "nvmlDeviceGetName", "nvmlDeviceGetUUID",
+            "nvmlDeviceGetTemperature", "nvmlDeviceGetPowerUsage", "nvmlDeviceGetEnforcedPowerLimit",
+            "nvmlDeviceGetClockInfo", "nvmlDeviceGetApplicationsClock",
+            "nvmlDeviceGetTotalEccErrors", "nvmlDeviceGetMemoryErrorCounter", "nvmlDeviceGetEccMode",
+            "nvmlDeviceGetRetiredPages", "nvmlDeviceGetRetiredPagesPendingStatus",
+            "nvmlDeviceGetPerformanceState", "nvmlDeviceGetCurrentClocksThrottleReasons",
+            "nvmlDeviceGetCurrPcieLinkGeneration", "nvmlDeviceGetCurrPcieLinkWidth",
+            "k80_nvml_memory_info", "k80_nvml_utilization", "k80_nvml_compute_processes",
+            "k80_nvml_monotonic_ns", "k80_nvml_page_map",
+            "k80_nvml_lease_renew", "k80_nvml_lease_revoke", "k80_nvml_phase"
+        ]
+        // check.sh and bullseye/check.sh generate link/libk80_nvml_link.so (SONAME libnvidia-ml.so.1).
+        // Its name exists nowhere else, so a build without the stub stops instead of linking the
+        // host driver's library.
+        linux: Link {
+            c_sources: ["nvml_shim.c"]
+            lib_dirs: ["link"]
+            libs: ["k80_nvml_link"]
+        }
+    }
+}

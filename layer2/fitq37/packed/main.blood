@@ -1,0 +1,257 @@
+/// CLI for the offline Blood GK210 (sm_37) FITQ 2.0 compiler (`fitq37`).
+///
+///   fitq37 list
+///   fitq37 code <kernel>
+///   fitq37 cubin <kernel>
+///   fitq37 listing <kernel>
+///   fitq37 abi <kernel>
+///   fitq37 oracle <kernel> [SEED [K_TILES [ROWS]]]
+///
+/// Exit status:
+///   0  success (binary or JSON/text payload on stdout, empty stderr)
+///   1  I/O or internal compiler error (diagnostic on stderr, empty stdout)
+///   2  usage error, unknown kernel, or invalid arguments (diagnostic on stderr, empty stdout)
+namespace fitq37
+
+const USAGE: str = "usage: fitq37 list | code|cubin|listing|abi <kernel> | oracle <kernel> [SEED [K_TILES [ROWS]]]"
+
+@derive(Eq, Show, std.Json)
+pub struct KernelSummary {
+    pub symbol: str
+    pub description: str
+    pub regcount: u32
+    pub code_bytes: u64
+    pub inst_count: u32
+    pub exit_offset: u32
+    pub cbank_base: u32
+    pub cbank_param_size: u32
+    pub const0_size: u32
+    pub block_threads: u32
+    pub variable_block: bool
+    pub params: Vec<ParamSpec>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OracleReport {
+    pub kernel: str
+    pub seed: u64
+    pub rows: u64
+    pub k_tiles: u64
+    pub output_bits_hex: Vec<str>
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run_cli(std.os.args().view_of()) }
+}
+
+priv fn build_summary(k: KernelKind) -> KernelSummary fails { Error } {
+    let asm = compile_code(k)?
+    KernelSummary {
+        symbol: asm.abi.symbol.clone()
+        description: asm.abi.description.clone()
+        regcount: asm.abi.regcount
+        code_bytes: asm.words.len() * 8
+        inst_count: asm.inst_count
+        exit_offset: asm.exit_offset
+        cbank_base: asm.abi.cbank_base
+        cbank_param_size: asm.abi.cbank_param_size
+        const0_size: asm.abi.const0_size
+        block_threads: asm.abi.block_threads
+        variable_block: asm.abi.variable_block
+        params: asm.abi.params.clone()
+    }
+}
+
+priv fn write_bytes(bytes: [u8]) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(bytes) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to write stdout")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn write_line(s: str) -> u8 needs { std.sys.Stdio } {
+    write_bytes(std.bytes.of_str("$s\n"))
+}
+
+priv fn parse_u64_arg(s: str, label: str) -> u64 fails { Error } {
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .ValidationFailed("invalid $label: '$s'")
+    }
+}
+
+priv fn run_oracle_cmd(kind: KernelKind, args: [str]) -> OracleReport fails { Error } {
+    let seed: u64 = if args.len() >= 1 { parse_u64_arg(args[0], "seed")? } else { 1 }
+    if seed == 0 { fail .ValidationFailed("seed must be non-zero") }
+
+    let out_f32: Vec<f32> = []
+    let rows: u64 = 0
+    let k_tiles: u64 = 0
+    let st = seed
+
+    match kind {
+        .Packed2Affine | .Packed2Dot4 => {
+            let lanes: u64 = if args.len() >= 2 { parse_u64_arg(args[1], "lanes")? } else { 64 }
+            if lanes == 0 || lanes > 1024 { fail .ValidationFailed("lanes must be 1..1024") }
+            if args.len() > 2 { fail .ValidationFailed("unexpected extra argument") }
+            rows = lanes
+            k_tiles = 1
+            let q: Vec<u8> = Vec.with_capacity(lanes)
+            for _ in 0..lanes {
+                st = next_rand(mut st)
+                q.push((st & 0xff).to_u8())
+            }
+            if kind == .Packed2Affine {
+                out_f32 = oracle_packed2_affine(q.view_of(), 0.25, 1.5, -0.125)?
+            } else {
+                let x: Vec<f32> = Vec.with_capacity(lanes * 4)
+                for _ in 0..(lanes * 4) {
+                    st = next_rand(mut st)
+                    x.push(rand_f32(st))
+                }
+                out_f32 = oracle_packed2_dot4(q.view_of(), x.view_of(), 0.25, 1.5)?
+            }
+        }
+        .Fq2Partial | .Fq4Partial | .Fq2Affine | .Fq4Affine => {
+            let is_fq4 = kind == .Fq4Partial || kind == .Fq4Affine
+            let affine = kind == .Fq2Affine || kind == .Fq4Affine
+            k_tiles = if args.len() >= 2 { parse_u64_arg(args[1], "k_tiles")? } else { 8 }
+            rows = if args.len() >= 3 { parse_u64_arg(args[2], "rows")? } else { 128 }
+            if rows == 0 || rows % 128 != 0 || rows > 1024 {
+                fail .ValidationFailed("rows must be a multiple of 128 in 128..1024")
+            }
+            if affine && (k_tiles % 8 != 0 || k_tiles > 256) {
+                fail .ValidationFailed("affine k_tiles must be a multiple of 8 <= 256")
+            }
+            if !affine && k_tiles > 256 {
+                fail .ValidationFailed("k_tiles must be <= 256")
+            }
+            let tiles_out = rows / 16
+            let words_per_tile: u64 = if is_fq4 { 32 } else { 16 }
+            let n_words = k_tiles * tiles_out * words_per_tile
+            let streams: Vec<u32> = Vec.with_capacity(n_words)
+            for _ in 0..n_words {
+                st = next_rand(mut st)
+                streams.push((st & 0xffffffff).to_u32())
+            }
+            let plain_x: Vec<f32> = Vec.with_capacity(k_tiles * 16)
+            for _ in 0..(k_tiles * 16) {
+                st = next_rand(mut st)
+                plain_x.push(rand_f32(st))
+            }
+            let sums: Vec<f32> = []
+            let scales: Vec<f32> = []
+            if affine {
+                for b in 0..(k_tiles / 8) {
+                    let s: f64 = 0.0
+                    for i in 0u64..128 { s += plain_x[b * 128 + i].to_f64() }
+                    sums.push(s.to_f32())
+                }
+                for r in 0..rows {
+                    let sc = 0.5 + 0.0625 * (r % 16).to_f32()
+                    scales.push(sc)
+                }
+            }
+            out_f32 = oracle_fitq(is_fq4, affine, streams.view_of(), plain_x.view_of(), sums.view_of(), scales.view_of(), rows, k_tiles)?
+        }
+    }
+
+    let hex_words: Vec<str> = Vec.with_capacity(out_f32.len())
+    for v in out_f32 {
+        hex_words.push(hex_u64_fixed(v.to_bits().to_u64(), 8))
+    }
+    OracleReport {
+        kernel: kernel_symbol(kind)
+        seed
+        rows
+        k_tiles
+        output_bits_hex: hex_words
+    }
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "list" {
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let items: Vec<KernelSummary> = []
+        for k in ALL_KERNELS {
+            let s = build_summary(k) catch { e => {
+                std.sys.Stdio.eprintln("error: ${std.text.show(e)}")
+                return 1
+            } }
+            items.push(s)
+        }
+        return write_line(std.json.encode(items))
+    }
+
+    if cmd == "code" || cmd == "cubin" || cmd == "listing" || cmd == "abi" {
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let kind = parse_kernel(args[1]) catch { e => {
+            std.sys.Stdio.eprintln("unknown kernel: ${std.text.show(e)}")
+            return 2
+        } }
+        if cmd == "code" {
+            let asm = compile_code(kind) catch { e => {
+                std.sys.Stdio.eprintln("error: ${std.text.show(e)}")
+                return 1
+            } }
+            return write_bytes(code_bytes(asm).view_of())
+        }
+        if cmd == "cubin" {
+            let bin = compile_cubin(kind) catch { e => {
+                std.sys.Stdio.eprintln("error: ${std.text.show(e)}")
+                return 1
+            } }
+            return write_bytes(bin.view_of())
+        }
+        if cmd == "listing" {
+            let asm = compile_code(kind) catch { e => {
+                std.sys.Stdio.eprintln("error: ${std.text.show(e)}")
+                return 1
+            } }
+            let text = format_listing(asm) catch { e => {
+                std.sys.Stdio.eprintln("error: ${std.text.show(e)}")
+                return 1
+            } }
+            return write_bytes(std.bytes.of_str(text))
+        }
+        let summary = build_summary(kind) catch { e => {
+            std.sys.Stdio.eprintln("error: ${std.text.show(e)}")
+            return 1
+        } }
+        return write_line(std.json.encode(summary))
+    }
+
+    if cmd == "oracle" {
+        if args.len() < 2 || args.len() > 5 {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let kind = parse_kernel(args[1]) catch { e => {
+            std.sys.Stdio.eprintln("unknown kernel: ${std.text.show(e)}")
+            return 2
+        } }
+        let rest = args[2..args.len()]
+        let rep = run_oracle_cmd(kind, rest) catch { e => {
+            std.sys.Stdio.eprintln("error: ${std.text.show(e)}")
+            return 2
+        } }
+        return write_line(std.json.encode(rep))
+    }
+
+    std.sys.Stdio.eprintln("unknown subcommand: $cmd")
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}

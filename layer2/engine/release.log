@@ -1,0 +1,421 @@
+Offline release after both cache fixes, 2026-12-28
+Command: engine/check.sh --with-serve
+The check ran in a private sandbox with a synthetic device and a loopback-only network. All faults and overheat messages were injected.
+An earlier invocation passed 72 service tests but the check script was edited while running and the output step exited 127:
+layer2/engine/check.sh: line 59: r: command not found
+That invocation provided no deliverables. The complete run below started from the updated script.
+ok: check
+query-v2 test scope=local release=true omitted=12 (use --all-reaching)
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+ok: built drm_ffi.main -> ./real
+ok: built decode.main -> ./scalar
+ok: built drm_ffi.main -> ./fake
+production binary: no fake hooks or NVIDIA library names; nonexistent node refused
+admission: 20 malformed requests, zero device calls; two different names for one device refused
+fq1p5: paired launches from upload and stored order agree with reference
+fq1p75: paired launches from upload and stored order agree with reference
+fq2: paired launches from upload and stored order agree with reference
+fq2p5: paired launches from upload and stored order agree with reference
+fq4: paired launches from upload and stored order agree with reference
+fq4p5: paired launches from upload and stored order agree with reference
+fq5: paired launches from upload and stored order agree with reference
+fq5p5: paired launches from upload and stored order agree with reference
+fq6: paired launches from upload and stored order agree with reference
+faults: scratch, y, bank, second die, second frame, last close all withhold the entire result
+tiles: 2048 x 256 attention, row and column splits, repeated and unsorted KV positions agree with integer oracle
+independent dense reference: 11 arrays, max relative L2 3.7755216e-06
+die 0: 200 weight addresses, 38 mappings including workspaces
+die 1: 40 weight addresses, 34 mappings including workspaces
+decoder: 36 launches with compute pending on the other die, {'dot': 40, 'scale': 36, 'input': 102, 'project': 102, 'mix': 4, 'rank': 4}
+decoder: scores and cache agree bitwise over two feeds, 134912 bytes, 288 launches
+decoder: sampled tokens [112, 11] agree, 432 launches including both generated tokens
+decoder: wrong finite projection, dot and rank, and peer fault all withhold the answer
+batch: causal KV selection agrees with scalar, partial gather withholds the entire trace
+serve: lease revoked with the first submission pending, no completion or subsequent reply
+serve: fresh lease required before open, clean QUIT and EOF, malformed or partial request retires the worker
+serve: repeated prompt and sample match scalar, CLEAR reuses weights, partial launch emits no tokens or later reply
+lease: the same scores at pace 100 in 4.3 s and at pace 40 in 10.2 s, 144 launches
+lease: revoked after 2.1 s, exit 1 after 2.3 s and 73 launches, no answer and no cleanup
+lease: above 100 after 2.1 s, exit 1 after 2.2 s and 67 launches, no answer and no cleanup
+lease: abandoned after 2.1 s, exit 1 after 2.7 s and 87 launches, no answer and no cleanup
+lease: exit 3 after 30.1 s for a call that never came back, no answer
+e058bd5018977fe82e4f08386ff212ea5aaad2ec0313ba5c8c93f22ceb4659d1  ./scalar
+dc0574379022f56ba2e8868bf99aa088465b3d940b8e2946c43618128909f79b  ./fake
+Python 3.14.10, tokenizers 1.0.0
+
+== test_chat, 10 tests
+test_choice (test_chat.Choosing.test_choice) ... ok
+test_twister (test_chat.Choosing.test_twister)
+The first and the ten thousandth number that the C++ standard names for mt19937. ... ok
+test_another_tokenizer (test_chat.Encoding.test_another_tokenizer) ... ok
+test_template (test_chat.Encoding.test_template) ... ok
+test_typed_markers_stay_text (test_chat.Encoding.test_typed_markers_stay_text) ... ok
+test_bad (test_chat.Requests.test_bad) ... ok
+test_good (test_chat.Requests.test_good) ... ok
+test_printed_scores_come_back (test_chat.Scores.test_printed_scores_come_back) ... ok
+test_characters_stay_whole (test_chat.Sending.test_characters_stay_whole) ... ok
+test_stop (test_chat.Sending.test_stop)
+Every way to cut a text into pieces gives the same, and no piece shows a part of the stop text. ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 1.705s
+
+OK
+
+== test_guard, 27 tests
+test_breach_before_the_worker (test_guard.Beginning.test_breach_before_the_worker) ... ok
+test_configuration (test_guard.Beginning.test_configuration) ... ok
+test_latch (test_guard.Beginning.test_latch) ... ok
+test_loading_has_a_limit (test_guard.Beginning.test_loading_has_a_limit) ... ok
+test_no_worker_before_a_lease (test_guard.Beginning.test_no_worker_before_a_lease) ... ok
+test_one_guard_for_a_card (test_guard.Beginning.test_one_guard_for_a_card) ... ok
+test_programs (test_guard.Beginning.test_programs) ... ok
+test_supervisor_that_gives_no_lease (test_guard.Beginning.test_supervisor_that_gives_no_lease) ... ok
+test_supervisor_that_is_not_believed (test_guard.Beginning.test_supervisor_that_is_not_believed) ... ok
+test_what_the_worker_gets (test_guard.Beginning.test_what_the_worker_gets) ... ok
+test_worker_that_is_another_one (test_guard.Beginning.test_worker_that_is_another_one) ... ok
+test_worker_that_never_opens (test_guard.Beginning.test_worker_that_never_opens) ... ok
+test_cards (test_guard.Cards.test_cards) ... ok
+test_native_needs_a_live_supervisor_of_the_same_board (test_guard.Cards.test_native_needs_a_live_supervisor_of_the_same_board) ... ok
+test_guard_that_is_killed (test_guard.End.test_guard_that_is_killed) ... ok
+test_latch_that_cannot_be_written (test_guard.End.test_latch_that_cannot_be_written)
+A full disk. The file still says `running`, so nothing starts again. ... ok
+test_lease_that_ends_while_the_worker_closes (test_guard.End.test_lease_that_ends_while_the_worker_closes)
+The worker is left alone until it has ended, and even an exit status of 0 doesn't hide the fault. ... ok
+test_server_that_leaves (test_guard.End.test_server_that_leaves) ... ok
+test_supervisor_that_does_not_end (test_guard.End.test_supervisor_that_does_not_end) ... ok
+test_worker_that_does_not_close (test_guard.End.test_worker_that_does_not_close) ... ok
+test_bad_lease (test_guard.Middle.test_bad_lease)
+In the middle of an operation and between two. The answer that was on its way goes nowhere. ... ok
+test_bad_worker (test_guard.Middle.test_bad_worker) ... ok
+test_clean_session (test_guard.Middle.test_clean_session) ... ok
+test_context (test_guard.Middle.test_context) ... ok
+test_first_operation_has_its_own_limit (test_guard.Middle.test_first_operation_has_its_own_limit) ... ok
+test_mistake_of_the_server (test_guard.Middle.test_mistake_of_the_server)
+The worker never sees such a line, and it is no fault of the card. ... ok
+test_word_that_nobody_asked_for (test_guard.Middle.test_word_that_nobody_asked_for) ... ok
+
+----------------------------------------------------------------------
+Ran 27 tests in 36.905s
+
+OK
+
+== test_session, 10 tests
+test_a_conversation_goes_on (test_session.Sessions.test_a_conversation_goes_on) ... ok
+test_a_different_conversation (test_session.Sessions.test_a_different_conversation)
+As long as the last one, or longer, and yet another. The worker has to forget. ... ok
+test_cancelled_prompt (test_session.Sessions.test_cancelled_prompt) ... ok
+test_fault_before_cached_reply (test_session.Sessions.test_fault_before_cached_reply) ... breach: die 1 reads 71 degrees
+ok
+test_fault_while_idle (test_session.Sessions.test_fault_while_idle) ... breach: die 1 reads 71 degrees
+ok
+test_guard_that_vanishes (test_session.Sessions.test_guard_that_vanishes) ... ok
+test_idle (test_session.Sessions.test_idle) ... ok
+test_one_at_a_time (test_session.Sessions.test_one_at_a_time) ... ok
+test_operator_who_ends_the_guard (test_session.Sessions.test_operator_who_ends_the_guard) ... ok
+test_refusal_is_no_fault (test_session.Sessions.test_refusal_is_no_fault) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 5.487s
+
+OK
+
+== test_server, 15 tests
+test_client_that_leaves (test_server.Http.test_client_that_leaves) ... ok
+test_end_during_an_answer (test_server.Http.test_end_during_an_answer) ... ok
+test_end_while_loading (test_server.Http.test_end_while_loading) ... ok
+test_fault_in_a_stream (test_server.Http.test_fault_in_a_stream) ... ok
+test_fault_whole (test_server.Http.test_fault_whole) ... ok
+test_half_a_body (test_server.Http.test_half_a_body) ... ok
+test_markers_are_never_answered (test_server.Http.test_markers_are_never_answered) ... ok
+test_native_needs_the_flag (test_server.Http.test_native_needs_the_flag) ... ok
+test_next_turn_continues (test_server.Http.test_next_turn_continues) ... ok
+test_no_supervisor_no_port (test_server.Http.test_no_supervisor_no_port) ... ok
+test_second_request_waits_for_nobody (test_server.Http.test_second_request_waits_for_nobody) ... ok
+test_thinking_stop_and_length (test_server.Http.test_thinking_stop_and_length) ... ok
+test_too_many_clients (test_server.Http.test_too_many_clients) ... ok
+test_who_may_ask (test_server.Http.test_who_may_ask) ... ok
+test_whole_and_streamed (test_server.Http.test_whole_and_streamed) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 23.308s
+
+OK
+
+== test_engine.Scalar, 5 tests
+test_chat (test_engine.Scalar.test_chat) ... ok
+test_context_to_the_end (test_engine.Scalar.test_context_to_the_end)
+The last token that fits is answered, and the worker is still well. ... ok
+test_lease_frozen (test_engine.Scalar.test_lease_frozen) ... ok
+test_lease_lost (test_engine.Scalar.test_lease_lost) ... ok
+test_scores_and_choices (test_engine.Scalar.test_scores_and_choices)
+The same twenty candidates after each token, and GENERATE's own choice, for prompts read in one piece or in several. ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 33.415s
+
+OK
+
+== test_engine.Simulated, 5 tests
+test_answer_and_its_faults (test_engine.Simulated.test_answer_and_its_faults)
+A good answer first. The number of its launches then says where the last step is, so that a fault in it comes after the ... ok
+test_chat (test_engine.Simulated.test_chat)
+Replay a one-token answer. Only the first request has to compute the prompt. ... ok
+test_lease_frozen (test_engine.Simulated.test_lease_frozen)
+The worker and the guard both see this one, at about the same time. Whoever is first, the lease is named as the reason. ... ok
+test_native_worker_without_a_lease (test_engine.Simulated.test_native_worker_without_a_lease)
+fitq-run itself refuses, so a guard that forgot the lease would get no answer either. ... ok
+test_scores_and_choices (test_engine.Simulated.test_scores_and_choices)
+The same twenty candidates after each token, and GENERATE's own choice, for prompts read in one piece or in several. ... fake: calls 38800, after hang 0, nonsense 0, launches 708, left: files 0, channels 0, handles 0, card maps 0, cpu maps 0
+ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 93.878s
+
+OK
+check.sh: all passed
+fitq-run: OK
+fitq-decode: OK
+
+9e4d8efaaa689d3b6edee3c431262c54023c4b344d4fc4c8fa28845cb97bca8e  fitq-run
+e058bd5018977fe82e4f08386ff212ea5aaad2ec0313ba5c8c93f22ceb4659d1  fitq-decode
+
+Independent small decoder comparison, engine/check-decode/check.sh
+ok: check
+decode/weights.blood:198:44: advice lint[silent_try_discard] (decode.Weights.close): discarded `try` result silently swallows any failure | fix: propagate with `?`, handle expected failures in `catch { ... }`, or log the error
+ok listed=0 picked=39 executed=39 passed=39 failed=0 skipped=0 refused=0
+ok: built decode.main -> ./decode-run
+seed 7, 13 tokens in 6 runs, 0 ties, matrices used by words a tile {'12': 6, '14': 7, '16': 7, '20': 7, '32': 7, '36': 7, '40': 7, '44': 6, '48': 4}
+  decode and the K80 engine 5.9e-06, decode and the oracle 5.9e-06
+seed 1, 10 tokens in 4 runs, 0 ties, matrices used by words a tile {'16': 20, '32': 21, '48': 19}
+  decode and the K80 engine 3.7e-06, decode and the oracle 3.3e-06
+seed 23, 14 tokens in 4 runs, 1 ties, matrices used by words a tile {'12': 11, '14': 11, '20': 10, '36': 10, '40': 10, '44': 10}
+  decode and the K80 engine 1.3e-05, decode and the oracle 1.2e-05
+a full context of 80, 70 tokens at once: decode and the K80 engine 3.5e-06
+serve: 5 sets of best tokens, 15 chosen tokens and a stop as the oracle has them, 12 lines that had to fail
+refusals: 8, each with exit 2 and nothing on standard output
+all as expected
+
+Earlier run before the cache fixes
+Offline build, 2026-12-28. No network, render nodes, NVIDIA libraries or checkpoint weights.
+engine/check.sh --with-serve test_chat test_guard test_server test_session test_engine.Scalar test_engine.Simulated.test_chat test_engine.Simulated.test_native_worker_without_a_lease
+Test messages about overheat and revoked leases are injected through the synthetic supervisor.
+ok: check
+ok: built drm_ffi.main -> ./real
+ok: built decode.main -> ./scalar
+ok: built drm_ffi.main -> ./fake
+production binary: no fake hooks or NVIDIA library names; nonexistent node refused
+admission: 20 malformed requests, zero device calls; two different names for one device refused
+fq1p5: paired launches from upload and stored order agree with reference
+fq1p75: paired launches from upload and stored order agree with reference
+fq2: paired launches from upload and stored order agree with reference
+fq2p5: paired launches from upload and stored order agree with reference
+fq4: paired launches from upload and stored order agree with reference
+fq4p5: paired launches from upload and stored order agree with reference
+fq5: paired launches from upload and stored order agree with reference
+fq5p5: paired launches from upload and stored order agree with reference
+fq6: paired launches from upload and stored order agree with reference
+faults: scratch, y, bank, second die, second frame, last close all withhold the entire result
+tiles: 2048 x 256 attention, row and column splits, repeated and unsorted KV positions agree with integer oracle
+independent dense reference: 11 arrays, max relative L2 3.7755216e-06
+die 0: 200 weight addresses, 38 mappings including workspaces
+die 1: 40 weight addresses, 34 mappings including workspaces
+decoder: 36 launches with compute pending on the other die, {'dot': 40, 'scale': 36, 'input': 102, 'project': 102, 'mix': 4, 'rank': 4}
+decoder: scores and cache agree bitwise over two feeds, 134912 bytes, 288 launches
+decoder: sampled tokens [112, 11] agree, 432 launches including both generated tokens
+decoder: wrong finite projection, dot and rank, and peer fault all withhold the answer
+batch: causal KV selection agrees with scalar, partial gather withholds the entire trace
+serve: lease revoked with the first submission pending, no completion or subsequent reply
+serve: fresh lease required before open, clean QUIT and EOF, malformed or partial request retires the worker
+serve: repeated prompt and sample match scalar, CLEAR reuses weights, partial launch emits no tokens or later reply
+e058bd5018977fe82e4f08386ff212ea5aaad2ec0313ba5c8c93f22ceb4659d1  ./scalar
+b3b291496cfd693bf653b2e60397cf8acd4705cfd25e28d809230dc6b5ea90f4  ./fake
+Python 3.14.10, tokenizers 1.0.0
+
+== test_chat, 10 tests
+test_choice (test_chat.Choosing.test_choice) ... ok
+test_twister (test_chat.Choosing.test_twister)
+The first and the ten thousandth number that the C++ standard names for mt19937. ... ok
+test_another_tokenizer (test_chat.Encoding.test_another_tokenizer) ... ok
+test_template (test_chat.Encoding.test_template) ... ok
+test_typed_markers_stay_text (test_chat.Encoding.test_typed_markers_stay_text) ... ok
+test_bad (test_chat.Requests.test_bad) ... ok
+test_good (test_chat.Requests.test_good) ... ok
+test_printed_scores_come_back (test_chat.Scores.test_printed_scores_come_back) ... ok
+test_characters_stay_whole (test_chat.Sending.test_characters_stay_whole) ... ok
+test_stop (test_chat.Sending.test_stop)
+Every way to cut a text into pieces gives the same, and no piece shows a part of the stop text. ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 2.866s
+
+OK
+
+== test_guard, 27 tests
+test_breach_before_the_worker (test_guard.Beginning.test_breach_before_the_worker) ... ok
+test_configuration (test_guard.Beginning.test_configuration) ... ok
+test_latch (test_guard.Beginning.test_latch) ... ok
+test_loading_has_a_limit (test_guard.Beginning.test_loading_has_a_limit) ... ok
+test_no_worker_before_a_lease (test_guard.Beginning.test_no_worker_before_a_lease) ... ok
+test_one_guard_for_a_card (test_guard.Beginning.test_one_guard_for_a_card) ... ok
+test_programs (test_guard.Beginning.test_programs) ... ok
+test_supervisor_that_gives_no_lease (test_guard.Beginning.test_supervisor_that_gives_no_lease) ... ok
+test_supervisor_that_is_not_believed (test_guard.Beginning.test_supervisor_that_is_not_believed) ... ok
+test_what_the_worker_gets (test_guard.Beginning.test_what_the_worker_gets) ... ok
+test_worker_that_is_another_one (test_guard.Beginning.test_worker_that_is_another_one) ... ok
+test_worker_that_never_opens (test_guard.Beginning.test_worker_that_never_opens) ... ok
+test_cards (test_guard.Cards.test_cards) ... ok
+test_native_needs_a_live_supervisor_of_the_same_board (test_guard.Cards.test_native_needs_a_live_supervisor_of_the_same_board) ... ok
+test_guard_that_is_killed (test_guard.End.test_guard_that_is_killed) ... ok
+test_latch_that_cannot_be_written (test_guard.End.test_latch_that_cannot_be_written)
+A full disk. The file still says `running`, so nothing starts again. ... ok
+test_lease_that_ends_while_the_worker_closes (test_guard.End.test_lease_that_ends_while_the_worker_closes)
+The worker is left alone until it has ended, and even an exit status of 0 doesn't hide the fault. ... ok
+test_server_that_leaves (test_guard.End.test_server_that_leaves) ... ok
+test_supervisor_that_does_not_end (test_guard.End.test_supervisor_that_does_not_end) ... ok
+test_worker_that_does_not_close (test_guard.End.test_worker_that_does_not_close) ... ok
+test_bad_lease (test_guard.Middle.test_bad_lease)
+In the middle of an operation and between two. The answer that was on its way goes nowhere. ... ok
+test_bad_worker (test_guard.Middle.test_bad_worker) ... ok
+test_clean_session (test_guard.Middle.test_clean_session) ... ok
+test_context (test_guard.Middle.test_context) ... ok
+test_first_operation_has_its_own_limit (test_guard.Middle.test_first_operation_has_its_own_limit) ... ok
+test_mistake_of_the_server (test_guard.Middle.test_mistake_of_the_server)
+The worker never sees such a line, and it is no fault of the card. ... ok
+test_word_that_nobody_asked_for (test_guard.Middle.test_word_that_nobody_asked_for) ... ok
+
+----------------------------------------------------------------------
+Ran 27 tests in 49.592s
+
+OK
+
+== test_server, 15 tests
+test_client_that_leaves (test_server.Http.test_client_that_leaves) ... ok
+test_end_during_an_answer (test_server.Http.test_end_during_an_answer) ... ok
+test_end_while_loading (test_server.Http.test_end_while_loading) ... ok
+test_fault_in_a_stream (test_server.Http.test_fault_in_a_stream) ... ok
+test_fault_whole (test_server.Http.test_fault_whole) ... ok
+test_half_a_body (test_server.Http.test_half_a_body) ... ok
+test_markers_are_never_answered (test_server.Http.test_markers_are_never_answered) ... ok
+test_native_needs_the_flag (test_server.Http.test_native_needs_the_flag) ... ok
+test_next_turn_continues (test_server.Http.test_next_turn_continues) ... ok
+test_no_supervisor_no_port (test_server.Http.test_no_supervisor_no_port) ... ok
+test_second_request_waits_for_nobody (test_server.Http.test_second_request_waits_for_nobody) ... ok
+test_thinking_stop_and_length (test_server.Http.test_thinking_stop_and_length) ... ok
+test_too_many_clients (test_server.Http.test_too_many_clients) ... ok
+test_who_may_ask (test_server.Http.test_who_may_ask) ... ok
+test_whole_and_streamed (test_server.Http.test_whole_and_streamed) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 35.782s
+
+OK
+
+== test_session, 10 tests
+test_a_conversation_goes_on (test_session.Sessions.test_a_conversation_goes_on) ... ok
+test_a_different_conversation (test_session.Sessions.test_a_different_conversation)
+As long as the last one, or longer, and yet another. The worker has to forget. ... ok
+test_cancelled_prompt (test_session.Sessions.test_cancelled_prompt) ... ok
+test_fault_before_cached_reply (test_session.Sessions.test_fault_before_cached_reply) ... breach: die 1 reads 71 degrees
+ok
+test_fault_while_idle (test_session.Sessions.test_fault_while_idle) ... breach: die 1 reads 71 degrees
+ok
+test_guard_that_vanishes (test_session.Sessions.test_guard_that_vanishes) ... ok
+test_idle (test_session.Sessions.test_idle) ... ok
+test_one_at_a_time (test_session.Sessions.test_one_at_a_time) ... ok
+test_operator_who_ends_the_guard (test_session.Sessions.test_operator_who_ends_the_guard) ... ok
+test_refusal_is_no_fault (test_session.Sessions.test_refusal_is_no_fault) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 7.165s
+
+OK
+
+== test_engine.Scalar, 5 tests
+test_chat (test_engine.Scalar.test_chat) ... ok
+test_context_to_the_end (test_engine.Scalar.test_context_to_the_end)
+The last token that fits is answered, and the worker is still well. ... ok
+test_lease_frozen (test_engine.Scalar.test_lease_frozen) ... ok
+test_lease_lost (test_engine.Scalar.test_lease_lost) ... ok
+test_scores_and_choices (test_engine.Scalar.test_scores_and_choices)
+The same twenty candidates after each token, and GENERATE's own choice, for prompts read in one piece or in several. ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 49.248s
+
+OK
+
+== test_engine.Simulated.test_chat, 1 tests
+test_chat (test_engine.Simulated.test_chat)
+Replay a one-token answer. Only the first request has to compute the prompt. ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 29.730s
+
+OK
+
+== test_engine.Simulated.test_native_worker_without_a_lease, 1 tests
+test_native_worker_without_a_lease (test_engine.Simulated.test_native_worker_without_a_lease)
+fitq-run itself refuses, so a guard that forgot the lease would get no answer either. ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 3.236s
+
+OK
+check.sh: all passed
+fitq-run: OK
+fitq-decode: OK
+Only NEEDED entry of each distributed worker: libc.so.6
+66119969ebece9dddc63d7e1509f42d76ddb1fe970e8dfd93005f16b247f59ee  fitq-run
+e058bd5018977fe82e4f08386ff212ea5aaad2ec0313ba5c8c93f22ceb4659d1  fitq-decode
+
+Remaining cases from the serving suite. Fresh build in the same order, with all three hashes verified.
+serve/check.sh --engine DIR test_engine.Simulated.test_scores_and_choices test_engine.Simulated.test_answer_and_its_faults test_engine.Simulated.test_lease_frozen
+ok: check
+ok: built drm_ffi.main -> ./real
+ok: built decode.main -> ./scalar
+ok: built drm_ffi.main -> ./fake
+66119969ebece9dddc63d7e1509f42d76ddb1fe970e8dfd93005f16b247f59ee  real
+e058bd5018977fe82e4f08386ff212ea5aaad2ec0313ba5c8c93f22ceb4659d1  scalar
+b3b291496cfd693bf653b2e60397cf8acd4705cfd25e28d809230dc6b5ea90f4  fake
+./scalar: OK
+./fake: OK
+e058bd5018977fe82e4f08386ff212ea5aaad2ec0313ba5c8c93f22ceb4659d1  ./scalar
+b3b291496cfd693bf653b2e60397cf8acd4705cfd25e28d809230dc6b5ea90f4  ./fake
+Python 3.14.10, tokenizers 1.0.0
+
+== test_engine.Simulated.test_scores_and_choices, 1 tests
+test_scores_and_choices (test_engine.Simulated.test_scores_and_choices)
+The same twenty candidates after each token, and GENERATE's own choice, for prompts read in one piece or in several. ... fake: calls 38800, after hang 0, nonsense 0, launches 708, left: files 0, channels 0, handles 0, card maps 0, cpu maps 0
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 22.960s
+
+OK
+
+== test_engine.Simulated.test_answer_and_its_faults, 1 tests
+test_answer_and_its_faults (test_engine.Simulated.test_answer_and_its_faults)
+A good answer first. The number of its launches then says where the last step is, so that a fault in it comes after the ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 55.448s
+
+OK
+
+== test_engine.Simulated.test_lease_frozen, 1 tests
+test_lease_frozen (test_engine.Simulated.test_lease_frozen)
+The worker and the guard both see this one, at about the same time. Whoever is first, the lease is named as the reason. ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 1.918s
+
+OK
+check.sh: all passed
+
+Pacing, revocation, expiry and hang checks with the same binaries and synthetic input, lease/check/service.py
+lease: the same scores at pace 100 in 6.1 s and at pace 40 in 14.9 s, 144 launches
+lease: revoked after 3.0 s, exit 1 after 3.1 s and 71 launches, no answer and no cleanup
+lease: above 100 after 3.0 s, exit 1 after 3.1 s and 73 launches, no answer and no cleanup
+lease: abandoned after 3.0 s, exit 1 after 3.6 s and 91 launches, no answer and no cleanup
+lease: exit 3 after 30.1 s for a call that never came back, no answer

@@ -1,0 +1,81 @@
+namespace submission
+
+// Copies by the card itself, for memory of the card that the CPU has no good way into. The words are those of NVIDIA's last driver
+// for this card: numbers from its cla0b5.h, order and data from uvm_kepler_ce.c. reference/copy.sh runs that very code and compares.
+//
+// That driver has two ways to order copies. Unless told otherwise it puts a wait and a barrier of the channel behind each. Here it is
+// the other one, that of its test_non_pipelined: nothing between the copies, and a flush with the number at the end, which is how each of
+// its pushes ends.
+//
+// nouveau only logs a copy that the engine refuses (gk104_ce_intr_launcherr), and the number behind it comes all the same. So the number
+// says that the card came past here, not that anything was copied. Whoever needs to know looks at the bytes.
+
+/// KEPLER_DMA_COPY_A, the only copy class that nouveau has for a Kepler.
+pub const COPY_CLASS: u32 = 0xa0b5
+/// Where the copy engine beside the graphics engine listens (cla06fsubch.h).
+const COPY_SUBCHANNEL: u64 = 4
+
+/// SET_SEMAPHORE_A, SET_SEMAPHORE_B and SET_SEMAPHORE_PAYLOAD.
+const COPY_FENCE: u64 = 0x240
+/// LAUNCH_DMA. It acts on what came before it.
+const COPY_LAUNCH: u64 = 0x300
+/// OFFSET_IN_UPPER, OFFSET_IN_LOWER, OFFSET_OUT_UPPER and OFFSET_OUT_LOWER.
+const COPY_ADDRESSES: u64 = 0x400
+/// LINE_LENGTH_IN.
+const COPY_LENGTH: u64 = 0x418
+
+/// One line of bytes from one virtual address to another. NON_PIPELINED: it does not begin before the last copy is over.
+const COPY_RUN: u32 = 0x182
+/// No copy, but one word for the number, and before it a flush of all that was copied. A flush on a copy itself would do nothing
+/// (nvbugs 1709888, says uvm_kepler_ce.c).
+const COPY_RELEASE: u32 = 0xc
+
+/// So many bytes from one address of the context to another.
+@derive(Copy, Eq, Show)
+pub struct Blit {
+    pub from: u64
+    pub to: u64
+    pub bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum BadCopy {
+    /// Nothing to copy, or more than 32 bits can say.
+    Size(u64)
+    /// Below 4 GiB or past 40 bits, as in `plan`.
+    OutOfRange(u64)
+    Misaligned(u64)
+    /// A copy onto a part of itself or onto the number.
+    Overlap(u64)
+    /// 0 stands for "not yet".
+    Zero
+}
+
+/// Commands that do one copy after the other, so each finds what the ones before it wrote. When all of it has arrived, where the CPU
+/// looks as well, `number` is written to the four bytes at `fence`. Nothing is left over from one use to the next.
+pub fn copy_commands(list: [Blit], fence: u64, number: u32) -> Vec<u8> fails { BadCopy } {
+    if number == 0 { fail .Zero }
+    if fence % 4 != 0 { fail .Misaligned(fence) }
+    in_range(fence, 4)?
+    let out = std.bytes.Bytes.new()
+    to_copier(mut out, OBJECT, [COPY_CLASS])
+    for b in list {
+        if b.bytes == 0 || b.bytes > std.u32.MAX.to_u64() { fail .Size(b.bytes) }
+        in_range(b.from, b.bytes)?
+        in_range(b.to, b.bytes)?
+        if b.from < b.to + b.bytes && b.to < b.from + b.bytes || b.to < fence + 4 && fence < b.to + b.bytes { fail .Overlap(b.to) }
+        to_copier(mut out, COPY_ADDRESSES, [high(b.from), low(b.from), high(b.to), low(b.to)])
+        to_copier(mut out, COPY_LENGTH, [b.bytes.to_u32()])
+        to_copier(mut out, COPY_LAUNCH, [COPY_RUN])
+    }
+    to_copier(mut out, COPY_FENCE, [high(fence), low(fence), number])
+    to_copier(mut out, COPY_LAUNCH, [COPY_RELEASE])
+    out.into_vec()
+}
+
+priv fn in_range(at: u64, bytes: u64) fails { BadCopy } { if at < FLOOR || at >= TOP || bytes > TOP - at { fail .OutOfRange(at) } }
+
+priv fn to_copier(mut out: std.bytes.Bytes, method: u64, data: [u32]) {
+    out.push_u32_le(CONSECUTIVE << 29 | (data.len() << 16 | COPY_SUBCHANNEL << 13 | method / 4).to_u32())
+    for d in data { out.push_u32_le(d) }
+}

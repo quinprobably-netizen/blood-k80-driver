@@ -1,0 +1,1931 @@
+/// Unified dual-die Tesla K80 owner directly over real `cuda.Api` FFI.
+///
+/// One `K80` instance owns BOTH GK210 dies:
+/// - Both CUDA contexts (switching cleanly via `cuCtxSetCurrent`), modules, function handles & thread limits
+/// - Explicit `CU_STREAM_NON_BLOCKING` streams (`stream_main` + optional `stream_side`) and host-polled events
+/// - One 16-byte-aligned VRAM bank per die (`cuMemAlloc_v2`, verified against `cuMemGetInfo_v2` minus headroom)
+/// - One fixed-size pinned host slab per die (`cuMemAllocHost_v2`: `STAGE` + scalar/batch exchange slots)
+/// - Chunked async uploads & downloads on `stream_main` (removing the 16 MiB cap so 289 MiB `lm_head` fits)
+/// - Dual-die FITQ2 projections, dual-die scalar & 2D batch host exchanges, and inter-stream fork/join
+/// - Fail-closed process-wide quarantine once work has touched either die, or clean reverse-order release when drained.
+namespace k80
+
+priv struct DieState {
+    dev: i32
+    ctx: u64
+    fitq_mod: u64
+    res_mod: u64
+    fn_input: u64
+    fn_input2: u64
+    fn_project: [u64; 9]
+    fn_project2: [u64; 9]
+    max_threads: [u32; 9]
+    stream_main: u64
+    stream_side: u64
+    experts: Vec<ExpertStream>
+    ev_done: u64
+    ev_forked: u64
+    ev_caught: u64
+    // Three distinct exchange event handles per stream:
+    //   0 = current download, 1 = upload slot A, 2 = upload slot B
+    // Paired with a single `next_side` toggle across both scalar and batch modes so a live `prior`
+    // upload's CUDA event can never be clobbered by a newly started exchange.
+    ev_xchg: [u64; 3]
+    bank_base: u64
+    bank_bytes: u64
+    bank_used: u64
+    pinned: cuda.Pinned
+    side_pending: bool
+    // Work on stream_main still needing a wait outside the tracked exchange.
+    main_pending: bool
+}
+
+priv fn empty_die() -> DieState {
+    DieState {
+        dev: cuda.INVALID_DEVICE, ctx: 0, fitq_mod: 0, res_mod: 0,
+        fn_input: 0,
+        fn_input2: 0,
+        fn_project: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        fn_project2: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        max_threads: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        stream_main: 0, stream_side: 0, experts: [],
+        ev_done: 0, ev_forked: 0, ev_caught: 0,
+        ev_xchg: [0, 0, 0],
+        bank_base: 0, bank_bytes: 0, bank_used: 16,
+        pinned: cuda.Pinned.empty(),
+        side_pending: false,
+        main_pending: false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExchangeOp { Download, Upload }
+
+@derive(Copy, Eq, Show)
+pub struct ExchangeTicket {
+    pub generation: u64
+    pub serial: u64
+    pub die: Die
+    pub op: ExchangeOp
+    pub slot: u64
+}
+
+@derive(Copy, Eq)
+priv enum XchgPhase { Idle, Downloading, Visible, Uploading, Arrived }
+
+@derive(Copy, Eq)
+priv enum PriorUpload {
+    None
+    Pending(ExchangeTicket)
+    Complete(ExchangeTicket)
+}
+
+priv struct ExchangeState {
+    number: u64
+    // Single toggle shared across scalar and batch modes so pipelined mixed exchanges never alias
+    // `ev_xchg[1 + active_side]` with an in-flight `prior` upload.
+    next_side: u64
+    active_side: u64
+    rows: u64
+    edge: Edge
+    regions: [Region; 2]
+    phase: [XchgPhase; 2]
+    // Indexed by destination die. A later event may prove completion before
+    // the caller collects this result, even after the current uploads arrive.
+    prior: [PriorUpload; 2]
+}
+
+priv fn ExchangeState.prior_pending(x: ExchangeState) -> bool {
+    (x.prior[0] is .Pending(_)) || (x.prior[1] is .Pending(_))
+}
+
+priv fn idle_exchange() -> ExchangeState {
+    let empty = Region { offset: 0, bytes: 0 }
+    ExchangeState {
+        number: 0, next_side: 0, active_side: 0,
+        rows: 0, edge: .Router, regions: [empty, empty],
+        phase: [.Idle, .Idle], prior: [.None, .None]
+    }
+}
+
+pub struct K80 {
+    priv generation: u64
+    priv format: RowFormat
+    priv kernels: KernelSet
+    // Exactly two entries. A linear Vec allows consuming each slab on exit.
+    priv dies: Vec<DieState>
+    priv pinned_layout: PinnedLayout
+    priv current_die: i32
+    priv wait_timeout_ms: u64
+    priv last_wait_ms: u64
+    priv lease: LeaseSource
+    priv last_pace: u32
+    priv rest: Rest
+    priv live: bool
+    priv closed: bool
+    priv xchg: ExchangeState
+    priv chunks_uploaded: [u64; 2]
+    priv chunks_downloaded: [u64; 2]
+}
+
+priv fn drv(step: str, r: Result<u64, cuda.Refused>) -> u64 fails { Fault } {
+    match r {
+        .Ok(v) => v
+        .Err(e) => fail .Driver { step: step.clone(), code: e.code }
+    }
+}
+
+priv fn drv_unit(step: str, r: Result<(), cuda.Refused>) fails { Fault } {
+    match r {
+        .Ok(_) => {}
+        .Err(e) => fail .Driver { step: step.clone(), code: e.code }
+    }
+}
+
+priv fn drv_i32(step: str, r: Result<i32, cuda.Refused>) -> i32 fails { Fault } {
+    match r {
+        .Ok(v) => v
+        .Err(e) => fail .Driver { step: step.clone(), code: e.code }
+    }
+}
+
+priv fn non_zero(what: str, handle: u64) -> u64 fails { Fault } {
+    if handle == 0 { fail .HollowHandle(what.clone()) }
+    handle
+}
+
+priv fn check_lease_source(source: LeaseSource) -> u32 needs { cuda.Api } fails { Fault } {
+    let reading = match source {
+        .ControlPage(page) => {
+            page.read() catch {
+                cuda.Refused { .. } => fail .LeaseExpired { pace: 0, age_ms: MAX_LEASE_AGE_MS }
+            }
+        }
+        .Snapshot { pace, age_ms } => cuda.LeaseReading { pace, age_ms }
+    }
+    if reading.pace == 0 || reading.pace > 100 || reading.age_ms >= MAX_LEASE_AGE_MS {
+        fail .LeaseExpired { pace: reading.pace, age_ms: reading.age_ms }
+    }
+    reading.pace
+}
+
+/// Immediately latches process-wide quarantine and seals this handle without freeing in-flight GPU state.
+pub fn K80.quarantine(mut k: K80) needs { cuda.Api } {
+    k.closed = true
+    cuda.quarantine()
+}
+
+pub fn K80.generation(k: K80) -> u64 { k.generation }
+pub fn K80.bank_bytes(k: K80, die: Die) -> u64 { k.dies[die.index()].bank_bytes }
+pub fn K80.bank_used(k: K80, die: Die) -> u64 { k.dies[die.index()].bank_used }
+pub fn K80.bank_base(k: K80, die: Die) -> u64 { k.dies[die.index()].bank_base }
+pub fn K80.stage_bytes(k: K80) -> u64 { k.pinned_layout.stage_bytes }
+pub fn K80.last_pace(k: K80) -> u32 { k.last_pace }
+pub fn K80.chunks_uploaded(k: K80, die: Die) -> u64 { k.chunks_uploaded[die.index()] }
+pub fn K80.chunks_downloaded(k: K80, die: Die) -> u64 { k.chunks_downloaded[die.index()] }
+
+pub fn K80.set_lease(mut k: K80, lease: LeaseSource) { k.lease = lease }
+
+/// Reads and validates the live telemetry lease, returning the current allowed pace percentage (1..=100)
+/// for callers implementing `rest.hpp` joule/duty-cycle pacing. Quarantines on expiry once live.
+pub fn K80.lease_pace(mut k: K80) -> u32 needs { cuda.Api } fails { Fault } {
+    k.ensure_ready()?
+}
+
+/// Reserves `bytes` (rounded up to 16-byte alignment) from `die`'s single VRAM bank.
+pub fn K80.reserve_bank(mut k: K80, die: Die, bytes: u64) -> Region fails { Fault } {
+    if k.closed || bytes == 0 { fail .Bounds("invalid bank reservation") }
+    let i = die.index()
+    let aligned = align16(bytes)?
+    if aligned > k.dies[i].bank_bytes || k.dies[i].bank_used > k.dies[i].bank_bytes - aligned {
+        fail .OutOfMemory {
+            die,
+            need: aligned,
+            free: k.dies[i].bank_bytes - k.dies[i].bank_used
+        }
+    }
+    let offset = k.dies[i].bank_used
+    k.dies[i].bank_used += aligned
+    Region { offset, bytes: aligned }
+}
+
+/// Plans and reserves a FITQ2 matrix half inside `die`'s VRAM bank.
+pub fn K80.reserve_part(
+    mut k: K80,
+    die: Die,
+    code: u64,
+    rows: u64,
+    cols: u64,
+    split: u64,
+    masked: bool
+) -> PartPlan fails { Fault } {
+    if k.closed { fail .Order("device closed") }
+    check_split(k.kernels, split)?
+    let i = die.index()
+    let plan = plan_rows(k.format, code, rows, cols, split, masked, k.dies[i].bank_used)?
+    if plan.end_offset > k.dies[i].bank_bytes {
+        fail .OutOfMemory {
+            die,
+            need: plan.end_offset - k.dies[i].bank_used,
+            free: k.dies[i].bank_bytes - k.dies[i].bank_used
+        }
+    }
+    k.dies[i].bank_used = plan.end_offset
+    plan
+}
+
+priv fn K80.ensure_ready(mut k: K80) -> u32 needs { cuda.Api } fails { Fault } {
+    if cuda.quarantined() {
+        k.closed = true
+        fail .Quarantined
+    }
+    if k.closed { fail .Order("device already closed") }
+    let pace = check_lease_source(k.lease) catch {
+        why => {
+            if k.live { k.quarantine() }
+            fail why
+        }
+    }
+    k.last_pace = pace
+    pace
+}
+
+priv fn K80.fail_live(mut k: K80, why: Fault) -> Fault needs { cuda.Api } {
+    if k.live { k.quarantine() }
+    why.clone()
+}
+
+priv fn K80.select(mut k: K80, die: Die) needs { cuda.Api } fails { Fault } {
+    let want = die.ordinal()
+    if k.current_die != want {
+        let ctx = k.dies[die.index()].ctx
+        if ctx == 0 { fail k.fail_live(.Order("missing context")) }
+        drv_unit("cuCtxSetCurrent", try cuda.set_current(ctx)) catch {
+            why => fail k.fail_live(why)
+        }
+        k.current_die = want
+        // The lease can end while CUDA switches. Callers submit right after this, without another look.
+        let _ = k.ensure_ready()?
+    }
+}
+
+/// Clean reverse-order teardown of everything allocated so far on one die.
+/// Only called before `live` (setup rollback) or during `close()` once both dies are drained.
+/// If `cuCtxSetCurrent` fails, skips context-scoped resource frees and only attempts `cuCtxDestroy_v2`.
+priv fn teardown_die(mut d: DieState) -> Result<(), cuda.Refused> needs { cuda.Api } {
+    let first_err: Result<(), cuda.Refused> = .Ok(())
+    if d.ctx != 0 {
+        let sel = try cuda.set_current(d.ctx)
+        if sel is .Err(e) {
+            first_err = .Err(e)
+        } else {
+            for n in 0..d.experts.len() {
+                let pair = d.experts[d.experts.len() - 1 - n]
+                let event = try cuda.event_destroy(pair.done)
+                if event is .Err(e) && first_err.is_ok() { first_err = .Err(e) }
+                let stream = try cuda.stream_destroy(pair.stream)
+                if stream is .Err(e) && first_err.is_ok() { first_err = .Err(e) }
+            }
+            for slot in 0..3 {
+                let idx = 2 - slot
+                if d.ev_xchg[idx] != 0 {
+                    let r = try cuda.event_destroy(d.ev_xchg[idx])
+                    d.ev_xchg[idx] = 0
+                    if r is .Err(e) && first_err.is_ok() { first_err = .Err(e) }
+                }
+            }
+            if d.ev_caught != 0 {
+                let r = try cuda.event_destroy(d.ev_caught)
+                d.ev_caught = 0
+                if r is .Err(e) && first_err.is_ok() { first_err = .Err(e) }
+            }
+            if d.ev_forked != 0 {
+                let r = try cuda.event_destroy(d.ev_forked)
+                d.ev_forked = 0
+                if r is .Err(e) && first_err.is_ok() { first_err = .Err(e) }
+            }
+            if d.ev_done != 0 {
+                let r = try cuda.event_destroy(d.ev_done)
+                d.ev_done = 0
+                if r is .Err(e) && first_err.is_ok() { first_err = .Err(e) }
+            }
+            if d.stream_side != 0 {
+                let r = try cuda.stream_destroy(d.stream_side)
+                d.stream_side = 0
+                if r is .Err(e) && first_err.is_ok() { first_err = .Err(e) }
+            }
+            if d.stream_main != 0 {
+                let r = try cuda.stream_destroy(d.stream_main)
+                d.stream_main = 0
+                if r is .Err(e) && first_err.is_ok() { first_err = .Err(e) }
+            }
+            if d.pinned.is_allocated() {
+                let pinned = std.mem.replace(mut d.pinned, cuda.Pinned.empty())
+                let r = try cuda.free_host(move pinned)
+                if r is .Err(e) && first_err.is_ok() { first_err = .Err(e) }
+            }
+            if d.bank_base != 0 {
+                let r = try cuda.free(d.bank_base)
+                d.bank_base = 0
+                if r is .Err(e) && first_err.is_ok() { first_err = .Err(e) }
+            }
+            if d.res_mod != 0 {
+                let r = try cuda.unload_module(d.res_mod)
+                d.res_mod = 0
+                if r is .Err(e) && first_err.is_ok() { first_err = .Err(e) }
+            }
+            if d.fitq_mod != 0 {
+                let r = try cuda.unload_module(d.fitq_mod)
+                d.fitq_mod = 0
+                if r is .Err(e) && first_err.is_ok() { first_err = .Err(e) }
+            }
+        }
+        let r = try cuda.destroy_context(d.ctx)
+        d.ctx = 0
+        if r is .Err(e) && first_err.is_ok() { first_err = .Err(e) }
+    }
+    first_err
+}
+
+priv fn K80.rollback(mut k: K80, why: Fault) -> Fault needs { cuda.Api } {
+    k.closed = true
+    let clean = true
+    for rev in 0..2 {
+        let idx = 1 - rev
+        let r = teardown_die(mut k.dies[idx])
+        if r.is_err() { clean = false }
+    }
+    if !clean { cuda.quarantine() }
+    why.clone()
+}
+
+priv fn init_one_die(mut d: DieState, die: Die, cfg: Config, pinned_layout: PinnedLayout, kernels: KernelSet) needs { cuda.Api } fails { Fault } {
+    let i = die.index()
+    let ord = die.ordinal()
+    let dev = drv_i32("cuDeviceGet", try cuda.device(ord))?
+    if dev == cuda.INVALID_DEVICE { fail .HollowHandle("cuDeviceGet") }
+    d.dev = dev
+
+    let major = drv_i32("cuDeviceGetAttribute(major)", try cuda.attribute(dev, cuda.COMPUTE_CAPABILITY_MAJOR))?
+    let minor = drv_i32("cuDeviceGetAttribute(minor)", try cuda.attribute(dev, cuda.COMPUTE_CAPABILITY_MINOR))?
+    if major != 3 || minor != 7 { fail .BadDevice("expected GK210 compute capability 3.7") }
+    if cfg.check_pci_bus {
+        let bus = drv_i32("cuDeviceGetAttribute(pci_bus)", try cuda.attribute(dev, cuda.PCI_BUS_ID))?
+        if bus != 3 + ord { fail .BadDevice("expected GK210 at PCI bus 03/04") }
+    }
+
+    let ctx = non_zero("cuCtxCreate_v2", drv("cuCtxCreate_v2", try cuda.create_context(dev, cfg.ctx_flags))?)?
+    d.ctx = ctx
+
+    let fitq_mod = match cfg.fitq_module {
+        .File(path) => non_zero("cuModuleLoad", drv("cuModuleLoad", try cuda.load_module_file(path))?)?
+        .Bytes(image) | .S30(image) => non_zero("cuModuleLoadData(fitq)", drv("cuModuleLoadData", try cuda.load_module(image.view_of()))?)?
+    }
+    d.fitq_mod = fitq_mod
+
+    if cfg.resident_cubin is .Some(res_img) {
+        d.res_mod = non_zero("cuModuleLoadData(resident)", drv("cuModuleLoadData", try cuda.load_module(res_img.view_of()))?)?
+    }
+
+    let packed = cfg.fitq_module is .S30(_)
+    let compat = kernels.is_compat()
+    let input = if compat { "fitq_compat_input" } else if packed { "fitq_s30_input" } else { "fitq_input" }
+    d.fn_input = non_zero("cuModuleGetFunction($input)", drv("cuModuleGetFunction", try cuda.find_function(fitq_mod, input))?)?
+    if kernels.has_pairs() {
+        let input2 = if compat { "fitq_compat_input2" } else { "fitq_input2" }
+        d.fn_input2 = non_zero("cuModuleGetFunction($input2)", drv("cuModuleGetFunction", try cuda.find_function(fitq_mod, input2))?)?
+        let ilim = drv_i32("cuFuncGetAttribute", try cuda.func_attribute(d.fn_input2, cuda.FUNC_MAX_THREADS_PER_BLOCK))?
+        if ilim < 32 { fail .BadDevice("paired input kernel max threads per block < 32") }
+    }
+    for code in cfg.codes {
+        if code >= 9 { fail .Bounds("FITQ2 code out of range") }
+        let kname = if compat { compat_project_kernel_name(code)? } else if packed { "fitq_s30_project_${code_name(code)?}" } else { project_kernel_name(code)? }
+        let f = non_zero(kname.clone(), drv("cuModuleGetFunction", try cuda.find_function(fitq_mod, kname))?)?
+        let lim = drv_i32("cuFuncGetAttribute", try cuda.func_attribute(f, cuda.FUNC_MAX_THREADS_PER_BLOCK))?
+        if lim < 32 { fail .BadDevice("kernel max threads per block < 32") }
+        d.fn_project[code] = f
+        if kernels.has_pairs() {
+            let pname = if compat { compat_pair_project_kernel_name(code)? } else { pair_project_kernel_name(code)? }
+            let pf = non_zero(pname.clone(), drv("cuModuleGetFunction", try cuda.find_function(fitq_mod, pname))?)?
+            let plim = drv_i32("cuFuncGetAttribute", try cuda.func_attribute(pf, cuda.FUNC_MAX_THREADS_PER_BLOCK))?
+            if plim < 32 { fail .BadDevice("paired kernel max threads per block < 32") }
+            d.fn_project2[code] = pf
+            d.max_threads[code] = std.num.min(lim.to_u32(), plim.to_u32())
+        } else {
+            d.max_threads[code] = lim.to_u32()
+        }
+    }
+
+    d.stream_main = non_zero("cuStreamCreate(main)", drv("cuStreamCreate", try cuda.stream_create(cuda.STREAM_NON_BLOCKING))?)?
+    if cfg.two_streams {
+        d.stream_side = non_zero("cuStreamCreate(side)", drv("cuStreamCreate", try cuda.stream_create(cuda.STREAM_NON_BLOCKING))?)?
+        d.ev_forked = non_zero("cuEventCreate(forked)", drv("cuEventCreate", try cuda.event_create(cuda.EVENT_DISABLE_TIMING))?)?
+        d.ev_caught = non_zero("cuEventCreate(caught)", drv("cuEventCreate", try cuda.event_create(cuda.EVENT_DISABLE_TIMING))?)?
+    }
+    d.ev_done = non_zero("cuEventCreate(done)", drv("cuEventCreate", try cuda.event_create(cuda.EVENT_DISABLE_TIMING))?)?
+    for slot in 0..3 {
+        d.ev_xchg[slot] = non_zero("cuEventCreate(xchg)", drv("cuEventCreate", try cuda.event_create(cuda.EVENT_DISABLE_TIMING))?)?
+    }
+
+    let info = match (try cuda.mem_info()) {
+        .Ok(v) => v
+        .Err(e) => fail .Driver { step: "cuMemGetInfo_v2", code: e.code }
+    }
+    if info.total == 0 || info.free > info.total { fail .HollowHandle("cuMemGetInfo_v2") }
+    let need_bank = align16(cfg.bank_bytes[i])?
+    if need_bank < 16 || need_bank > MAX_DIE_VRAM { fail .Bounds("invalid bank_bytes") }
+    if cfg.headroom_bytes > info.free || need_bank > info.free - cfg.headroom_bytes {
+        let need_total = if cfg.headroom_bytes > std.u64.MAX - need_bank {
+            std.u64.MAX
+        } else {
+            need_bank + cfg.headroom_bytes
+        }
+        fail .OutOfMemory { die, need: need_total, free: info.free }
+    }
+
+    let bank = non_zero("cuMemAlloc_v2", drv("cuMemAlloc_v2", try cuda.alloc(need_bank))?)?
+    // Assign before alignment check so rollback() always frees `bank` if misaligned.
+    d.bank_base = bank
+    d.bank_bytes = need_bank
+    d.bank_used = 16
+    if bank % 16 != 0 { fail .Bounds("device bank not 16-byte aligned") }
+
+    drv_unit("cuMemAllocHost_v2", try cuda.alloc_host(mut d.pinned, pinned_layout.total_bytes))?
+    if !d.pinned.is_allocated() { fail .HollowHandle("cuMemAllocHost_v2") }
+    if d.pinned.base() % 16 != 0 { fail .Bounds("pinned host slab not 16-byte aligned") }
+}
+
+/// Opens BOTH GK210 dies under one authoritative real-FFI owner.
+/// If any setup step fails before work is queued, everything already allocated is cleanly torn down
+/// (or quarantined if teardown itself fails).
+pub fn K80.open(cfg: Config) -> K80 needs { cuda.Api } fails { Fault } {
+    if cuda.quarantined() { fail .Quarantined }
+    open_dies(cfg, row_format(cfg.fitq_module)?, .Nvidia)?
+}
+
+/// `K80.open` for the kernels of our own compiler. `cfg.fitq_module` must be `.Bytes` of the image
+/// that `QEPLER_SHA256` names. Anything else is refused before cuInit. Everything after that is the same
+/// as with v4c, except that a part has a split of 0 or 1.
+pub fn K80.open_qepler(cfg: Config) -> K80 needs { cuda.Api } fails { Fault } {
+    if cuda.quarantined() { fail .Quarantined }
+    check_qepler(cfg.fitq_module)?
+    open_dies(cfg, .V4c, .Qepler)?
+}
+
+/// `K80.open_qepler` for the one-vector exact-order compat image (`QEPLER_COMPAT_SHA256`, `fitq_compat_*` symbols).
+/// Refuses the default image and any path or S30 source before cuInit.
+pub fn K80.open_qepler_compat(cfg: Config) -> K80 needs { cuda.Api } fails { Fault } {
+    if cuda.quarantined() { fail .Quarantined }
+    check_qepler_compat(cfg.fitq_module)?
+    open_dies(cfg, .V4c, .QeplerCompat)?
+}
+
+/// `K80.open_qepler` for the 20-kernel default paired image (`QEPLER_PAIRED_SHA256`).
+pub fn K80.open_qepler_paired(cfg: Config) -> K80 needs { cuda.Api } fails { Fault } {
+    if cuda.quarantined() { fail .Quarantined }
+    check_qepler_paired(cfg.fitq_module)?
+    open_dies(cfg, .V4c, .QeplerPaired)?
+}
+
+/// `K80.open_qepler` for the 20-kernel exact-order compat paired image (`QEPLER_COMPAT_PAIRED_SHA256`).
+pub fn K80.open_qepler_compat_paired(cfg: Config) -> K80 needs { cuda.Api } fails { Fault } {
+    if cuda.quarantined() { fail .Quarantined }
+    check_qepler_compat_paired(cfg.fitq_module)?
+    open_dies(cfg, .V4c, .QeplerCompatPaired)?
+}
+
+priv fn open_dies(cfg: Config, format: RowFormat, kernels: KernelSet) -> K80 needs { cuda.Api } fails { Fault } {
+    let pace = check_lease_source(cfg.lease)?
+    let pinned_layout = PinnedLayout.new(cfg.stage_bytes, cfg.batch_enabled)?
+    if cfg.wait_timeout_ms == 0 { fail .Bounds("wait_timeout_ms must be > 0") }
+
+    drv_unit("cuInit", try cuda.init())?
+    let count = drv_i32("cuDeviceGetCount", try cuda.device_count())?
+    if count != 2 { fail .BadDevice("Tesla K80 requires exactly 2 GK210 dies") }
+
+    let dies = Vec.new_linear<DieState>()
+    for _ in 0..2 { dies.push_linear(empty_die()) }
+    let dev = K80 {
+        generation: cfg.generation,
+        format,
+        kernels,
+        dies,
+        pinned_layout,
+        current_die: -1,
+        wait_timeout_ms: cfg.wait_timeout_ms,
+        last_wait_ms: 0,
+        lease: cfg.lease,
+        last_pace: pace,
+        rest: Rest.new(),
+        live: false,
+        closed: false,
+        xchg: idle_exchange(),
+        chunks_uploaded: [0, 0],
+        chunks_downloaded: [0, 0]
+    }
+
+    errdefer K80.release(move dev)
+    for die in [Die.Zero, .One] {
+        let p = check_lease_source(dev.lease) catch {
+            why => fail dev.rollback(why)
+        }
+        dev.last_pace = p
+        init_one_die(mut dev.dies[die.index()], die, cfg, pinned_layout, kernels) catch {
+            why => fail dev.rollback(why)
+        }
+        dev.current_die = die.ordinal()
+    }
+    let p0 = dev.dies[0].pinned.base()
+    let p1 = dev.dies[1].pinned.base()
+    if p0 < p1 + pinned_layout.total_bytes && p1 < p0 + pinned_layout.total_bytes {
+        fail dev.rollback(.Bounds("die pinned slabs overlap"))
+    }
+    dev
+}
+
+/// Defer immediately after open. Call close explicitly to report teardown
+/// faults on success. An early return must still close or quarantine the owner.
+pub fn K80.release(move k: K80) needs { cuda.Api } {
+    if !k.closed { let _ = (try k.close()).is_ok() }
+    let K80 { dies, .. } = move k
+    Vec.drain_with(move dies) { move d =>
+        let DieState { pinned, .. } = move d
+        // Empty after normal teardown. Quarantine forbids any driver calls.
+        let _ = (try cuda.free_host(move pinned)).is_ok()
+    }
+}
+
+/// Resolves an arbitrary function name in either the FITQ module (`resident = false`) or the
+/// secondary resident module (`resident = true`) on `die`.
+pub fn K80.find_function(mut k: K80, die: Die, name: str, resident: bool) -> u64 needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    k.select(die)?
+    let mod_h = if resident { k.dies[die.index()].res_mod } else { k.dies[die.index()].fitq_mod }
+    if mod_h == 0 { fail k.fail_live(.Order("module not loaded")) }
+    let f = drv("cuModuleGetFunction", try cuda.find_function(mod_h, name)) catch {
+        why => fail k.fail_live(why)
+    }
+    if f == 0 { fail k.fail_live(.HollowHandle("cuModuleGetFunction")) }
+    f
+}
+
+// --- Chunked async host <-> device transfers on stream_main (NO 16 MiB cap) ----------------------
+
+priv fn K80.begin_upload(mut k: K80, die: Die, offset: u64, bytes: u64) needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    let i = die.index()
+    if k.dies[i].side_pending { fail k.fail_live(.Order("upload while side stream is unjoined")) }
+    if offset > k.dies[i].bank_bytes || bytes > k.dies[i].bank_bytes - offset {
+        fail .Bounds("upload exceeds device bank")
+    }
+    if bytes == 0 { return }
+    k.select(die)?
+    k.live = true
+}
+
+/// Recheck the lease after CPU packing, then drain DMA before the caller can overwrite STAGE.
+priv fn K80.send_stage(mut k: K80, die: Die, offset: u64, bytes: u64) needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    let i = die.index()
+    k.dies[i].main_pending = true
+    let pinned: view cuda.Pinned = k.dies[i].pinned
+    drv_unit(
+        "cuMemcpyHtoDAsync_v2(upload)",
+        try cuda.copy_in_async(k.dies[i].bank_base + offset, pinned,
+            k.pinned_layout.stage_off, bytes, k.dies[i].stream_main)
+    ) catch {
+        why => fail k.fail_live(why)
+    }
+    k.wait_die(die)?
+    k.chunks_uploaded[i] += 1
+}
+
+/// Raw bytes, already in device order.
+pub fn K80.upload_chunked(mut k: K80, die: Die, bank_offset: u64, data: [u8]) needs { cuda.Api } fails { Fault } {
+    k.begin_upload(die, bank_offset, data.len())?
+    let done: u64 = 0
+    while done < data.len() {
+        let pinned: view cuda.Pinned = k.dies[die.index()].pinned
+        let n = std.num.min(k.pinned_layout.stage_bytes, data.len() - done)
+        drv_unit("pinned.write", try pinned.write(k.pinned_layout.stage_off, data[done..(done + n)])) catch {
+            why => fail k.fail_live(why)
+        }
+        k.send_stage(die, bank_offset + done, n)?
+        done += n
+    }
+}
+
+/// Upload words already in device order without making a full-size byte copy.
+pub fn K80.upload_u32_chunked(mut k: K80, die: Die, bank_offset: u64, words: [u32]) needs { cuda.Api } fails { Fault } {
+    if words.len() > std.u64.MAX / 4 { fail .Bounds("word count overflow") }
+    k.begin_upload(die, bank_offset, words.len() * 4)?
+    let done: u64 = 0
+    while done < words.len() {
+        let pinned: view cuda.Pinned = k.dies[die.index()].pinned
+        let n = std.num.min(k.pinned_layout.stage_bytes / 4, words.len() - done)
+        drv_unit("pinned.write_u32", try pinned.write_u32(k.pinned_layout.stage_off, words[done..(done + n)])) catch {
+            why => fail k.fail_live(why)
+        }
+        k.send_stage(die, bank_offset + 4 * done, 4 * n)?
+        done += n
+    }
+}
+
+/// Upload one contiguous matrix half in stored (v1-v3) order. Only the temporary
+/// chunk is reordered, so shared model words can be used again on the other die.
+pub fn K80.upload_stored_streams(
+    mut k: K80, die: Die, p: PartPlan, words: [u32]
+) needs { cuda.Api } fails { Fault } {
+    k.check_part(die, p)?
+    if words.len() != p.streams_bytes / 4 { fail .Bounds("bad stored stream length") }
+    if p.code == 2 || p.code == 4 || p.code == 8 {
+        k.upload_u32_chunked(die, p.streams, words)?
+        return
+    }
+
+    // Every 128 rows x 16 columns is independent. Never split a wide format's
+    // eight-tile slab, even when the pinned window is not a multiple of it.
+    let slab = 8 * TILE_WORDS[p.code]
+    let capacity = k.stage_bytes() / 4 / slab * slab
+    let chunk: Vec<u32> = Vec.with_capacity(std.num.min(capacity, words.len()))
+    let done: u64 = 0
+    while done < words.len() {
+        let _ = k.ensure_ready()?
+        let n = std.num.min(capacity, words.len() - done)
+        chunk.clear()
+        for w in words[done..(done + n)] { chunk.push(w) }
+        reorder_streams(mut chunk, n / slab * 128, 16, p.code)?
+        k.upload_u32_chunked(die, p.streams + 4 * done, chunk.view_of())?
+        done += n
+    }
+}
+
+/// Zeroes `bytes` in `die`'s VRAM bank in chunks of at most `STAGE` bytes on `stream_main`,
+/// waiting after every chunk so `STAGE` is never overwritten while DMA is in flight.
+pub fn K80.zero_bank(mut k: K80, die: Die, bank_offset: u64, bytes: u64) needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    let i = die.index()
+    if k.dies[i].side_pending { fail k.fail_live(.Order("zero_bank while side stream is unjoined")) }
+    if bank_offset > k.dies[i].bank_bytes || bytes > k.dies[i].bank_bytes - bank_offset {
+        fail .Bounds("zero_bank exceeds device bank")
+    }
+    if bytes == 0 { return }
+    k.select(die)?
+    k.live = true
+
+    let stage = k.pinned_layout.stage_bytes
+    let stage_off = k.pinned_layout.stage_off
+    let pinned: view cuda.Pinned = k.dies[i].pinned
+    let base = k.dies[i].bank_base
+    let stream = k.dies[i].stream_main
+    let first = std.num.min(stage, bytes)
+    drv_unit("pinned.zero", try pinned.zero(stage_off, first)) catch {
+        why => fail k.fail_live(why)
+    }
+    let done: u64 = 0
+    while done < bytes {
+        let _ = k.ensure_ready()?
+        let n = std.num.min(stage, bytes - done)
+        k.dies[i].main_pending = true
+        let slab: view cuda.Pinned = k.dies[i].pinned
+        drv_unit(
+            "cuMemcpyHtoDAsync_v2(zero)",
+            try cuda.copy_in_async(base + bank_offset + done, slab, stage_off, n, stream)
+        ) catch {
+            why => fail k.fail_live(why)
+        }
+        k.wait_die(die)?
+        k.chunks_uploaded[i] += 1
+        done += n
+    }
+}
+
+/// Fills `words` 32-bit words in `die`'s VRAM bank with `word` (e.g. UNWRITTEN NaN sentinel) via
+/// chunked `cuMemcpyHtoDAsync_v2` on `stream_main`, draining every chunk (including the final one)
+/// so subsequent callers may safely reuse `STAGE`.
+pub fn K80.fill_bank_u32_async(mut k: K80, die: Die, bank_offset: u64, word: u32, words: u64) needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    let i = die.index()
+    if k.dies[i].side_pending { fail k.fail_live(.Order("fill_bank_u32 while side stream is unjoined")) }
+    if bank_offset % 4 != 0 || words > std.u64.MAX / 4 { fail .Bounds("fill_bank_u32 alignment") }
+    let total = words * 4
+    if bank_offset > k.dies[i].bank_bytes || total > k.dies[i].bank_bytes - bank_offset {
+        fail .Bounds("fill_bank_u32 exceeds device bank")
+    }
+    if words == 0 { return }
+    k.select(die)?
+    k.live = true
+
+    let stage_words = k.pinned_layout.stage_bytes / 4
+    let stage_off = k.pinned_layout.stage_off
+    let base = k.dies[i].bank_base
+    let stream = k.dies[i].stream_main
+    let done_words: u64 = 0
+    while done_words < words {
+        let _ = k.ensure_ready()?
+        let chunk_words = std.num.min(stage_words, words - done_words)
+        k.dies[i].main_pending = true
+        let pinned: view cuda.Pinned = k.dies[i].pinned
+        drv_unit("pinned.fill_u32", try pinned.fill_u32(stage_off, word, chunk_words)) catch {
+            why => fail k.fail_live(why)
+        }
+        drv_unit(
+            "cuMemcpyHtoDAsync_v2(fill)",
+            try cuda.copy_in_async(base + bank_offset + done_words * 4, pinned, stage_off, chunk_words * 4, stream)
+        ) catch {
+            why => fail k.fail_live(why)
+        }
+        k.wait_die(die)?
+        done_words += chunk_words
+    }
+}
+
+/// Check every timestamp, including the initial one, before subtracting.
+/// A rollback can still be later than the start of the current wait.
+priv fn K80.wait_clock(mut k: K80) -> u64 needs { cuda.Api } fails { Fault } {
+    let now = cuda.monotonic_ms()
+    if now == 0 { fail k.fail_live(.Timeout("monotonic clock unavailable")) }
+    if now < k.last_wait_ms { fail k.fail_live(.Timeout("monotonic clock regressed")) }
+    k.last_wait_ms = now
+    now
+}
+
+// A successful query can return late. Check the same deadline on every
+// reply, before accepting completion or starting dependent work.
+priv fn K80.check_deadline(mut k: K80, start: u64, message: str) needs { cuda.Api } fails { Fault } {
+    if k.wait_clock()? - start > k.wait_timeout_ms { fail k.fail_live(.Timeout(message.clone())) }
+}
+
+/// Records `ev_done` on `die`'s `stream_main` and polls `cuEventQuery` with lease + timeout enforcement.
+pub fn K80.wait_die(mut k: K80, die: Die) needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    let i = die.index()
+    if k.dies[i].side_pending { fail k.fail_live(.Order("wait while side stream is unjoined")) }
+    k.select(die)?
+    let ev = k.dies[i].ev_done
+    let stream = k.dies[i].stream_main
+    drv_unit("cuEventRecord", try cuda.event_record(ev, stream)) catch {
+        why => fail k.fail_live(why)
+    }
+    let t0 = k.wait_clock()?
+    loop {
+        let _ = k.ensure_ready()?
+        k.select(die)?
+        let st = match (try cuda.event_query(ev)) {
+            .Ok(s) => s
+            .Err(e) => fail k.fail_live(.Driver { step: "cuEventQuery", code: e.code })
+        }
+        k.check_deadline(t0, "GPU die wait timed out")?
+        if st == .Complete {
+            let _ = k.ensure_ready()?
+            k.dies[i].main_pending = false
+            return
+        }
+    }
+}
+
+/// Records `ev_done` on BOTH dies and polls both to completion under one shared deadline & lease loop.
+pub fn K80.sync_both(mut k: K80) needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    for die in [Die.Zero, .One] {
+        let i = die.index()
+        if k.dies[i].side_pending { fail k.fail_live(.Order("sync while side stream is unjoined")) }
+        k.select(die)?
+        drv_unit("cuEventRecord", try cuda.event_record(k.dies[i].ev_done, k.dies[i].stream_main)) catch {
+            why => fail k.fail_live(why)
+        }
+    }
+    let done = [false, false]
+    let t0 = k.wait_clock()?
+    while !(done[0] && done[1]) {
+        let _ = k.ensure_ready()?
+        for die in [Die.Zero, .One] {
+            let i = die.index()
+            if !done[i] {
+                k.select(die)?
+                let st = match (try cuda.event_query(k.dies[i].ev_done)) {
+                    .Ok(s) => s
+                    .Err(e) => fail k.fail_live(.Driver { step: "cuEventQuery", code: e.code })
+                }
+                k.check_deadline(t0, "dual-die sync timed out")?
+                let _ = k.ensure_ready()?
+                if st == .Complete {
+                    done[i] = true
+                    k.dies[i].main_pending = false
+                }
+            }
+        }
+    }
+}
+
+/// Downloads `bytes` from `die`'s VRAM bank at `bank_offset` in chunks of at most `STAGE` bytes
+/// using `cuMemcpyDtoHAsync_v2` + polled `ev_done` per chunk.
+pub fn K80.download_chunked(mut k: K80, die: Die, bank_offset: u64, bytes: u64) -> Vec<u8> needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    let i = die.index()
+    if k.dies[i].side_pending { fail k.fail_live(.Order("download while side stream is unjoined")) }
+    if bank_offset > k.dies[i].bank_bytes || bytes > k.dies[i].bank_bytes - bank_offset {
+        fail .Bounds("download exceeds device bank")
+    }
+    let out: Vec<u8> = Vec.with_capacity(bytes)
+    if bytes == 0 { return out }
+    k.select(die)?
+    k.live = true
+
+    let stage = k.pinned_layout.stage_bytes
+    let stage_off = k.pinned_layout.stage_off
+    let base = k.dies[i].bank_base
+    let stream = k.dies[i].stream_main
+    let done: u64 = 0
+    while done < bytes {
+        let _ = k.ensure_ready()?
+        let n = std.num.min(stage, bytes - done)
+        k.dies[i].main_pending = true
+        let pinned: view cuda.Pinned = k.dies[i].pinned
+        drv_unit("cuMemcpyDtoHAsync_v2", try cuda.copy_out_async(pinned, stage_off, base + bank_offset + done, n, stream)) catch {
+            why => fail k.fail_live(why)
+        }
+        k.wait_die(die)?
+        let buf: Vec<u8> = Vec.filled(n, 0u8)
+        let ready: view cuda.Pinned = k.dies[i].pinned
+        drv_unit("pinned.read", try ready.read(stage_off, mut buf)) catch {
+            why => fail k.fail_live(why)
+        }
+        for b in buf { out.push(b) }
+        k.chunks_downloaded[i] += 1
+        done += n
+    }
+    out
+}
+
+// --- Kernel launches & inter-stream fork/join ----------------------------------------------------
+
+/// Launches a kernel with up to 32 64-bit parameter slots on `die`'s main or side stream.
+pub fn K80.launch_u64(
+    mut k: K80,
+    die: Die,
+    on_side: bool,
+    function: u64,
+    grid: [u32; 3],
+    block: [u32; 3],
+    shared_bytes: u32,
+    args: [u64]
+) needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    let i = die.index()
+    if function == 0 { fail k.fail_live(.Bounds("null kernel function")) }
+    let stream = if on_side {
+        if !k.dies[i].side_pending || k.dies[i].stream_side == 0 {
+            fail k.fail_live(.Order("side launch outside fork"))
+        }
+        k.dies[i].stream_side
+    } else {
+        k.dies[i].main_pending = true
+        k.dies[i].stream_main
+    }
+    k.select(die)?
+    k.live = true
+    drv_unit("cuLaunchKernel", try cuda.launch_u64(function, grid, block, shared_bytes, stream, args)) catch {
+        why => fail k.fail_live(why)
+    }
+}
+
+/// Begins an inter-stream fork on `die`: records `ev_forked` on `stream_main` and makes `stream_side`
+/// wait on it via `cuStreamWaitEvent` (matching grouped/device.hpp::fork()).
+pub fn K80.fork_begin(mut k: K80, die: Die) needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    let i = die.index()
+    if k.dies[i].stream_side == 0 { fail .Order("two_streams not enabled") }
+    if k.dies[i].side_pending { fail k.fail_live(.Order("nested fork")) }
+    k.select(die)?
+    k.live = true
+    drv_unit("cuEventRecord(forked)", try cuda.event_record(k.dies[i].ev_forked, k.dies[i].stream_main)) catch {
+        why => fail k.fail_live(why)
+    }
+    drv_unit("cuStreamWaitEvent(side)", try cuda.stream_wait_event(k.dies[i].stream_side, k.dies[i].ev_forked, 0)) catch {
+        why => fail k.fail_live(why)
+    }
+    k.dies[i].side_pending = true
+}
+
+/// Marks the end of side-stream launches (`ev_caught` on `stream_side`) and makes `stream_main` wait on it.
+pub fn K80.fork_join(mut k: K80, die: Die) needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    let i = die.index()
+    if !k.dies[i].side_pending { fail k.fail_live(.Order("fork_join without active fork")) }
+    k.select(die)?
+    drv_unit("cuEventRecord(caught)", try cuda.event_record(k.dies[i].ev_caught, k.dies[i].stream_side)) catch {
+        why => fail k.fail_live(why)
+    }
+    drv_unit("cuStreamWaitEvent(main)", try cuda.stream_wait_event(k.dies[i].stream_main, k.dies[i].ev_caught, 0)) catch {
+        why => fail k.fail_live(why)
+    }
+    k.dies[i].side_pending = false
+    k.dies[i].main_pending = true
+}
+
+// --- Unified Dual-Die FITQ2 Projection -----------------------------------------------------------
+
+priv fn K80.check_part(k: K80, die: Die, plan: PartPlan) fails { Fault } {
+    if plan.format != k.format { fail .Bounds("part and module formats differ") }
+    check_split(k.kernels, plan.split)?
+    validate_part_plan(plan, k.dies[die.index()].bank_bytes)?
+}
+
+priv fn K80.check_weights(k: K80, die: Die, plan: WeightPlan) fails { Fault } {
+    if plan.format != k.format { fail .Bounds("weights and module formats differ") }
+    check_split(k.kernels, plan.split)?
+    validate_weight_plan(plan, k.dies[die.index()].bank_bytes)?
+}
+
+priv fn K80.check_ws_pair(k: K80, die: Die, w: WeightPlan, ws: WorkspaceSlot, vectors: u64) fails { Fault } {
+    k.check_weights(die, w)?
+    validate_workspace(ws, k.dies[die.index()].bank_bytes)?
+    if ws.vectors < vectors || w.rows > ws.max_rows || w.cols > ws.max_cols {
+        fail .Bounds("workspace too small for projection")
+    }
+    if ranges_overlap(w.streams, w.end_offset, ws.x, ws.end_offset) {
+        fail .Bounds("workspace overlaps weights")
+    }
+}
+
+/// Pack complete 480-byte groups directly into the existing stage. send_stage
+/// validates the lease and drains each transfer before the stage is reused.
+priv fn K80.upload_s30_at(
+    mut k: K80, die: Die, scales_off: u64, rows: u64, scales: [u32], signs: [u32], mask: [u8]
+) needs { cuda.Api } fails { Fault } {
+    k.begin_upload(die, scales_off, rows / 128 * S30_BYTES)?
+    let capacity = k.stage_bytes() / S30_BYTES
+    let block: [u8; 480] = [0; 480]
+    let done: u64 = 0
+    while done < rows / 128 {
+        let groups = std.num.min(capacity, rows / 128 - done)
+        for slot in 0..groups {
+            let row = (done + slot) * 128
+            let start = std.num.min(row, mask.len())
+            let stop = std.num.min(row + 128, mask.len())
+            pack_s30(scales[row..(row+128)], signs[(row/32)..(row/32+4)], mask[start..stop], mut block)
+            let pinned: view cuda.Pinned = k.dies[die.index()].pinned
+            drv_unit("pinned.write(s30)", try pinned.write(k.pinned_layout.stage_off + slot*S30_BYTES, block)) catch {
+                why => fail k.fail_live(why)
+            }
+        }
+        k.send_stage(die, scales_off + done*S30_BYTES, groups*S30_BYTES)?
+        done += groups
+    }
+}
+
+priv fn K80.upload_metadata_core(
+    mut k: K80,
+    die: Die,
+    rows: u64,
+    cols: u64,
+    scales_off: u64,
+    input_signs_off: u64,
+    output_signs_off: u64,
+    mask_off: u64,
+    mask_bytes: u64,
+    scales: [u32],
+    input_signs: [u32],
+    output_signs: [u32],
+    mask: [u8]
+) needs { cuda.Api } fails { Fault } {
+    if scales.len() != rows { fail .Bounds("bad scales") }
+    if input_signs.len() != cols / 32 { fail .Bounds("bad input_signs") }
+    if output_signs.len() != rows / 32 { fail .Bounds("bad output_signs") }
+    if mask.len() != mask_bytes { fail .Bounds("bad mask length") }
+    check_metadata(k.format, scales, mask)?
+    if k.format == .S30 {
+        k.upload_s30_at(die, scales_off, rows, scales, output_signs, mask)?
+        k.upload_u32_chunked(die, input_signs_off, input_signs)?
+        return
+    }
+    k.upload_u32_chunked(die, scales_off, scales)?
+    k.upload_u32_chunked(die, input_signs_off, input_signs)?
+    k.upload_u32_chunked(die, output_signs_off, output_signs)?
+    if mask_off != 0 {
+        k.upload_chunked(die, mask_off, mask)?
+    }
+}
+
+/// Uploads one FITQ2 matrix half's static tensors (scales, input_signs, output_signs, optional mask).
+pub fn K80.upload_part_metadata(
+    mut k: K80,
+    die: Die,
+    plan: PartPlan,
+    scales: [u32],
+    input_signs: [u32],
+    output_signs: [u32],
+    mask: [u8]
+) needs { cuda.Api } fails { Fault } {
+    k.check_part(die, plan)?
+    k.upload_metadata_core(
+        die, plan.rows, plan.cols, plan.scales, plan.input_signs, plan.output_signs, plan.mask, plan.mask_bytes,
+        scales, input_signs, output_signs, mask
+    )?
+}
+
+/// Uploads one weights-only FITQ2 matrix half's static tensors.
+pub fn K80.upload_weight_metadata(
+    mut k: K80,
+    die: Die,
+    plan: WeightPlan,
+    scales: [u32],
+    input_signs: [u32],
+    output_signs: [u32],
+    mask: [u8]
+) needs { cuda.Api } fails { Fault } {
+    k.check_weights(die, plan)?
+    k.upload_metadata_core(
+        die, plan.rows, plan.cols, plan.scales, plan.input_signs, plan.output_signs, plan.mask, plan.mask_bytes,
+        scales, input_signs, output_signs, mask
+    )?
+}
+
+priv fn K80.clock_seconds(mut k: K80) -> f64 needs { cuda.Api } fails { Fault } {
+    let ns = cuda.Api.monotonic_ns()
+    if ns == 0 { fail k.fail_live(.Timeout("monotonic clock unavailable")) }
+    ns.to_f64() * 1e-9
+}
+
+/// This standalone operation returns to a caller that might do unrelated work
+/// next. Pay its remaining debt before returning, counting download time as idle.
+priv fn K80.settle_projection(mut k: K80) needs { cuda.Api } fails { Fault } {
+    let _ = k.lease_pace()?
+    let now = k.clock_seconds()?
+    if now < k.rest.ended { fail k.fail_live(.Timeout("monotonic clock regressed")) }
+    let left = k.rest.settle(now)
+    while left > 0.0 {
+        // As in forward.hpp::idle, never sleep more than 10 ms between lease checks.
+        let slice = std.num.min(left, 0.01)
+        let ns = std.f64.ceil(slice * 1e9).to_u32()
+        if cuda.Api.sleep_ns(ns) != 0 { fail k.fail_live(.Timeout("projection rest interrupted")) }
+        let _ = k.lease_pace()?
+        left -= slice
+    }
+}
+
+/// Runs one dual-die FITQ2 projection round (`fitq_input` + `fitq_project_<code>`) across BOTH dies:
+/// 1. Validates both `PartPlan`s against device bank bounds, alignments, and finite input `x`.
+/// 2. Poisons `y` and `scratch` on both dies with `UNWRITTEN` NaN sentinel (draining `STAGE` per chunk).
+/// 3. Uploads `x` on `stream_main`, launches `fitq_input` and `fitq_project_<code>` on `stream_main`.
+/// 4. Charges each die for its own weights over one shared interval, or Qepler kernels for that interval, and
+///    pays the remaining rest after downloading and validating `y`. A revoked lease suppresses the result.
+pub fn K80.run_dual_projection(mut k: K80, plans: [PartPlan; 2], x: [u32]) -> Vec<u32> needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    let blocks: [[u32; 3]; 2] = [[0, 0, 0], [0, 0, 0]]
+    let shared: [u32; 2] = [0, 0]
+    for die in [Die.Zero, .One] {
+        let i = die.index()
+        if k.dies[i].side_pending { fail k.fail_live(.Order("projection while side stream is unjoined")) }
+        k.check_part(die, plans[i])?
+        let p = plans[i].clone()
+        if k.dies[i].fn_project[p.code] == 0 { fail .Order("projection code not loaded on die") }
+        let (block, bytes) = projection_block(k.kernels, p, k.dies[i].max_threads[p.code])?
+        blocks[i] = block
+        shared[i] = bytes
+    }
+    if plans[0].cols != plans[1].cols || plans[0].code != plans[1].code {
+        fail .Bounds("mismatched dual-die part shapes")
+    }
+    if x.len() != plans[0].cols || !all_finite_words(x) { fail .Bounds("invalid input x") }
+
+    let code = plans[0].code
+    // Prepare both dies first. Host staging must not be counted as active kernel time.
+    for die in [Die.Zero, .One] {
+        let p = plans[die.index()].clone()
+        k.fill_bank_u32_async(die, p.y, UNWRITTEN, p.rows)?
+        k.fill_bank_u32_async(die, p.scratch, UNWRITTEN, p.cols + 128)?
+        k.upload_u32_chunked(die, p.x, x)?
+    }
+
+    let pace = k.lease_pace()?
+    let began = k.clock_seconds()?
+    for die in [Die.Zero, .One] {
+        let i = die.index()
+        let p = plans[i].clone()
+        let fn_proj = k.dies[i].fn_project[code]
+        let base = k.dies[i].bank_base
+        k.launch_u64(die, false, k.dies[i].fn_input, [(p.cols / 128).to_u32(), 1, 1], [32, 1, 1], 0, part_args(p, base, true))?
+        k.launch_u64(die, false, fn_proj, [(p.rows / 128).to_u32(), 1, 1], blocks[i], shared[i], part_args(p, base, false))?
+    }
+
+    k.sync_both()?
+    let ended = k.clock_seconds()?
+    if ended < began { fail k.fail_live(.Timeout("monotonic clock regressed")) }
+    // The energy table was measured with NVIDIA's kernels. Without a charge, `worked` rests by the time taken.
+    if k.kernels == .Nvidia {
+        for die in [Die.Zero, .One] {
+            let i = die.index()
+            k.rest.add_projection(die, (plans[i].rows * plans[i].cols).to_f64(), code, false)
+        }
+    }
+    k.rest.worked(began, ended, pace)
+
+    let result = k.projection_words(plans)?
+    k.settle_projection()?
+    result
+}
+
+priv fn K80.projection_words(mut k: K80, plans: [PartPlan; 2]) -> Vec<u32> needs { cuda.Api } fails { Fault } {
+    let total_rows = plans[0].rows + plans[1].rows
+    let result: Vec<u32> = Vec.with_capacity(total_rows)
+    for die in [Die.Zero, .One] {
+        let p = plans[die.index()].clone()
+        let raw = k.download_chunked(die, p.y, p.y_bytes)?
+        if raw.len() != p.y_bytes || !all_finite_le_bytes(raw.view_of()) {
+            fail k.fail_live(.OutputInvalid("non-finite or unwritten output in projection"))
+        }
+        for r in 0..p.rows {
+            let w = raw[4 * r].to_u32()
+                | (raw[4 * r + 1].to_u32() << 8)
+                | (raw[4 * r + 2].to_u32() << 16)
+                | (raw[4 * r + 3].to_u32() << 24)
+            result.push(w)
+        }
+    }
+    result
+}
+
+priv fn ws_args(w: WeightPlan, ws: WorkspaceSlot, base: u64, input: bool) -> [u64; 10] {
+    let sign = if w.output_signs == 0 { 0 } else { base + w.output_signs }
+    let mask = if w.mask == 0 { 0 } else { base + w.mask }
+    let y = if input { 0 } else { base + ws.y }
+    [base + w.streams, base + w.scales, base + w.input_signs, sign, mask, base + ws.x, y, base + ws.scratch, w.rows, w.cols]
+}
+
+priv fn K80.download_ws_words(mut k: K80, weights: [WeightPlan; 2], ws: [WorkspaceSlot; 2]) -> Vec<u32> needs { cuda.Api } fails { Fault } {
+    let total_rows = weights[0].rows + weights[1].rows
+    let result: Vec<u32> = Vec.with_capacity(total_rows)
+    for die in [Die.Zero, .One] {
+        let i = die.index()
+        let rows = weights[i].rows
+        let bytes = rows * 4
+        let raw = k.download_chunked(die, ws[i].y, bytes)?
+        if raw.len() != bytes || !all_finite_le_bytes(raw.view_of()) {
+            fail k.fail_live(.OutputInvalid("non-finite or unwritten output in projection"))
+        }
+        for r in 0..rows {
+            let w = raw[4 * r].to_u32()
+                | (raw[4 * r + 1].to_u32() << 8)
+                | (raw[4 * r + 2].to_u32() << 16)
+                | (raw[4 * r + 3].to_u32() << 24)
+            result.push(w)
+        }
+    }
+    result
+}
+
+/// Runs one dual-die FITQ2 projection using weights-only plans and a shared activation workspace slot.
+pub fn K80.run_dual_projection_ws(
+    mut k: K80, weights: [WeightPlan; 2], ws: [WorkspaceSlot; 2], x: [u32]
+) -> Vec<u32> needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    let blocks: [[u32; 3]; 2] = [[0, 0, 0], [0, 0, 0]]
+    let shared: [u32; 2] = [0, 0]
+    for die in [Die.Zero, .One] {
+        let i = die.index()
+        if k.dies[i].side_pending { fail k.fail_live(.Order("projection while side stream is unjoined")) }
+        k.check_ws_pair(die, weights[i], ws[i], 1)?
+        let w = weights[i]
+        if k.dies[i].fn_project[w.code] == 0 { fail .Order("projection code not loaded on die") }
+        let (block, bytes) = projection_block_shape(k.kernels, w.rows, w.cols, w.split, k.dies[i].max_threads[w.code])?
+        blocks[i] = block
+        shared[i] = bytes
+    }
+    if weights[0].cols != weights[1].cols || weights[0].code != weights[1].code {
+        fail .Bounds("mismatched dual-die weight shapes")
+    }
+    if x.len() != weights[0].cols || !all_finite_words(x) { fail .Bounds("invalid input x") }
+
+    let code = weights[0].code
+    for die in [Die.Zero, .One] {
+        let i = die.index()
+        let w = weights[i]
+        let slot = ws[i]
+        k.fill_bank_u32_async(die, slot.y, UNWRITTEN, w.rows)?
+        k.fill_bank_u32_async(die, slot.scratch, UNWRITTEN, w.cols + 128)?
+        k.upload_u32_chunked(die, slot.x, x)?
+    }
+
+    let pace = k.lease_pace()?
+    let began = k.clock_seconds()?
+    for die in [Die.Zero, .One] {
+        let i = die.index()
+        let w = weights[i]
+        let slot = ws[i]
+        let fn_proj = k.dies[i].fn_project[code]
+        let base = k.dies[i].bank_base
+        k.launch_u64(die, false, k.dies[i].fn_input, [(w.cols / 128).to_u32(), 1, 1], [32, 1, 1], 0, ws_args(w, slot, base, true))?
+        k.launch_u64(die, false, fn_proj, [(w.rows / 128).to_u32(), 1, 1], blocks[i], shared[i], ws_args(w, slot, base, false))?
+    }
+
+    k.sync_both()?
+    let ended = k.clock_seconds()?
+    if ended < began { fail k.fail_live(.Timeout("monotonic clock regressed")) }
+    if k.kernels == .Nvidia {
+        for die in [Die.Zero, .One] {
+            let i = die.index()
+            k.rest.add_projection(die, (weights[i].rows * weights[i].cols).to_f64(), code, false)
+        }
+    }
+    k.rest.worked(began, ended, pace)
+
+    let result = k.download_ws_words(weights, ws)?
+    k.settle_projection()?
+    result
+}
+
+priv fn ws_pair_args(w: WeightPlan, ws: WorkspaceSlot, base: u64, input: bool) -> [u64; 12] {
+    let sign = if w.output_signs == 0 { 0 } else { base + w.output_signs }
+    let mask = if w.mask == 0 { 0 } else { base + w.mask }
+    let y = if input { 0 } else { base + ws.y }
+    [base + w.streams, base + w.scales, base + w.input_signs, sign, mask, base + ws.x, y, base + ws.scratch, w.rows, w.cols, 0, 2]
+}
+
+priv fn K80.download_ws_pair_words(mut k: K80, weights: [WeightPlan; 2], ws: [WorkspaceSlot; 2]) -> (Vec<u32>, Vec<u32>) needs { cuda.Api } fails { Fault } {
+    let total_rows = weights[0].rows + weights[1].rows
+    let y0: Vec<u32> = Vec.with_capacity(total_rows)
+    let y1: Vec<u32> = Vec.with_capacity(total_rows)
+    for die in [Die.Zero, .One] {
+        let i = die.index()
+        let rows = weights[i].rows
+        let bytes = 2 * rows * 4
+        let raw = k.download_chunked(die, ws[i].y, bytes)?
+        if raw.len() != bytes || !all_finite_le_bytes(raw.view_of()) {
+            fail k.fail_live(.OutputInvalid("non-finite or unwritten output in paired projection"))
+        }
+        for r in 0..rows {
+            let w = raw[4 * r].to_u32()
+                | (raw[4 * r + 1].to_u32() << 8)
+                | (raw[4 * r + 2].to_u32() << 16)
+                | (raw[4 * r + 3].to_u32() << 24)
+            y0.push(w)
+        }
+        for r in rows..(2 * rows) {
+            let w = raw[4 * r].to_u32()
+                | (raw[4 * r + 1].to_u32() << 8)
+                | (raw[4 * r + 2].to_u32() << 16)
+                | (raw[4 * r + 3].to_u32() << 24)
+            y1.push(w)
+        }
+    }
+    (y0, y1)
+}
+
+/// Runs one dual-die 2-vector paired FITQ2 projection (`fitq_input2` + `fitq_project2_<code>`)
+/// using weights-only plans and a 2-vector shared workspace slot. Returns `(y0, y1)` each in
+/// concatenated die-0 then die-1 row order (same layout as `run_dual_projection`).
+pub fn K80.run_dual_projection_pair(
+    mut k: K80, weights: [WeightPlan; 2], ws: [WorkspaceSlot; 2], x0: [u32], x1: [u32]
+) -> (Vec<u32>, Vec<u32>) needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    if !k.kernels.has_pairs() { fail .Order("paired kernels not loaded") }
+    for die in [Die.Zero, .One] {
+        let i = die.index()
+        if k.dies[i].side_pending { fail k.fail_live(.Order("projection while side stream is unjoined")) }
+        k.check_ws_pair(die, weights[i], ws[i], 2)?
+        let w = weights[i]
+        if k.dies[i].fn_input2 == 0 || k.dies[i].fn_project2[w.code] == 0 {
+            fail .Order("paired projection code not loaded on die")
+        }
+        let _ = projection_block_shape(k.kernels, w.rows, w.cols, w.split, k.dies[i].max_threads[w.code])?
+    }
+    if weights[0].cols != weights[1].cols || weights[0].code != weights[1].code {
+        fail .Bounds("mismatched dual-die weight shapes")
+    }
+    let cols = weights[0].cols
+    if x0.len() != cols || x1.len() != cols || !all_finite_words(x0) || !all_finite_words(x1) {
+        fail .Bounds("invalid paired input vectors")
+    }
+
+    let code = weights[0].code
+    for die in [Die.Zero, .One] {
+        let i = die.index()
+        let w = weights[i]
+        let slot = ws[i]
+        k.fill_bank_u32_async(die, slot.y, UNWRITTEN, 2 * w.rows)?
+        k.fill_bank_u32_async(die, slot.scratch, UNWRITTEN, 2 * (w.cols + 128))?
+        k.upload_u32_chunked(die, slot.x, x0)?
+        k.upload_u32_chunked(die, slot.x + 4 * w.cols, x1)?
+    }
+
+    let pace = k.lease_pace()?
+    let began = k.clock_seconds()?
+    for die in [Die.Zero, .One] {
+        let i = die.index()
+        let w = weights[i]
+        let slot = ws[i]
+        let base = k.dies[i].bank_base
+        let args_in = ws_pair_args(w, slot, base, true)
+        let args_proj = ws_pair_args(w, slot, base, false)
+        k.launch_u64(die, false, k.dies[i].fn_input2, [(w.cols / 128).to_u32(), 1, 1], [32, 1, 1], 0, args_in)?
+        k.launch_u64(die, false, k.dies[i].fn_project2[code], [(w.rows / 128).to_u32(), 1, 1], [32, 1, 1], 0, args_proj)?
+    }
+
+    k.sync_both()?
+    let ended = k.clock_seconds()?
+    if ended < began { fail k.fail_live(.Timeout("monotonic clock regressed")) }
+    k.rest.worked(began, ended, pace)
+
+    let out = k.download_ws_pair_words(weights, ws)?
+    k.settle_projection()?
+    out
+}
+
+/// Expert projection job using weights-only plans and a dedicated workspace slot.
+pub struct ExpertWs {
+    pub weights: [WeightPlan; 2]
+    pub ws: [WorkspaceSlot; 2]
+    pub x: Vec<u32>
+}
+
+/// Validates that all workspace slots are pairwise disjoint and disjoint from every job's weights.
+/// Read-only weights may safely repeat or overlap across jobs.
+priv fn K80.check_experts_ws(k: K80, jobs: [ExpertWs]) fails { Fault } {
+    if !k.kernels.is_qepler() || jobs.len() < 2 || jobs.len() > MAX_EXPERTS { fail .Bounds("Qepler expert count") }
+    if !k.exchange_drained() { fail .Order("expert group during exchange") }
+    for die in [Die.Zero, .One] {
+        let i = die.index()
+        if k.dies[i].main_pending || k.dies[i].side_pending { fail .Order("expert group needs idle streams") }
+        for j in 0..jobs.len() {
+            let w = jobs[j].weights[i]
+            let slot = jobs[j].ws[i]
+            k.check_ws_pair(die, w, slot, 1)?
+            if w.code != jobs[j].weights[0].code || w.cols != jobs[j].x.len() || !all_finite_words(jobs[j].x.view_of()) {
+                fail .Bounds("expert shape or input")
+            }
+            let _ = projection_block_shape(k.kernels, w.rows, w.cols, w.split, k.dies[i].max_threads[w.code])?
+            if k.dies[i].fn_project[w.code] == 0 { fail .Order("missing expert kernel") }
+            for prior in 0..jobs.len() {
+                let qw = jobs[prior].weights[i]
+                if ranges_overlap(slot.x, slot.end_offset, qw.streams, qw.end_offset) {
+                    fail .Bounds("expert workspace overlaps weights")
+                }
+                if prior < j {
+                    let qs = jobs[prior].ws[i]
+                    if ranges_overlap(slot.x, slot.end_offset, qs.x, qs.end_offset) {
+                        fail .Bounds("overlapping expert workspaces")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn K80.submit_experts_ws(mut k: K80, jobs: [ExpertWs]) needs { cuda.Api } fails { Fault } {
+    for input in [true, false] {
+        for die in [Die.Zero, .One] {
+            let i = die.index()
+            k.select(die)?
+            for j in 0..jobs.len() {
+                let _ = k.ensure_ready()?
+                let w = jobs[j].weights[i]
+                let slot = jobs[j].ws[i]
+                let pair = k.dies[i].experts[j]
+                let function = if input { k.dies[i].fn_input } else { k.dies[i].fn_project[w.code] }
+                let extent = if input { w.cols } else { w.rows }
+                let args = ws_args(w, slot, k.dies[i].bank_base, input)
+                drv_unit("cuLaunchKernel(expert)", try cuda.launch_u64(function, [(extent / 128).to_u32(), 1, 1], [32, 1, 1], 0, pair.stream, args))?
+                if !input {
+                    let _ = k.ensure_ready()?
+                    drv_unit("cuEventRecord(expert)", try cuda.event_record(pair.done, pair.stream))?
+                }
+            }
+        }
+    }
+    let start = k.wait_clock()?
+    let pending = Vec.filled(2 * jobs.len(), true)
+    let left = pending.len()
+    while left > 0 {
+        for die in [Die.Zero, .One] {
+            let i = die.index()
+            for j in 0..jobs.len() {
+                let at = i * jobs.len() + j
+                if !pending[at] { continue }
+                let _ = k.ensure_ready()?
+                k.select(die)?
+                let result = try cuda.event_query(k.dies[i].experts[j].done)
+                k.check_deadline(start, "expert group timed out")?
+                match result {
+                    .Err(e) => fail .Driver { step: "cuEventQuery(expert)", code: e.code }
+                    .Ok(status) => if status == .Complete {
+                        pending[at] = false
+                        left -= 1
+                    }
+                }
+            }
+        }
+    }
+    let _ = k.ensure_ready()?
+}
+
+/// Runs a batch of Qepler experts using weights-only plans and disjoint workspace slots.
+pub fn K80.run_experts_ws(mut k: K80, jobs: [ExpertWs]) -> Vec<Vec<u32>> needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    k.check_experts_ws(jobs)?
+    for die in [Die.Zero, .One] {
+        for job in jobs {
+            let w = job.weights[die.index()]
+            let slot = job.ws[die.index()]
+            k.fill_bank_u32_async(die, slot.y, UNWRITTEN, w.rows)?
+            k.fill_bank_u32_async(die, slot.scratch, UNWRITTEN, w.cols + 128)?
+            k.upload_u32_chunked(die, slot.x, job.x.view_of())?
+        }
+        k.expert_streams(die, jobs.len()) catch { why => fail k.fail_live(why) }
+    }
+    let pace = k.lease_pace()?
+    let began = k.clock_seconds()?
+    k.submit_experts_ws(jobs) catch { why => fail k.fail_live(why) }
+    let ended = k.clock_seconds()?
+    if ended < began { fail k.fail_live(.Timeout("monotonic clock regressed")) }
+    k.rest.worked(began, ended, pace)
+    let results = [k.download_ws_words(job.weights, job.ws)? for job in jobs]
+    k.settle_projection()?
+    results
+}
+
+/// Qepler's ten routed experts have independent input, scratch and output regions.
+pub const MAX_EXPERTS: u64 = 10
+
+pub struct Expert {
+    pub plans: [PartPlan; 2]
+    pub x: Vec<u32>
+}
+
+@derive(Copy)
+priv struct ExpertStream { stream: u64, done: u64 }
+
+priv fn part_args(p: PartPlan, base: u64, input: bool) -> [u64; 10] {
+    let sign = if p.output_signs == 0 { 0 } else { base + p.output_signs }
+    let mask = if p.mask == 0 { 0 } else { base + p.mask }
+    let y = if input { 0 } else { base + p.y }
+    [base + p.streams, base + p.scales, base + p.input_signs, sign, mask, base + p.x, y, base + p.scratch, p.rows, p.cols]
+}
+
+/// No handles on the ordinary path. These live as long as the context. Create only after staging
+/// has made the owner live, so any driver failure here retires the whole owner.
+priv fn K80.expert_streams(mut k: K80, die: Die, count: u64) needs { cuda.Api } fails { Fault } {
+    let i = die.index()
+    k.select(die)?
+    while k.dies[i].experts.len() < count {
+        let _ = k.ensure_ready()?
+        let stream = non_zero("cuStreamCreate(expert)", drv("cuStreamCreate", try cuda.stream_create(cuda.STREAM_NON_BLOCKING))?)?
+        let _ = k.ensure_ready()?
+        let done = non_zero("cuEventCreate(expert)", drv("cuEventCreate", try cuda.event_create(cuda.EVENT_DISABLE_TIMING))?)?
+        k.dies[i].experts.push(ExpertStream { stream, done })
+    }
+}
+
+/// Everything is validated before poisoning even one destination. A legal individual PartPlan
+/// may still alias another job's memory, including when the bank has wrapped around.
+priv fn K80.check_experts(k: K80, jobs: [Expert]) fails { Fault } {
+    if !k.kernels.is_qepler() || jobs.len() < 2 || jobs.len() > MAX_EXPERTS { fail .Bounds("Qepler expert count") }
+    if !k.exchange_drained() { fail .Order("expert group during exchange") }
+    for die in [Die.Zero, .One] {
+        let i = die.index()
+        if k.dies[i].main_pending || k.dies[i].side_pending { fail .Order("expert group needs idle streams") }
+        for j in 0..jobs.len() {
+            let p = jobs[j].plans[i]
+            k.check_part(die, p)?
+            if p.code != jobs[j].plans[0].code || p.cols != jobs[j].x.len() || !all_finite_words(jobs[j].x.view_of()) {
+                fail .Bounds("expert shape or input")
+            }
+            let _ = projection_block(k.kernels, p, k.dies[i].max_threads[p.code])?
+            if k.dies[i].fn_project[p.code] == 0 { fail .Order("missing expert kernel") }
+            for prior in 0..j {
+                let q = jobs[prior].plans[i]
+                if p.streams < q.end_offset && q.streams < p.end_offset { fail .Bounds("overlapping experts") }
+            }
+        }
+    }
+}
+
+/// The transform and projection of one expert stay on the same nonblocking stream. Queue all
+/// transforms first. Neither die is polled until both have all their projections and fences.
+priv fn K80.submit_experts(mut k: K80, jobs: [Expert]) needs { cuda.Api } fails { Fault } {
+    for input in [true, false] {
+        for die in [Die.Zero, .One] {
+            let i = die.index()
+            k.select(die)?
+            for j in 0..jobs.len() {
+                let _ = k.ensure_ready()?
+                let p = jobs[j].plans[i]
+                let pair = k.dies[i].experts[j]
+                let function = if input { k.dies[i].fn_input } else { k.dies[i].fn_project[p.code] }
+                let extent = if input { p.cols } else { p.rows }
+                let args = part_args(p, k.dies[i].bank_base, input)
+                drv_unit("cuLaunchKernel(expert)", try cuda.launch_u64(function, [(extent / 128).to_u32(), 1, 1], [32, 1, 1], 0, pair.stream, args))?
+                if !input {
+                    let _ = k.ensure_ready()?
+                    drv_unit("cuEventRecord(expert)", try cuda.event_record(pair.done, pair.stream))?
+                }
+            }
+        }
+    }
+    let start = k.wait_clock()?
+    let pending = Vec.filled(2 * jobs.len(), true)
+    let left = pending.len()
+    while left > 0 {
+        for die in [Die.Zero, .One] {
+            let i = die.index()
+            for j in 0..jobs.len() {
+                let at = i * jobs.len() + j
+                if !pending[at] { continue }
+                let _ = k.ensure_ready()?
+                k.select(die)?
+                let result = try cuda.event_query(k.dies[i].experts[j].done)
+                k.check_deadline(start, "expert group timed out")?
+                match result {
+                    .Err(e) => fail .Driver { step: "cuEventQuery(expert)", code: e.code }
+                    .Ok(status) => if status == .Complete {
+                        pending[at] = false
+                        left -= 1
+                    }
+                }
+            }
+        }
+    }
+    let _ = k.ensure_ready()?
+}
+
+/// All buffers must stay resident until this call returns. On a failed launch or wait there
+/// may be work on any stream, so release nothing and make no further driver call.
+pub fn K80.run_experts(mut k: K80, jobs: [Expert]) -> Vec<Vec<u32>> needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    k.check_experts(jobs)?
+    for die in [Die.Zero, .One] {
+        for job in jobs {
+            let p = job.plans[die.index()]
+            k.fill_bank_u32_async(die, p.y, UNWRITTEN, p.rows)?
+            k.fill_bank_u32_async(die, p.scratch, UNWRITTEN, p.cols + 128)?
+            k.upload_u32_chunked(die, p.x, job.x.view_of())?
+        }
+        k.expert_streams(die, jobs.len()) catch { why => fail k.fail_live(why) }
+    }
+    let pace = k.lease_pace()?
+    let began = k.clock_seconds()?
+    k.submit_experts(jobs) catch { why => fail k.fail_live(why) }
+    let ended = k.clock_seconds()?
+    if ended < began { fail k.fail_live(.Timeout("monotonic clock regressed")) }
+    k.rest.worked(began, ended, pace)
+    let results = [k.projection_words(job.plans)? for job in jobs]
+    k.settle_projection()?
+    results
+}
+
+// --- Unified Dual-Die Host Exchange (Scalar 1D Async + Batch 2D Async) ---------------------------
+
+/// True when no exchange download/upload is in flight.
+pub fn K80.exchange_drained(k: K80) -> bool {
+    if k.xchg.prior_pending() { return false }
+    k.xchg.number == 0 || (k.xchg.phase[0] == .Arrived && k.xchg.phase[1] == .Arrived)
+}
+
+priv fn K80.exchange_pinned_out(k: K80, rows: u64) -> u64 {
+    if rows > 1 { k.pinned_layout.batch_out_off } else { k.pinned_layout.scalar_out_off }
+}
+
+priv fn K80.exchange_pinned_in(k: K80, rows: u64, side: u64) -> u64 {
+    if rows > 1 {
+        k.pinned_layout.batch_in_off + side * BATCH_SLOT_BYTES
+    } else {
+        k.pinned_layout.scalar_in_off + side * SCALAR_SLOT_BYTES
+    }
+}
+
+priv fn K80.issue_exchange_copy(
+    mut k: K80,
+    source: Die,
+    op: ExchangeOp
+) -> ExchangeTicket needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    let rows = k.xchg.rows
+    let batch = rows > 1
+    let (first_w, count_w, pitch_w) = edge_layout(k.xchg.edge, source, batch)
+    let target_die = if op == .Download { source } else { source.peer() }
+    let ti = target_die.index()
+    if k.dies[ti].side_pending { fail k.fail_live(.Order("exchange copy while side stream is unjoined")) }
+    let dev_addr = k.dies[ti].bank_base + k.xchg.regions[ti].offset + first_w * 4
+    let width_bytes = count_w * 4
+    let pitch_bytes = pitch_w * 4
+    let stream = k.dies[ti].stream_main
+    let side = k.xchg.active_side
+
+    // Non-aliasing CUDA event handle on target_die:
+    //   Download -> ev_xchg[0], Upload -> ev_xchg[1 + side]
+    let ev_slot: u64 = if op == .Download { 0 } else { 1 + side }
+    let ev = k.dies[ti].ev_xchg[ev_slot]
+
+    if op == .Upload {
+        let pinned: view cuda.Pinned = k.dies[ti].pinned
+        let src_pinned: view cuda.Pinned = k.dies[source.index()].pinned
+        let src_off = k.exchange_pinned_out(rows)
+        let dst_off = k.exchange_pinned_in(rows, side)
+        drv_unit("copy_pinned", try cuda.copy_pinned(pinned, dst_off, src_pinned, src_off, rows * width_bytes)) catch {
+            why => fail k.fail_live(why)
+        }
+        // Re-check lease after CPU staging copy.
+        let _ = k.ensure_ready()?
+    }
+
+    k.select(target_die)?
+    k.live = true
+    k.dies[ti].main_pending = true
+    let pinned: view cuda.Pinned = k.dies[ti].pinned
+
+    if op == .Download {
+        let dst_off = k.exchange_pinned_out(rows)
+        if batch {
+            drv_unit(
+                "cuMemcpy2DAsync_v2(dtoh)",
+                try cuda.copy_2d_dtoh_async(pinned, dst_off, width_bytes, dev_addr, pitch_bytes, width_bytes, rows, stream)
+            ) catch {
+                why => fail k.fail_live(why)
+            }
+        } else {
+            drv_unit(
+                "cuMemcpyDtoHAsync_v2",
+                try cuda.copy_out_async(pinned, dst_off, dev_addr, width_bytes, stream)
+            ) catch {
+                why => fail k.fail_live(why)
+            }
+        }
+    } else {
+        let src_off = k.exchange_pinned_in(rows, side)
+        if batch {
+            drv_unit(
+                "cuMemcpy2DAsync_v2(htod)",
+                try cuda.copy_2d_htod_async(dev_addr, pitch_bytes, pinned, src_off, width_bytes, width_bytes, rows, stream)
+            ) catch {
+                why => fail k.fail_live(why)
+            }
+        } else {
+            drv_unit(
+                "cuMemcpyHtoDAsync_v2",
+                try cuda.copy_in_async(dev_addr, pinned, src_off, width_bytes, stream)
+            ) catch {
+                why => fail k.fail_live(why)
+            }
+        }
+    }
+
+    drv_unit("cuEventRecord(xchg)", try cuda.event_record(ev, stream)) catch {
+        why => fail k.fail_live(why)
+    }
+    // This ticket now covers everything submitted so far on this stream.
+    // close() checks exchange_drained() separately. Any later work sets
+    // main_pending again, even if neither upload has been polled yet.
+    k.dies[ti].main_pending = false
+
+    let tag: u64 = if op == .Download { 0 } else { 2 }
+    let serial = (k.xchg.number - 1) * 4 + tag + ti + 1
+    ExchangeTicket { generation: k.generation, serial, die: target_die, op, slot: ev_slot }
+}
+
+/// Starts a dual-die exchange on `edge` for `rows` (1 = scalar async 1D, 2..64 = batch async 2D).
+/// Validates BOTH dies' bank regions, pinned slot capacity, and contexts before mutating state,
+/// then issues both downloads on each die's `stream_main` and returns their event tickets.
+pub fn K80.exchange_start(mut k: K80, edge: Edge, rows: u64, regions: [Region; 2]) -> [ExchangeTicket; 2] needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    if rows == 0 || rows > 64 { fail .Bounds("exchange rows must be 1..64") }
+    if rows > 1 && !k.pinned_layout.batch_enabled { fail .Bounds("batch exchange disabled") }
+    if k.xchg.number != 0 {
+        for p in k.xchg.phase {
+            if p != .Uploading && p != .Arrived { fail .Order("previous exchange downloads still active") }
+        }
+    }
+    if k.xchg.prior_pending() {
+        fail .Order("prior exchange upload still in flight")
+    }
+    for die in [Die.Zero, .One] {
+        let i = die.index()
+        if k.dies[i].side_pending { fail k.fail_live(.Order("exchange while side stream unjoined")) }
+    }
+    let batch = rows > 1
+    let slot_cap: u64 = if batch { BATCH_SLOT_BYTES } else { SCALAR_SLOT_BYTES }
+    let (_, _, pitch_w) = edge_layout(edge, .Zero, batch)
+    let need_bytes = rows * pitch_w * 4
+    for die in [Die.Zero, .One] {
+        let i = die.index()
+        let (_, count_w, _) = edge_layout(edge, die, batch)
+        if rows * count_w * 4 > slot_cap { fail .Bounds("exchange slice exceeds pinned slot capacity") }
+        let r = regions[i]
+        if r.offset % 4 != 0 || r.bytes < need_bytes
+            || r.offset > k.dies[i].bank_bytes
+            || r.bytes > k.dies[i].bank_bytes - r.offset {
+            fail .Bounds("exchange region out of device bank bounds")
+        }
+    }
+
+    // Carry any still-uploading pair from the previous round into `prior`, indexed by destination die.
+    k.xchg.prior = [.None, .None]
+    for source in [Die.Zero, .One] {
+        let si = source.index()
+        if k.xchg.phase[si] == .Uploading {
+            let dst_die = source.peer()
+            let di = dst_die.index()
+            let slot = 1 + k.xchg.active_side
+            let serial = (k.xchg.number - 1) * 4 + 2 + di + 1
+            let t = ExchangeTicket { generation: k.generation, serial, die: dst_die, op: .Upload, slot }
+            k.xchg.prior[di] = .Pending(t)
+        }
+    }
+
+    // Mark live before mutating exchange state so any subsequent failure quarantines instead of wedging.
+    k.live = true
+    k.xchg.rows = rows
+    k.xchg.edge = edge
+    k.xchg.regions = regions
+    k.xchg.number += 1
+    k.xchg.active_side = k.xchg.next_side
+    k.xchg.next_side = 1 - k.xchg.next_side
+    k.xchg.phase = [.Downloading, .Downloading]
+
+    let t0 = k.issue_exchange_copy(.Zero, .Download)?
+    let t1 = k.issue_exchange_copy(.One, .Download)?
+    [t0, t1]
+}
+
+/// A ticket returns Complete once. An upload proved complete by a later
+/// event can still be collected through the next round, until another
+/// exchange starts. Never query a retired event or accept a different ticket.
+pub fn K80.exchange_poll(mut k: K80, ticket: ExchangeTicket) -> cuda.EventState needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    let di = ticket.die.index()
+
+    if k.xchg.prior[di] == .Complete(ticket) {
+        k.xchg.prior[di] = .None
+        return .Complete
+    }
+    if k.xchg.prior[di] == .Pending(ticket) {
+        k.select(ticket.die)?
+        let st = match (try cuda.event_query(k.dies[di].ev_xchg[ticket.slot])) {
+            .Ok(s) => s
+            .Err(e) => fail k.fail_live(.Driver { step: "cuEventQuery(prior)", code: e.code })
+        }
+        let _ = k.ensure_ready()?
+        if st == .Complete { k.xchg.prior[di] = .None }
+        return st
+    }
+
+    let down = ticket.op == .Download
+    let source = if down { ticket.die } else { ticket.die.peer() }
+    let si = source.index()
+    let expected_tag: u64 = if down { 0 } else { 2 }
+    let expected_slot: u64 = if down { 0 } else { 1 + k.xchg.active_side }
+    let expected_serial = if k.xchg.number == 0 { 0 } else { (k.xchg.number - 1) * 4 + expected_tag + di + 1 }
+    if k.xchg.number == 0
+        || ticket.generation != k.generation
+        || ticket.serial != expected_serial
+        || ticket.slot != expected_slot {
+        fail k.fail_live(.Order("foreign exchange ticket"))
+    }
+    let req: XchgPhase = if down { .Downloading } else { .Uploading }
+    if k.xchg.phase[si] != req {
+        fail k.fail_live(.Order("exchange ticket out of phase"))
+    }
+
+    k.select(ticket.die)?
+    let ev = k.dies[di].ev_xchg[ticket.slot]
+    let st = match (try cuda.event_query(ev)) {
+        .Ok(s) => s
+        .Err(e) => fail k.fail_live(.Driver { step: "cuEventQuery(xchg)", code: e.code })
+    }
+    let _ = k.ensure_ready()?
+    match st {
+        .Pending => {
+            if down && k.xchg.phase[1 - si] == .Arrived {
+                fail k.fail_live(.Order("ordered stream violation: download pending after upload arrived"))
+            }
+        }
+        .Complete => {
+            // Ordered stream FIFO: completing a later event retires any prior upload on this stream.
+            if k.xchg.prior[di] is .Pending(prior) {
+                k.xchg.prior[di] = .Complete(prior)
+            }
+            k.xchg.phase[si] = if down { .Visible } else { .Arrived }
+        }
+    }
+    st
+}
+
+/// Stages and uploads `source`'s downloaded slice to `source.peer()` once ready.
+/// Scalar exchanges forward immediately as soon as `source`'s download is visible;
+/// batch exchanges wait until BOTH dies' downloads are visible (matching reader.hpp).
+pub fn K80.exchange_forward(mut k: K80, source: Die) -> Option<ExchangeTicket> needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    let si = source.index()
+    if k.xchg.phase[si] != .Visible { return .None }
+    if k.xchg.rows > 1 && k.xchg.phase[1 - si] == .Downloading { return .None }
+    if k.dies[source.peer().index()].side_pending {
+        fail k.fail_live(.Order("exchange_forward while peer side stream is unjoined"))
+    }
+    k.xchg.phase[si] = .Uploading
+    .Some(k.issue_exchange_copy(source, .Upload)?)
+}
+
+/// Runs a complete dual-die exchange end-to-end (download -> poll -> host stage -> upload -> poll)
+/// with timeout and lease enforcement on every iteration.
+pub fn K80.exchange_complete(mut k: K80, edge: Edge, rows: u64, regions: [Region; 2]) needs { cuda.Api } fails { Fault } {
+    let downs = k.exchange_start(edge, rows, regions)?
+    let down_done = [false, false]
+    let ups: [Option<ExchangeTicket>; 2] = [.None, .None]
+    let up_done = [false, false]
+    let t0 = k.wait_clock()?
+
+    while !(up_done[0] && up_done[1]) {
+        for die in [Die.Zero, .One] {
+            let i = die.index()
+            if !down_done[i] {
+                let result = k.exchange_poll(downs[i])?
+                k.check_deadline(t0, "dual-die exchange timed out")?
+                if result == .Complete {
+                    down_done[i] = true
+                }
+            }
+        }
+        for die in [Die.Zero, .One] {
+            let i = die.index()
+            if down_done[i] && ups[i].is_none() {
+                ups[i] = k.exchange_forward(die)?
+            }
+        }
+        for die in [Die.Zero, .One] {
+            let i = die.index()
+            if !up_done[i] {
+                if ups[i] is .Some(t) {
+                    let result = k.exchange_poll(t)?
+                    k.check_deadline(t0, "dual-die exchange timed out")?
+                    if result == .Complete {
+                        up_done[i] = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Device-to-device 2D scatter within `die`'s VRAM bank on `stream_main` (`grouped/device.hpp::scatter`).
+pub fn K80.scatter_2d(
+    mut k: K80,
+    die: Die,
+    dst_offset: u64, dst_pitch: u64,
+    src_offset: u64, src_pitch: u64,
+    width: u64, height: u64
+) needs { cuda.Api } fails { Fault } {
+    let _ = k.ensure_ready()?
+    let i = die.index()
+    if k.dies[i].side_pending { fail k.fail_live(.Order("scatter while side stream unjoined")) }
+    let .Some(dst_span) = cuda.span_2d(dst_pitch, width, height) else { fail .Bounds("invalid scatter_2d dst geometry") }
+    let .Some(src_span) = cuda.span_2d(src_pitch, width, height) else { fail .Bounds("invalid scatter_2d src geometry") }
+    if dst_offset > k.dies[i].bank_bytes || dst_span > k.dies[i].bank_bytes - dst_offset
+        || src_offset > k.dies[i].bank_bytes || src_span > k.dies[i].bank_bytes - src_offset {
+        fail .Bounds("scatter_2d out of device bank bounds")
+    }
+    // Reject overlapping DtoD ranges (UB in CUDA cuMemcpy2DAsync).
+    if dst_offset < src_offset + src_span && src_offset < dst_offset + dst_span {
+        fail .Bounds("scatter_2d src and dst overlap")
+    }
+    k.select(die)?
+    k.live = true
+    k.dies[i].main_pending = true
+    let base = k.dies[i].bank_base
+    drv_unit(
+        "cuMemcpy2DAsync_v2(dtod)",
+        try cuda.copy_2d_dtod_async(base + dst_offset, dst_pitch, base + src_offset, src_pitch, width, height, k.dies[i].stream_main)
+    ) catch {
+        why => fail k.fail_live(why)
+    }
+}
+
+/// Seals the owner and explicitly releases every event, stream, pinned slab, device bank, module
+/// and context on both dies in reverse order. Refuses if any main/side stream or exchange work
+/// has not been drained. Any teardown error latches quarantine.
+pub fn K80.close(mut k: K80) needs { cuda.Api } fails { Fault } {
+    if cuda.quarantined() {
+        k.closed = true
+        fail .Quarantined
+    }
+    if k.closed { fail .Order("already closed") }
+    if k.dies[0].side_pending || k.dies[1].side_pending {
+        fail k.fail_live(.Order("cannot close while side stream is unjoined"))
+    }
+    if k.dies[0].main_pending || k.dies[1].main_pending {
+        fail k.fail_live(.Order("cannot close while main stream has unwaited async work"))
+    }
+    if !k.exchange_drained() {
+        fail k.fail_live(.Order("cannot close with in-flight exchange"))
+    }
+    k.closed = true
+    let first: Result<(), cuda.Refused> = .Ok(())
+    for rev in 0..2 {
+        let idx = 1 - rev
+        let r = teardown_die(mut k.dies[idx])
+        if r is .Err(e) && first.is_ok() { first = .Err(e) }
+    }
+    if first is .Err(e) {
+        cuda.quarantine()
+        fail .Driver { step: "teardown", code: e.code }
+    }
+}

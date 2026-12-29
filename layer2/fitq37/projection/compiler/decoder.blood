@@ -1,0 +1,457 @@
+namespace fitq37
+
+// What a decoder computes between its projections, as five small kernels. They have the order, registers, waits and words
+// of the projections (order.blood, waits.blood, kernel.blood) and no instruction form that those lack. The results have the
+// bits of ../../../engine/decode/math.blood. ../../../engine/check-math has the check and the launch.
+
+@derive(Copy, Eq, std.Show)
+pub enum MathOp {
+    /// y[r] = A[r] . B for each row of A, in eight running sums
+    Dot
+    /// y = the sum of B[r] * A[r], from the first row on
+    Mix
+    /// y[i] = A[i] * (B[i] * k)
+    Scale
+    /// y[i] = how many come before i when A + B is sorted from the largest down. Of equal ones the first comes first.
+    Rank
+    /// y[s] = A[B[s]], whole rows
+    Gather
+}
+
+/// A finished code section. Nothing here has run on a card.
+pub struct MathCode {
+    /// Control words, instructions and the ending, a multiple of 64 bytes.
+    pub words: Vec<u64>
+    pub registers: u64
+}
+
+// Arguments in constant bank 0, beside Y, N_OUT for the rows and N_IN for the width.
+priv const LEFT: u64 = 0x140
+priv const RIGHT: u64 = 0x148
+/// The factor of Scale as FP32, and how many rows Gather picks.
+priv const FACTOR: u64 = 0x188
+priv const COUNT: u64 = 0x18c
+
+priv const MINUS_1: u64 = 0xffffffff
+
+/// The blocks along x that a launch needs. Refuses the sizes with which the code would end without a store, and a count
+/// for anything but Gather.
+pub fn math_blocks(op: MathOp, rows: u64, width: u64, count: u64) -> u64 fails { Refused } {
+    let columns = if op == .Rank { width == 1 } else { width > 0 && width % 32 == 0 && width <= MOST_INPUTS }
+    let picked = if op == .Gather { count > 0 && count <= MOST_ROWS } else { count == 0 }
+    if rows == 0 || rows > MOST_ROWS || !columns || !picked || (op == .Scale && rows != 1) { fail .Input }
+    match op {
+        .Dot => (rows + 15) / 16,
+        .Mix | .Scale => (width + 127) / 128,
+        .Rank => (rows + 31) / 32,
+        .Gather => count,
+    }
+}
+
+pub fn math_code(op: MathOp) -> MathCode fails { Refused } {
+    let d = math_source(op)
+    let blocks = [arrange(b) for b in d.blocks]
+    let registers = place_values(mut blocks, (d.next - VIRTUAL) / 4)?
+    // The kernel given here is a name for an image alone, and nobody makes one of this.
+    let made = finish(.Input, blocks, registers)?
+    MathCode { words: made.words.clone(), registers }
+}
+
+priv fn math_source(op: MathOp) -> Sketch {
+    match op {
+        .Dot => dot_source(),
+        .Mix => mix_source(),
+        .Scale => scale_source(),
+        .Rank => rank_source(),
+        .Gather => gather_source(),
+    }
+}
+
+// --- Pieces
+
+/// What source.blood has as Draft. Its methods are private to that file.
+priv struct Sketch { blocks: Vec<Vec<Inst>>, next: u64 }
+
+priv fn Sketch.new() -> Sketch { Sketch { blocks: [[]], next: VIRTUAL } }
+
+/// Four registers in a row without a place.
+priv fn Sketch.value(mut d: Sketch) -> u64 {
+    d.next += 4
+    d.next - 4
+}
+
+priv fn Sketch.put(mut d: Sketch, i: Inst) { d.blocks[d.blocks.len() - 1].push(i) }
+
+/// The last instruction of a block.
+priv fn Sketch.leave(mut d: Sketch, i: Inst) {
+    d.put(i)
+    d.blocks.push([])
+}
+
+/// A new value from one register and a literal.
+priv fn Sketch.with(mut d: Sketch, op: Op, a: u64, imm: u64) -> u64 {
+    let v = d.value()
+    d.put(Inst { op, d: v, a, imm })
+    v
+}
+
+/// A new value from two registers.
+priv fn Sketch.of(mut d: Sketch, op: Op, a: u64, b: u64) -> u64 {
+    let v = d.value()
+    d.put(Inst { op, d: v, a, b })
+    v
+}
+
+priv fn Sketch.fresh(mut d: Sketch, op: Op, imm: u64) -> u64 {
+    let v = d.value()
+    d.put(Inst { op, d: v, imm })
+    v
+}
+
+/// Leaves without a store if a > b, or a >= b, or a != b.
+priv fn Sketch.refuse(mut d: Sketch, op: Op, a: u64, b: u64) {
+    d.put(Inst { op, a, b, p: 0 })
+    d.leave(Inst { op: .Exit, when: 0 })
+}
+
+@derive(Copy)
+priv struct Opening { lane: u64, block: u64, rows: u64, width: u64, count: u64 }
+
+/// A launch that the code would get wrong ends here with nothing written, as in `start`.
+priv fn opening(mut d: Sketch, op: MathOp) -> Opening {
+    d.put(Inst { op: .MovBank, d: 1, imm: 0x44 })
+    let lane = d.fresh(.Special, 0x21)
+    let block = d.fresh(.Special, 0x25)
+    let rows = d.fresh(.MovBank, N_OUT)
+    let width = d.fresh(.MovBank, N_IN)
+    // Each is 0 if all is well.
+    let wrong: Vec<u64> = [d.fresh(.Special, 0x26)]
+    wrong.push(d.with(.AddImm, d.fresh(.MovBank, BLOCK_X), 0xffffffe0)) // 32 lanes
+    wrong.push(d.with(.AddImm, d.fresh(.MovBank, BLOCK_Y), MINUS_1)) // one warp
+    wrong.push(if op == .Scale { d.with(.AddImm, rows, MINUS_1) } else { beyond(mut d, rows, 20) })
+    if op == .Rank {
+        wrong.push(d.with(.AddImm, width, MINUS_1))
+    } else {
+        wrong.push(d.with(.AndImm, width, 31))
+        wrong.push(beyond(mut d, width, 14))
+    }
+    let count = ZERO
+    if op == .Gather {
+        count = d.fresh(.MovBank, COUNT)
+        wrong.push(beyond(mut d, count, 20))
+    } else {
+        // A block number that stays within 32 bits once it is multiplied. Gather compares it as it is.
+        wrong.push(d.with(.ShrImm, block, 20))
+    }
+    while wrong.len() > 1 {
+        let pairs = [d.of(.Or, wrong[2 * k], wrong[2 * k + 1]) for k in 0..(wrong.len() / 2)]
+        if wrong.len() % 2 == 1 { pairs.push(wrong[wrong.len() - 1]) }
+        wrong = pairs
+    }
+    d.refuse(.TestNe, wrong[0], ZERO)
+    Opening { lane, block, rows, width, count }
+}
+
+/// 0 for 1 up to 2^bits. 0 itself becomes the largest number of all.
+priv fn beyond(mut d: Sketch, v: u64, bits: u64) -> u64 { d.with(.ShrImm, d.with(.AddImm, v, MINUS_1), bits) }
+
+/// `a` where c is not 0, else `b`.
+priv fn either(mut d: Sketch, c: u64, a: u64, b: u64) -> u64 {
+    let v = d.value()
+    d.put(Inst { op: .Pick, d: v, a, b, c })
+    v
+}
+
+/// 2^23 as FP32. Its sum with a whole number n below 2^23 has n in the low 23 bits.
+priv const TWO_23: u64 = 0x4b000000
+
+/// a * b for a below 2^20 and b up to 512. No form here multiplies two registers as whole numbers, so FP32 does, in two
+/// parts that need no rounding.
+priv fn product(mut d: Sketch, a: u64, b: u64) -> u64 {
+    let base = d.fresh(.MovImm, TWO_23)
+    let factor = d.of(.FSub, d.with(.AddImm, b, TWO_23), base)
+    let parts: Vec<u64> = []
+    for digits in [d.with(.AndImm, a, 1023), d.with(.ShrImm, a, 10)] {
+        let part = d.value()
+        d.put(Inst { op: .Fma, d: part, a: d.of(.FSub, d.with(.AddImm, digits, TWO_23), base), b: factor, c: base })
+        parts.push(part)
+    }
+    // The shift drops the 2^23 of the upper part.
+    d.with(.AddImm, d.of(.Add, parts[0], d.with(.ShlImm, parts[1], 10)), 0x100000000 - TWO_23)
+}
+
+/// The address of an argument plus 128 * units + bytes. `bytes` is below 128.
+priv fn far(mut d: Sketch, argument: u64, units: u64, bytes: u64) -> u64 {
+    let low = d.of(.Or, d.with(.ShlImm, units, 7), bytes)
+    let high = d.with(.ShrImm, units, 25)
+    address(mut d, argument, low, high)
+}
+
+/// The address of an argument plus a number of bytes in two registers.
+priv fn address(mut d: Sketch, argument: u64, low: u64, high: u64) -> u64 {
+    let v = d.value()
+    d.put(Inst { op: .AddBankCarry, d: v, a: low, imm: argument })
+    d.put(Inst { op: .AddBankHigh, d: v + 1, a: high, imm: argument + 4 })
+    v
+}
+
+/// The same for fewer than 2^32 bytes.
+priv fn near(mut d: Sketch, argument: u64, bytes: u64) -> u64 { address(mut d, argument, bytes, ZERO) }
+
+/// Moves a pointer on by the bytes in a register.
+priv fn advance(mut d: Sketch, pointer: u64, bytes: u64) {
+    d.put(Inst { op: .AddCarry, d: pointer, a: pointer, b: bytes })
+    d.put(Inst { op: .AddHigh, d: pointer + 1, a: ZERO, b: pointer + 1 })
+}
+
+priv fn advance_by(mut d: Sketch, pointer: u64, bytes: u64) {
+    d.put(Inst { op: .AddImmCarry, d: pointer, a: pointer, imm: bytes })
+    d.put(Inst { op: .AddHigh, d: pointer + 1, a: ZERO, b: pointer + 1 })
+}
+
+/// Four registers with 0.
+priv fn zeros(mut d: Sketch) -> u64 {
+    let v = d.value()
+    for k in 0..4 { d.put(Inst { op: .MovReg, d: v + k, b: ZERO }) }
+    v
+}
+
+/// A load that lanes without the predicate leave out.
+priv fn loaded(mut d: Sketch, op: Op, pointer: u64, offset: u64, when: u64) -> u64 {
+    let v = d.value()
+    d.put(Inst { op, d: v, a: pointer, imm: offset, when })
+    v
+}
+
+/// The end of a loop that starts at block `turn` and has `left` turns to go, this one among them.
+priv fn again(mut d: Sketch, left: u64, turn: u64) {
+    d.put(Inst { op: .AddImm, d: left, a: left, imm: MINUS_1 })
+    d.put(Inst { op: .TestNe, a: left, b: ZERO, p: 0 })
+    d.leave(Inst { op: .Branch, when: 0, imm: turn })
+}
+
+// --- The kernels
+
+/// 16 rows a block. Two lanes share a row, and each has four of its eight sums.
+priv fn dot_source() -> Sketch {
+    let d = Sketch.new()
+    let o = opening(mut d, .Dot)
+    let row = d.of(.Add, d.with(.ShlImm, o.block, 4), d.with(.ShrImm, o.lane, 1))
+    d.refuse(.TestGe, row, o.rows)
+    let half = d.with(.AndImm, o.lane, 1)
+    let bytes = d.with(.ShlImm, half, 4)
+    let left = d.with(.ShrImm, o.width, 5)
+    let a = far(mut d, LEFT, product(mut d, row, left), bytes)
+    let b = near(mut d, RIGHT, bytes)
+    let place = near(mut d, Y, d.with(.ShlImm, row, 2))
+    let sums = zeros(mut d)
+    d.blocks.push([])
+
+    // One turn: 32 columns, four steps of eight.
+    let turn = d.blocks.len() - 1
+    for step in 0..4 {
+        let x = loaded(mut d, .Load128, a, 32 * step, ALWAYS)
+        let w = loaded(mut d, .Load128, b, 32 * step, ALWAYS)
+        // Sums 0 and 1 swap registers, and so do 2 and 3. In their own they would share a bank with an operand in every
+        // step. The reduction adds these pairs, so it does not matter there.
+        for i in 0u64..4 { d.put(Inst { op: .Fma, d: sums + (i ^ 1), a: x + i, b: w + i, c: sums + (i ^ 1) }) }
+    }
+    advance_by(mut d, a, 128)
+    advance_by(mut d, b, 128)
+    again(mut d, left, turn)
+
+    // ((0 + 4) + (1 + 5)) + ((2 + 6) + (3 + 7))
+    let both = [d.of(.FAdd, sums + i, d.with(.Swap, sums + i, 1)) for i in 0..4]
+    let sum = d.of(.FAdd, d.of(.FAdd, both[0], both[1]), d.of(.FAdd, both[2], both[3]))
+    d.refuse(.TestNe, half, ZERO)
+    d.put(Inst { op: .Store32, d: sum, a: place })
+    d.put(Inst { op: .Exit })
+    d
+}
+
+/// 128 columns a block, four a lane. The first one to four rows go in before the loop, which takes four a turn.
+priv fn mix_source() -> Sketch {
+    let d = Sketch.new()
+    let o = opening(mut d, .Mix)
+    let at = d.of(.Add, d.with(.ShlImm, o.block, 5), o.lane)
+    d.refuse(.TestGe, at, d.with(.ShrImm, o.width, 2))
+    let bytes = d.with(.ShlImm, at, 4)
+    let stride = d.with(.ShlImm, o.width, 2)
+    let last = d.with(.AddImm, o.rows, MINUS_1)
+    let more = d.with(.AndImm, last, 3)
+    let left = d.with(.ShrImm, last, 2)
+    let rows: Vec<u64> = [near(mut d, LEFT, bytes)]
+    for r in 1..4 {
+        let next = d.value()
+        d.put(Inst { op: .AddCarry, d: next, a: rows[r - 1], b: stride })
+        d.put(Inst { op: .AddHigh, d: next + 1, a: ZERO, b: rows[r - 1] + 1 })
+        rows.push(next)
+    }
+    let shares = near(mut d, RIGHT, ZERO)
+    let place = near(mut d, Y, bytes)
+    let sums = zeros(mut d)
+    for r in 0u64..4 {
+        // Predicate r holds if there is such a row.
+        let when = if r == 0 { ALWAYS } else { r }
+        if r > 0 { d.put(Inst { op: .TestGe, a: more, b: d.fresh(.MovImm, r), p: r }) }
+        add_row(mut d, sums, rows[r], shares, 4 * r, when)
+    }
+    d.put(Inst { op: .TestNe, a: left, b: ZERO, p: 4 })
+    d.put(Inst { op: .Store128, d: sums, a: place, when: 4, unless: true })
+    d.leave(Inst { op: .Exit, when: 4, unless: true })
+
+    // On by the rows that are done: one, and what the two bits of `more` say.
+    let odd = either(mut d, d.with(.AndImm, more, 1), stride, ZERO)
+    let two = either(mut d, d.with(.AndImm, more, 2), d.with(.ShlImm, stride, 1), ZERO)
+    let done = d.of(.Add, stride, d.of(.Add, odd, two))
+    for r in rows { advance(mut d, r, done) }
+    advance(mut d, shares, d.with(.ShlImm, d.with(.AddImm, more, 1), 2))
+    let four = d.with(.ShlImm, stride, 2)
+    d.blocks.push([])
+
+    let turn = d.blocks.len() - 1
+    for r in 0u64..4 { add_row(mut d, sums, rows[r], shares, 4 * r, ALWAYS) }
+    for r in rows { advance(mut d, r, four) }
+    advance_by(mut d, shares, 16)
+    again(mut d, left, turn)
+    d.put(Inst { op: .Store128, d: sums, a: place })
+    d.put(Inst { op: .Exit })
+    d
+}
+
+/// sums += share * row, four columns.
+priv fn add_row(mut d: Sketch, sums: u64, row: u64, shares: u64, offset: u64, when: u64) {
+    let x = loaded(mut d, .Load128, row, 0, when)
+    let share = loaded(mut d, .Load32, shares, offset, when)
+    for i in 0..4 { d.put(Inst { op: .Fma, d: sums + i, a: share, b: x + i, c: sums + i, when }) }
+}
+
+/// 128 columns a block, four a lane.
+priv fn scale_source() -> Sketch {
+    let d = Sketch.new()
+    let o = opening(mut d, .Scale)
+    let at = d.of(.Add, d.with(.ShlImm, o.block, 5), o.lane)
+    d.refuse(.TestGe, at, d.with(.ShrImm, o.width, 2))
+    let bytes = d.with(.ShlImm, at, 4)
+    let x = loaded(mut d, .Load128, near(mut d, LEFT, bytes), 0, ALWAYS)
+    let weight = loaded(mut d, .Load128, near(mut d, RIGHT, bytes), 0, ALWAYS)
+    let factor = d.fresh(.MovBank, FACTOR)
+    let out = d.value()
+    for i in 0..4 { d.put(Inst { op: .FMul, d: out + i, a: x + i, b: d.of(.FMul, weight + i, factor) }) }
+    d.put(Inst { op: .Store128, d: out, a: near(mut d, Y, bytes) })
+    d.put(Inst { op: .Exit })
+    d
+}
+
+/// One picked row a block, 128 columns a turn. The first 32 to 128 columns go before the loop.
+priv fn gather_source() -> Sketch {
+    let d = Sketch.new()
+    let o = opening(mut d, .Gather)
+    d.refuse(.TestGe, o.block, o.count)
+    let number = loaded(mut d, .Load32, near(mut d, RIGHT, d.with(.ShlImm, o.block, 2)), 0, ALWAYS)
+    d.refuse(.TestGe, number, o.rows)
+    let units = d.with(.ShrImm, o.width, 5)
+    let part = d.with(.ShrImm, o.lane, 3)
+    let bytes = d.with(.ShlImm, d.with(.AndImm, o.lane, 7), 4)
+    let from = far(mut d, LEFT, d.of(.Add, product(mut d, number, units), part), bytes)
+    let to = far(mut d, Y, d.of(.Add, product(mut d, o.block, units), part), bytes)
+    let last = d.with(.AddImm, units, MINUS_1)
+    let more = d.with(.AndImm, last, 3)
+    let left = d.with(.ShrImm, last, 2)
+    d.put(Inst { op: .TestGe, a: more, b: part, p: 1 })
+    let first = loaded(mut d, .Load128, from, 0, 1)
+    d.put(Inst { op: .Store128, d: first, a: to, when: 1 })
+    d.put(Inst { op: .TestNe, a: left, b: ZERO, p: 4 })
+    d.leave(Inst { op: .Exit, when: 4, unless: true })
+
+    let done = d.with(.ShlImm, d.with(.AddImm, more, 1), 7)
+    advance(mut d, from, done)
+    advance(mut d, to, done)
+    d.blocks.push([])
+
+    let turn = d.blocks.len() - 1
+    let next = loaded(mut d, .Load128, from, 0, ALWAYS)
+    d.put(Inst { op: .Store128, d: next, a: to })
+    advance_by(mut d, from, 512)
+    advance_by(mut d, to, 512)
+    again(mut d, left, turn)
+    d.put(Inst { op: .Exit })
+    d
+}
+
+/// Two literals for `score_key`, set once.
+@derive(Copy)
+priv struct Masks { ones: u64, top: u64 }
+
+/// A[at] + B[at] as a number whose order without a sign is that of the sums. -0 becomes 0, so the two are equal. No finite
+/// sum has a key below 2^23. A lane that is `behind` the last place has nothing to load and takes the first one.
+priv fn score_key(mut d: Sketch, s: Masks, at: u64, behind: u64) -> u64 {
+    let bytes = d.with(.ShlImm, either(mut d, behind, ZERO, at), 2)
+    let a = loaded(mut d, .Load32, near(mut d, LEFT, bytes), 0, ALWAYS)
+    let b = loaded(mut d, .Load32, near(mut d, RIGHT, bytes), 0, ALWAYS)
+    let sum = d.of(.FAdd, d.of(.FAdd, a, b), ZERO)
+    let mask = either(mut d, d.with(.ShrImm, sum, 31), s.ones, s.top)
+    d.of(.Xor, sum, mask)
+}
+
+/// 32 places a block, one a lane. Each turn compares them with 32 others, which the lanes pass around.
+priv fn rank_source() -> Sketch {
+    let d = Sketch.new()
+    let o = opening(mut d, .Rank)
+    let base = d.with(.ShlImm, o.block, 5)
+    d.refuse(.TestGe, base, o.rows)
+    let own = d.of(.Add, base, o.lane)
+    let last = d.with(.AddImm, o.rows, MINUS_1)
+    let s = Masks { ones: d.fresh(.MovImm, MINUS_1), top: d.fresh(.MovImm, SIGN) }
+    let mine = score_key(mut d, s, own, d.with(.ShrImm, d.of(.Sub, last, own), 31))
+    // Lane l gets the key of lane l ^ n. Whether that one is before l is up to the highest bit of n, if both are in the same
+    // 32, and up to the turn if not. 2 * turn < 2 * block + (that bit of l) says it for both.
+    let twice = d.with(.ShlImm, o.block, 1)
+    let edges_of: Vec<u64> = [twice]
+    for bit in 0u64..5 {
+        let above = if bit == 0 { o.lane } else { d.with(.ShrImm, o.lane, bit) }
+        edges_of.push(d.of(.Add, twice, if bit == 4 { above } else { d.with(.AndImm, above, 1) }))
+    }
+    let place = near(mut d, Y, d.with(.ShlImm, own, 2))
+    // The place that the lane loads for all. Its own number is not needed any more.
+    let at = o.lane
+    let turns = d.value()
+    d.put(Inst { op: .MovReg, d: turns, b: ZERO })
+    let left = d.with(.AddImm, d.with(.ShrImm, last, 5), 1)
+    let counts = zeros(mut d)
+    d.blocks.push([])
+
+    let turn = d.blocks.len() - 1
+    let behind = d.with(.ShrImm, d.of(.Sub, last, at), 31)
+    // 0 is below every bar, so it never counts.
+    let theirs = score_key(mut d, s, at, behind)
+    let keys: Vec<u64> = [either(mut d, behind, ZERO, theirs)]
+    for n in 1u64..32 {
+        let high = highest(n)
+        keys.push(d.with(.Swap, keys[n - high], high))
+    }
+    // An equal key counts if it is before, so the bar is one lower for those.
+    let bars = [d.of(.Sub, mine, d.with(.ShrImm, d.of(.Sub, turns, e), 31)) for e in edges_of]
+    for n in 0u64..32 {
+        let bar = if n == 0 { bars[0] } else { bars[1 + highest(n).trailing_zeros()] }
+        let p = 1 + n % 6
+        d.put(Inst { op: .TestGt, a: keys[n], b: bar, p })
+        d.put(Inst { op: .AddImm, d: counts + n % 4, a: counts + n % 4, imm: 1, when: p })
+    }
+    d.put(Inst { op: .AddImm, d: at, a: at, imm: 32 })
+    d.put(Inst { op: .AddImm, d: turns, a: turns, imm: 2 })
+    again(mut d, left, turn)
+
+    let count = d.of(.Add, d.of(.Add, counts, counts + 1), d.of(.Add, counts + 2, counts + 3))
+    d.refuse(.TestGe, own, o.rows)
+    d.put(Inst { op: .Store32, d: count, a: place })
+    d.put(Inst { op: .Exit })
+    d
+}
+
+/// The highest bit of 1 to 31.
+priv fn highest(n: u64) -> u64 {
+    let bit: u64 = 16
+    while bit > n { bit /= 2 }
+    bit
+}

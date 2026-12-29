@@ -1,0 +1,654 @@
+Offline checks of layer2/serve, 28 December 2026. No K80, no live telemetry, no host network.
+Program and tests as of commit 10d5870. k80-supervisor and synthetic.py from commit 67d362b, in one tree with them.
+
+$ check.sh --engine DIR --supervisor DIR          exit 0, 193 tests. Under Python 3.12.16 and 3.13.18 the same 193 pass as well
+The files in both folders, built before this run. The engine is that of this branch:
+e058bd5018977fe82e4f08386ff212ea5aaad2ec0313ba5c8c93f22ceb4659d1  engine/scalar
+dc0574379022f56ba2e8868bf99aa088465b3d940b8e2946c43618128909f79b  engine/fake
+9e4d8efaaa689d3b6edee3c431262c54023c4b344d4fc4c8fa28845cb97bca8e  engine/real
+b7b5332d770d57fa828744b7f332761c823113e88b16a2daeb3cbe12b956d8da  supervisor/k80-supervisor
+a8756b6c79282f64f7f5858c73bf6909df371a0e68a52b7243b161119faa0c19  supervisor/synthetic.py
+Python 3.14.10, tokenizers 1.0.0
+
+== test_input, 14 tests
+test_anything (test_input.Configuration.test_anything)
+Whatever is in the file, it is used or it is Unusable. The guard and the server expect no other error. ... ok
+test_context (test_input.Configuration.test_context)
+What the model allows, but never more than the engine. ... ok
+test_each_key (test_input.Configuration.test_each_key)
+All that isn't optional has to be there, and nothing else. ... ok
+test_each_value (test_input.Configuration.test_each_value) ... ok
+test_limit_of_an_operation (test_input.Configuration.test_limit_of_an_operation)
+The first one also uploads the weights. After that one token has another limit than several. ... ok
+test_names_of_a_simulated_card (test_input.Configuration.test_names_of_a_simulated_card)
+Below /fake/, and not there. A path that exists could be a device. ... ok
+test_what_is_just_allowed (test_input.Configuration.test_what_is_just_allowed) ... ok
+test_what_only_json_can_say (test_input.Configuration.test_what_only_json_can_say)
+Lists in each other without an end, and half a character in a path. A name that isn't UTF-8 is another matter, that is a file like any other. ... ok
+test_word (test_input.Lease.test_word)
+The same limits as in engine/lease/guard.c. A pace from 1 to 100, and younger than 480 ms. The clock starts again after 49 days. ... ok
+test_bad (test_input.Replies.test_bad) ... ok
+test_good (test_input.Replies.test_good) ... ok
+test_lines (test_input.Replies.test_lines) ... ok
+test_request (test_input.Requests.test_request) ... ok
+test_numbers_that_the_engine_has_too (test_input.Shared.test_numbers_that_the_engine_has_too)
+If more context were allowed here, the worker would refuse the end of a long prompt, and that trips the card for nothing. A page of ... ok
+
+----------------------------------------------------------------------
+Ran 14 tests in 0.437s
+
+OK
+
+== test_chat, 17 tests
+test_choice (test_chat.Choosing.test_choice) ... ok
+test_model_that_is_sure (test_chat.Choosing.test_model_that_is_sure)
+One candidate is left, so nothing is drawn, and the next choice is as if there had been none before. The engine adds the shares up one after ... ok
+test_twister (test_chat.Choosing.test_twister)
+The first and the ten thousandth number that the C++ standard names for mt19937. ... ok
+test_another_tokenizer (test_chat.Encoding.test_another_tokenizer) ... ok
+test_every_character (test_chat.Encoding.test_every_character)
+To tokens and back to the same bytes, all that UTF-8 has. The letters that stand for them come in runs with gaps. ... ok
+test_marker_that_comes_out_anyway (test_chat.Encoding.test_marker_that_comes_out_anyway)
+The tokenizer is asked to take a typed marker as text. If it ever doesn't, nobody gets to send one. ... ok
+test_template (test_chat.Encoding.test_template) ... ok
+test_typed_markers_stay_text (test_chat.Encoding.test_typed_markers_stay_text) ... ok
+test_bad (test_chat.Requests.test_bad) ... ok
+test_effort (test_chat.Requests.test_effort)
+The three levels that the checkpoint's tekken.json names. Any other word would go into the prompt all the same. ... ok
+test_good (test_chat.Requests.test_good) ... ok
+test_odd_values (test_chat.Requests.test_odd_values)
+In every place. There is a request then or a refusal, and never an error of our own, which would leave the client without an answer. ... ok
+test_room_for_the_answer (test_chat.Requests.test_room_for_the_answer)
+The prompt has 16 tokens here, and the context has to hold both. ... ok
+test_printed_scores_come_back (test_chat.Scores.test_printed_scores_come_back) ... ok
+test_characters_stay_whole (test_chat.Sending.test_characters_stay_whole) ... ok
+test_nothing_waits_without_a_reason (test_chat.Sending.test_nothing_waits_without_a_reason)
+Only what can be the beginning of a stop text. ... ok
+test_stop (test_chat.Sending.test_stop)
+Every way to cut a text into pieces gives the same, and no piece shows a part of the stop text. ... ok
+
+----------------------------------------------------------------------
+Ran 17 tests in 1.619s
+
+OK
+
+== test_guard, 57 tests
+test_breach_before_the_worker (test_guard.Beginning.test_breach_before_the_worker) ... ok
+test_configuration (test_guard.Beginning.test_configuration) ... ok
+test_files_that_make_no_sense (test_guard.Beginning.test_files_that_make_no_sense) ... ok
+test_files_that_the_server_has_not_read (test_guard.Beginning.test_files_that_the_server_has_not_read) ... ok
+test_latch (test_guard.Beginning.test_latch) ... ok
+test_loading_has_a_limit (test_guard.Beginning.test_loading_has_a_limit) ... ok
+test_new_latch_while_a_guard_runs (test_guard.Beginning.test_new_latch_while_a_guard_runs)
+Both would write the same file. Somebody who makes a new latch at the moment of a trip could turn that into an armed one. ... ok
+test_no_worker_before_a_lease (test_guard.Beginning.test_no_worker_before_a_lease) ... ok
+test_one_guard_for_a_card (test_guard.Beginning.test_one_guard_for_a_card) ... ok
+test_options_of_the_worker (test_guard.Beginning.test_options_of_the_worker)
+All eight ways, in the order of fitq-run whatever the order in the file, and before `serve`. The flag stays the last word. ... ok
+test_programs (test_guard.Beginning.test_programs) ... ok
+test_programs_that_cannot_be_started (test_guard.Beginning.test_programs_that_cannot_be_started)
+The digest is right. The lease has been granted by the time the worker's turn comes, and is given back. ... ok
+test_supervisor_that_gives_no_lease (test_guard.Beginning.test_supervisor_that_gives_no_lease) ... ok
+test_supervisor_that_is_not_believed (test_guard.Beginning.test_supervisor_that_is_not_believed) ... ok
+test_what_the_worker_gets (test_guard.Beginning.test_what_the_worker_gets)
+NANO_GUARD_BOARD is for a worker with a card. The others refuse it, even an empty one, so it isn't there at all. ... ok
+test_worker_that_is_another_one (test_guard.Beginning.test_worker_that_is_another_one) ... ok
+test_worker_that_never_opens (test_guard.Beginning.test_worker_that_never_opens) ... ok
+test_wrong_options_of_the_worker (test_guard.Beginning.test_wrong_options_of_the_worker) ... ok
+test_cards (test_guard.Cards.test_cards) ... ok
+test_guard_that_died_first (test_guard.Children.test_guard_that_died_first)
+Between the fork and the child's request to the kernel to be killed with it. The child belongs to somebody else by then. ... ok
+test_number_that_somebody_else_has (test_guard.Children.test_number_that_somebody_else_has)
+A child that has ended and been waited for. Its number is free, and can be that of any other program. ... ok
+test_guard_that_is_killed (test_guard.End.test_guard_that_is_killed) ... ok
+test_latch_that_cannot_be_written (test_guard.End.test_latch_that_cannot_be_written)
+A full disk. The file still says `running`, so nothing starts again. ... ok
+test_lease_that_ends_while_the_worker_closes (test_guard.End.test_lease_that_ends_while_the_worker_closes)
+The worker is left alone until it has ended, and even an exit status of 0 doesn't hide the fault. ... ok
+test_server_that_does_not_read (test_guard.End.test_server_that_does_not_read)
+It lives, and the pipe from the guard is full. A write that waits for room there would hold up the watch. ... ok
+test_server_that_leaves (test_guard.End.test_server_that_leaves) ... ok
+test_supervisor_that_does_not_end (test_guard.End.test_supervisor_that_does_not_end) ... ok
+test_worker_that_closes_its_output_first (test_guard.End.test_worker_that_closes_its_output_first)
+Its last line has been said, so that is no fault, however long the rest takes. An output that has ended can always be read, and ... ok
+test_worker_that_does_not_close (test_guard.End.test_worker_that_does_not_close) ... ok
+test_worker_that_says_a_lot_while_it_closes (test_guard.End.test_worker_that_says_a_lot_while_it_closes)
+More than fits into a pipe. Somebody has to read it, or the worker never ends and a good session looks like a fault. ... ok
+test_order_of_a_durable_write (test_guard.Files.test_order_of_a_durable_write)
+First the bytes are on the disk, then the name, then the folder. Any other order can leave an empty latch or the old one. ... ok
+test_page_that_keeps_its_size (test_guard.Files.test_page_that_keeps_its_size)
+Whoever reads a page that has become shorter is killed. That would be the guard. ... ok
+test_python_without_names_for_seals (test_guard.Files.test_python_without_names_for_seals)
+uv's was built against an older glibc. The kernel is the same. ... ok
+test_bad_lease (test_guard.Middle.test_bad_lease)
+In the middle of an operation and between two. The answer that was on its way goes nowhere. ... ok
+test_bad_worker (test_guard.Middle.test_bad_worker) ... ok
+test_clean_session (test_guard.Middle.test_clean_session) ... ok
+test_context (test_guard.Middle.test_context) ... ok
+test_first_operation_has_its_own_limit (test_guard.Middle.test_first_operation_has_its_own_limit) ... ok
+test_lease_that_the_guard_takes_away (test_guard.Middle.test_lease_that_the_guard_takes_away)
+Something of the worker can outlive it, in the kernel or as a helper. It finds the lease gone, even if the supervisor leaves it there. ... ok
+test_mistake_of_the_server (test_guard.Middle.test_mistake_of_the_server)
+The worker never sees such a line, and it is no fault of the card. ... ok
+test_nothing_waits_for_the_next_look (test_guard.Middle.test_nothing_waits_for_the_next_look)
+The guard looks before each operation. There is nothing to wait for then, and it would be a tick for each token. ... ok
+test_word_that_nobody_asked_for (test_guard.Middle.test_word_that_nobody_asked_for) ... ok
+test_worker_that_does_not_read (test_guard.Middle.test_worker_that_does_not_read)
+It answers as if it had, until its input is full. A write that waits for room there would hold up the watch. ... ok
+test_worker_that_takes_no_input (test_guard.Middle.test_worker_that_takes_no_input)
+It answers once and closes its input. Nobody waits for the limit of the next operation, which can be an hour. ... ok
+test_child_that_takes_a_moment_to_die (test_guard.Watch.test_child_that_takes_a_moment_to_die)
+The kernel ends a killed program when it gets to it. Only one that lives on for seconds hangs there, and that is what trips a card ... ok
+test_guard_that_was_away (test_guard.Watch.test_guard_that_was_away)
+It is stopped. The supervisor falls silent for longer than a lease lasts, and is back before the guard is. Nothing on the page ... ok
+test_guard_that_was_away_at_the_end (test_guard.Watch.test_guard_that_was_away_at_the_end)
+It is held up right after a look, the worker closes meanwhile, and nobody knows whether the lease was good for that long. ... ok
+test_lease_that_ends_before_the_worker_starts (test_guard.Watch.test_lease_that_ends_before_the_worker_starts)
+While the latch is being written. A disk can take its time over that. ... ok
+test_log_in_a_file (test_guard.Watch.test_log_in_a_file)
+A disk can hang as well, and nothing says so beforehand. So the guard writes to none while it watches. ... ok
+test_log_that_nobody_reads (test_guard.Watch.test_log_that_nobody_reads)
+A pager, a stopped terminal, a journal that hangs. The worker's words stay where they are, and the watch goes on. ... ok
+test_log_that_somebody_reads (test_guard.Watch.test_log_that_somebody_reads) ... ok
+test_machine_that_slept (test_guard.Watch.test_machine_that_slept)
+The clock of the lease stands still meanwhile, so the lease looks as fresh as before. Here the other clock jumps. ... ok
+test_output_that_ends (test_guard.Watch.test_output_that_ends)
+Neither can say anything from here on, and both live on. Nobody waits for the limit of the operation, which can be an hour. ... ok
+test_refused_is_never_said_after_a_worker (test_guard.Watch.test_refused_is_never_said_after_a_worker)
+An error in the guard itself, while it takes a worker down. The server must not read that as `no worker was started`. ... ok
+test_server_that_leaves_before_the_lease (test_guard.Watch.test_server_that_leaves_before_the_lease)
+It may take a minute until the first lease. Nobody waits for it without a server. ... ok
+test_server_that_leaves_before_the_worker_starts (test_guard.Watch.test_server_that_leaves_before_the_worker_starts) ... ok
+test_supervisor_that_no_kill_ends (test_guard.Watch.test_supervisor_that_no_kill_ends)
+It is in the kernel, in a read that doesn't come back. A second one would only hang there too, so this trips without a worker. ... ok
+
+----------------------------------------------------------------------
+Ran 57 tests in 64.008s
+
+OK
+
+== test_native, 10 tests
+test_another_policy (test_native.Native.test_another_policy)
+The server has read one policy. By the time a worker is wanted the file names another, with the right digest. ... guard: the configuration or the model has changed since the server read it. Start the server again
+ok
+test_command_of_the_supervisor (test_native.Native.test_command_of_the_supervisor)
+Its policy is as fixed as its program, and it can't be started on recorded or invented readings. ... ok
+test_guard_of_another_card (test_native.Native.test_guard_of_another_card)
+The server has read which two dies it is about. A guard that admits others, or the same the other way round, isn't its own. ... ok
+test_nodes_that_move (test_native.Native.test_nodes_that_move)
+The names stay and the cards behind them change, before the worker starts and while it loads. ... ok
+test_server (test_native.Native.test_server)
+What the server has read and what the guard admits are the same, and a remembered answer is as dead as a new one after a fault. ... breach: die 1 reads 71 degrees
+ok
+test_supervisor_that_is_not_enough (test_native.Native.test_supervisor_that_is_not_enough) ... ok
+test_the_other_way_round (test_native.Native.test_the_other_way_round)
+The first node belongs to the second die. All three name them in the order of the nodes. ... ok
+test_two_latches_for_one_card (test_native.Native.test_two_latches_for_one_card) ... ok
+test_what_both_programs_get (test_native.Native.test_what_both_programs_get)
+The worker is told which dies it has to find behind the nodes. The supervisor isn't told by the environment, and says it itself. ... ok
+test_worker_that_outlives_its_guard (test_native.Native.test_worker_that_outlives_its_guard)
+It hangs in the kernel, so it may still use the card. The latch says so to its own configuration, and the lock to every other. ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 9.441s
+
+OK
+
+== test_session, 27 tests
+test_a_conversation_goes_on (test_session.Sessions.test_a_conversation_goes_on) ... ok
+test_a_different_conversation (test_session.Sessions.test_a_different_conversation)
+As long as the last one, or longer, and yet another. The worker has to forget. ... ok
+test_answers_from_memory_keep_the_worker (test_session.Sessions.test_answers_from_memory_keep_the_worker)
+They need no operation, and yet somebody is there. ... ok
+test_cancelled_prompt (test_session.Sessions.test_cancelled_prompt) ... ok
+test_every_way_out_lets_the_next_one_in (test_session.Sessions.test_every_way_out_lets_the_next_one_in) ... ok
+test_fault_before_cached_reply (test_session.Sessions.test_fault_before_cached_reply) ... breach: die 1 reads 71 degrees
+ok
+test_fault_while_idle (test_session.Sessions.test_fault_while_idle) ... breach: die 1 reads 71 degrees
+ok
+test_fault_while_it_closes (test_session.Sessions.test_fault_while_it_closes)
+Nobody needs the worker any more, and it doesn't end as it should. The answers before that were right. There won't be another. ... breach: somebody else wrote the lease
+ok
+test_files_that_cannot_be_compared (test_session.Sessions.test_files_that_cannot_be_compared)
+Whatever the reason is, that worker is closed. Otherwise the next request would find it and use it. ... ok
+test_files_that_change_while_loading (test_session.Sessions.test_files_that_change_while_loading)
+The worker reads the model itself, after the guard has compared. It is closed again before anybody can ask it. ... ok
+test_files_that_changed (test_session.Sessions.test_files_that_changed)
+The worker had nothing to do and was closed. Before the next request somebody touches a file. Mode, board and number of tensors are ... guard: the configuration or the model has changed since the server read it. Start the server again
+guard: the configuration or the model has changed since the server read it. Start the server again
+guard: the configuration or the model has changed since the server read it. Start the server again
+guard: the configuration or the model has changed since the server read it. Start the server again
+guard: the configuration or the model has changed since the server read it. Start the server again
+guard: the configuration or the model has changed since the server read it. Start the server again
+guard: the configuration or the model has changed since the server read it. Start the server again
+guard: the configuration or the model has changed since the server read it. Start the server again
+guard: the configuration or the model has changed since the server read it. Start the server again
+guard: the configuration or the model has changed since the server read it. Start the server again
+guard: the configuration or the model has changed since the server read it. Start the server again
+guard: the configuration or the model has changed since the server read it. Start the server again
+guard: the configuration or the model has changed since the server read it. Start the server again
+guard: the configuration or the model has changed since the server read it. Start the server again
+ok
+test_guard_of_another_mode (test_session.Sessions.test_guard_of_another_mode)
+What the guard admits is what the server would tell its clients. It has to be the same. ... ok
+test_guard_that_cannot_be_started (test_session.Sessions.test_guard_that_cannot_be_started) ... ok
+test_guard_that_ends_badly (test_session.Sessions.test_guard_that_ends_badly)
+It says DONE and then ends as if something had been wrong. Nobody knows which is true, so it counts as a fault. ... ok
+test_guard_that_hangs (test_session.Sessions.test_guard_that_hangs)
+Nobody watches the worker then. A remembered answer isn't given, and the guard and with it the worker are gone at once. ... ok
+test_guard_that_no_kill_ends (test_session.Sessions.test_guard_that_no_kill_ends)
+It hangs in the kernel, on a disk that is gone. The client still hears why, and the server can end. ... ok
+test_guard_that_talks_nonsense (test_session.Sessions.test_guard_that_talks_nonsense)
+Its answers are read once more. One that can't be right ends it, because nobody knows then what else it does. ... ok
+test_guard_that_vanishes (test_session.Sessions.test_guard_that_vanishes) ... ok
+test_idle (test_session.Sessions.test_idle) ... ok
+test_one_at_a_time (test_session.Sessions.test_one_at_a_time) ... ok
+test_operator_who_ends_the_guard (test_session.Sessions.test_operator_who_ends_the_guard) ... ok
+test_reason_with_the_mark_of_an_answer (test_session.Sessions.test_reason_with_the_mark_of_an_answer)
+` @ ` stands in each answer of the guard. A reason with the same letters is none. ... breach: die 1 @ 71 C @ 0 1
+ok
+test_refusal_is_no_fault (test_session.Sessions.test_refusal_is_no_fault) ... ok
+test_request_that_gets_in_after_the_end (test_session.Sessions.test_request_that_gets_in_after_the_end)
+It has asked before the end, waited for the idle watch, and by the time it has the slot everything is closed. There must not be ... ok
+test_request_while_the_server_ends (test_session.Sessions.test_request_while_the_server_ends)
+To close a worker takes a while. Nobody waits for that, and nobody is told that the worker is only busy. ... ok
+test_two_requests_behind_the_idle_watch (test_session.Sessions.test_two_requests_behind_the_idle_watch)
+The watch is nobody's request, so one of them waits for it and gets in. The other one is second and hears that at once. ... ok
+test_worker_that_is_closed_under_the_idle_watch (test_session.Sessions.test_worker_that_is_closed_under_the_idle_watch)
+The watch sees a worker, and by the time it has the slot somebody else has closed that. It goes on, and watches the next one. ... breach: die 1 reads 71 degrees
+ok
+
+----------------------------------------------------------------------
+Ran 27 tests in 22.753s
+
+OK
+
+== test_server, 36 tests
+test_a_body_that_never_comes (test_server.Http.test_a_body_that_never_comes)
+It ends after a while, which is shorter here. Until then the worker is free for others. ... ok
+test_answer_without_a_text (test_server.Http.test_answer_without_a_text)
+The first token is the end. Even that is a stream with a beginning. ... ok
+test_client_of_http_1_0 (test_server.Http.test_client_of_http_1_0)
+It knows no chunks. A proxy may ask like that. ... ok
+test_client_that_closes_one_side (test_server.Http.test_client_that_closes_one_side)
+As socat does when its own input ends. That counts as one that has left. It can still read, so it hears why, and that the server isn't ending. ... ok
+test_client_that_leaves (test_server.Http.test_client_that_leaves)
+Nobody needs the rest. A stream would show it when it writes. What is sent as a whole wouldn't, until everything is there. ... ok
+test_command_line (test_server.Http.test_command_line) ... ok
+test_end_during_a_prompt (test_server.Http.test_end_during_a_prompt)
+A long one takes many operations, and nobody needs the rest of them. ... ok
+test_end_during_an_answer (test_server.Http.test_end_during_an_answer) ... ok
+test_end_while_loading (test_server.Http.test_end_while_loading) ... ok
+test_fault_in_a_stream (test_server.Http.test_fault_in_a_stream) ... ok
+test_fault_while_it_ends (test_server.Http.test_fault_while_it_ends)
+Every client got a right answer, and then the worker doesn't end as it should. Whoever started the server hears it. ... ok
+test_fault_whole (test_server.Http.test_fault_whole) ... ok
+test_half_a_body (test_server.Http.test_half_a_body)
+Even one that makes sense as it is. The rest could have said something else. ... ok
+test_half_a_character (test_server.Http.test_half_a_character)
+That is JSON, and what a program writes that cuts a text in the middle of an emoji. No tokenizer takes it, and an answer can name it only ... ok
+test_headers_that_are_wrong (test_server.Http.test_headers_that_are_wrong)
+Each of them gets an answer. One without the first two or with an odd number must not end in an error of our own. ... ok
+test_log_in_a_file (test_server.Http.test_log_in_a_file)
+The guard writes to no file. So the server has to, or what the worker said before a fault is lost. ... ok
+test_log_of_odd_clients (test_server.Http.test_log_of_odd_clients)
+Somebody reads it on a terminal, so what a client has sent mustn't steer that. A connection that is reset is no error of ours. ... ok
+test_log_that_nobody_reads (test_server.Http.test_log_that_nobody_reads)
+The server's own log stands still, on a pager or a disk that hangs, in the middle of an answer and with a worker that has much to ... ok
+test_markers_are_never_answered (test_server.Http.test_markers_are_never_answered) ... ok
+test_native_needs_the_flag (test_server.Http.test_native_needs_the_flag) ... ok
+test_next_turn_continues (test_server.Http.test_next_turn_continues) ... ok
+test_no_supervisor_no_port (test_server.Http.test_no_supervisor_no_port) ... ok
+test_nothing_is_left_of_a_session (test_server.Http.test_nothing_is_left_of_a_session)
+A server lives for weeks, and starts a guard again each time somebody asks after a pause. ... ok
+test_nothing_to_do (test_server.Http.test_nothing_to_do)
+The server looks for a signal ten times a second, its idle watch looks at the guard five times and the guard at the lease fifty times. ... ok
+test_one_request_for_a_connection (test_server.Http.test_one_request_for_a_connection)
+The server says so and closes it. Otherwise whoever reads a stream to its end would wait for a while. A client that sends more ... ok
+test_only_markers (test_server.Http.test_only_markers)
+The model offers nothing that may be said here. That is no fault of the card, so the worker goes on. ... ok
+test_port (test_server.Http.test_port)
+If somebody else has it, that shows before a worker loads, because on a card that takes long. It opens only once a worker is there. ... ok
+test_port_that_somebody_opens_meanwhile (test_server.Http.test_port_that_somebody_opens_meanwhile)
+Two can take the same port as long as neither has opened it. The one that comes second closes its worker as it should. ... ok
+test_second_request_waits_for_nobody (test_server.Http.test_second_request_waits_for_nobody) ... ok
+test_server_that_dies_in_a_stream (test_server.Http.test_server_that_dies_in_a_stream)
+Its client has to see that the answer broke off. The end of the connection alone would look like the end of the text. ... ok
+test_signal_that_another_thread_gets (test_server.Http.test_signal_that_another_thread_gets)
+The kernel gives it to any thread, mostly to the first one, and more often to another while requests come in. Python runs the handler ... ok
+test_signal_to_every_process (test_server.Http.test_signal_to_every_process)
+systemd does that at each stop unless the unit says KillMode=mixed. Worker and supervisor die of it, which is a fault. Nothing shields ... ok
+test_thinking_stop_and_length (test_server.Http.test_thinking_stop_and_length) ... ok
+test_too_many_clients (test_server.Http.test_too_many_clients) ... ok
+test_who_may_ask (test_server.Http.test_who_may_ask) ... ok
+test_whole_and_streamed (test_server.Http.test_whole_and_streamed) ... ok
+
+----------------------------------------------------------------------
+Ran 36 tests in 45.983s
+
+OK
+
+== test_handoff.Double, 8 tests
+test_between_requests (test_handoff.Double.test_between_requests)
+Nobody asks, and the server knows all the same. ... ok
+test_good_run (test_handoff.Double.test_good_run)
+The handshake, an answer, the same one from memory, and the end in the right order. ... ok
+test_never_good (test_handoff.Double.test_never_good) ... ok
+test_remembered (test_handoff.Double.test_remembered)
+The same prompt needs no launch, so no check of the worker stands in the way. The turn is held, so the idle watch doesn't help. ... breach: somebody else wrote the lease
+breach: die 1 reads 71 degrees
+breach: somebody else wrote the lease
+ok
+test_streamed (test_handoff.Double.test_streamed) ... ok
+test_while_it_closes (test_handoff.Double.test_while_it_closes)
+The worker may close by itself, and that it does so cleanly hides nothing. An output counts as closed for good after a second. Here ... ok
+test_while_it_loads (test_handoff.Double.test_while_it_loads) ... ok
+test_whole (test_handoff.Double.test_whole) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 38.490s
+
+OK
+
+== test_engine.Scalar, 5 tests
+test_chat (test_engine.Scalar.test_chat) ... ok
+test_context_to_the_end (test_engine.Scalar.test_context_to_the_end)
+The last token that fits is answered, and the worker is still well. ... ok
+test_lease_frozen (test_engine.Scalar.test_lease_frozen) ... ok
+test_lease_lost (test_engine.Scalar.test_lease_lost) ... ok
+test_scores_and_choices (test_engine.Scalar.test_scores_and_choices)
+The same twenty candidates after each token, and GENERATE's own choice, for prompts read in one piece or in several. ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 34.464s
+
+OK
+
+== test_engine.Simulated, 5 tests
+test_answer_and_its_faults (test_engine.Simulated.test_answer_and_its_faults)
+A good answer first. The number of its launches then says where the last step is, so that a fault in it comes after the ... ok
+test_chat (test_engine.Simulated.test_chat)
+Replay a one-token answer. Only the first request has to compute the prompt. ... ok
+test_lease_frozen (test_engine.Simulated.test_lease_frozen)
+The worker and the guard both see this one, at about the same time. Whoever is first, the lease is named as the reason. ... ok
+test_native_worker_without_a_lease (test_engine.Simulated.test_native_worker_without_a_lease)
+fitq-run itself refuses, so a guard that forgot the lease would get no answer either. ... ok
+test_scores_and_choices (test_engine.Simulated.test_scores_and_choices)
+The same twenty candidates after each token, and GENERATE's own choice, for prompts read in one piece or in several. ... fake: calls 38800, after hang 0, nonsense 0, launches 708, left: files 0, channels 0, handles 0, card maps 0, cpu maps 0
+ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 105.859s
+
+OK
+
+== test_engine.Native, 1 tests
+test_nodes_that_are_no_card (test_engine.Native.test_nodes_that_are_no_card)
+It takes the lease and the names of the dies, reads the model, opens the first node and asks no more, because that belongs to no ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.443s
+
+OK
+
+== test_handoff.Real, 11 tests
+test_between_requests (test_handoff.Real.test_between_requests)
+Nobody asks, and the server knows all the same. ... ok
+test_each_signal (test_handoff.Real.test_each_signal)
+Whatever goes bad after the lease was given takes it away again, and with it the answer that needs no launch. ... k80-supervisor: breach: dies at 45000 and 71000 mC, the limit is 70000 mC
+k80-supervisor: breach: die 0 at 98000000 uW, its limit is 97000000 uW
+k80-supervisor: breach: die 0 has a power cap of 150000000 uW, the config relies on 103000000 uW
+k80-supervisor: breach: die 1 volatile_uncorrected rose from 0 to 1, allowed are 0
+k80-supervisor: breach: die 0 retired_pending rose from 0 to 1, allowed are 0
+k80-supervisor: breach: 0000:83:00.0 aer_dev_nonfatal: CmpltTO 1
+k80-supervisor: breach: the kernel's log: nouveau 0000:83:00.0: fifo: fault 01
+ok
+test_first_line (test_handoff.Real.test_first_line)
+All that the native mode asks for, and no pace that nobody has measured. ... ok
+test_good_run (test_handoff.Real.test_good_run)
+The handshake, an answer, the same one from memory, and the end in the right order. ... ok
+test_live_on_files (test_handoff.Real.test_live_on_files)
+A native configuration with nothing wrong but the kernel: a healthy board below /sys, nouveau, the policy, the right command. The ... ok
+test_never_good (test_handoff.Real.test_never_good) ... ok
+test_remembered (test_handoff.Real.test_remembered)
+The same prompt needs no launch, so no check of the worker stands in the way. The turn is held, so the idle watch doesn't help. ... k80-supervisor: breach: the kernel's log didn't come back in time
+k80-supervisor: breach: die 1 temp1_input didn't come back in time
+k80-supervisor: breach: die 0 memory_health: its device is gone
+k80-supervisor: breach: die 1 config: it begins with ffffffff and not de102d10, so the die is gone or another
+k80-supervisor: breach: dies at 45000 and 71000 mC, the limit is 70000 mC
+ok
+test_streamed (test_handoff.Real.test_streamed) ... ok
+test_while_it_closes (test_handoff.Real.test_while_it_closes)
+The worker may close by itself, and that it does so cleanly hides nothing. An output counts as closed for good after a second. Here ... ok
+test_while_it_loads (test_handoff.Real.test_while_it_loads) ... ok
+test_whole (test_handoff.Real.test_whole) ... ok
+
+----------------------------------------------------------------------
+Ran 11 tests in 80.638s
+
+OK
+
+== test_engine.Supervised, 2 tests
+test_answer (test_engine.Supervised.test_answer)
+The scores of the scalar decoder, the same again from memory without a launch, and a clean end under a lease that is still good. ... fake: calls 16820, after hang 0, nonsense 0, launches 282, left: files 0, channels 0, handles 0, card maps 0, cpu maps 0
+ok
+test_lease_that_ends_in_an_answer (test_engine.Supervised.test_lease_that_ends_in_an_answer) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 33.487s
+
+OK
+check.sh: all passed
+
+$ check.sh --engine DIR --mutants          exit 0
+noticed  the lease is never looked at: test_guard.Middle.test_bad_lease, 2.6 s
+noticed  an old lease is good: test_guard.Middle.test_bad_lease, 2.7 s
+noticed  a lease that is just too old: test_input.Lease.test_word, 0.1 s
+noticed  a pace above 100 is good: test_guard.Middle.test_bad_lease, 5.1 s
+noticed  a fault doesn't kill the worker: test_guard.Middle.test_bad_lease, 2.5 s
+noticed  a lease for what outlives the worker: test_guard.Middle.test_lease_that_the_guard_takes_away, 2.5 s
+noticed  a page without seals: test_guard.Files.test_page_that_keeps_its_size, 0.1 s
+noticed  names that not every Python has: test_guard.Files.test_python_without_names_for_seals, 0.2 s
+noticed  no wait for the first lease: test_guard.Beginning.test_supervisor_that_gives_no_lease, 1.0 s
+noticed  synthetic telemetry for the card: test_native.Native.test_supervisor_that_is_not_enough, 1.2 s
+noticed  another board is watched: test_native.Native.test_supervisor_that_is_not_enough, 1.2 s
+noticed  nobody watches the power limit: test_native.Native.test_supervisor_that_is_not_enough, 2.1 s
+noticed  a slot that PCI doesn't have: test_guard.Cards.test_cards, 0.1 s
+noticed  any supervisor for the card: test_native.Native.test_command_of_the_supervisor, 1.3 s
+noticed  a policy that isn't pinned: test_native.Native.test_command_of_the_supervisor, 1.2 s
+noticed  the native worker isn't told its dies: test_native.Native.test_what_both_programs_get, 0.3 s
+noticed  every worker is told dies: test_guard.Beginning.test_what_the_worker_gets, 0.5 s
+noticed  the supervisor is told dies: test_native.Native.test_what_both_programs_get, 0.4 s
+noticed  nodes that moved before the start: test_native.Native.test_nodes_that_move, 1.1 s
+noticed  nodes that moved while loading: test_native.Native.test_nodes_that_move, 1.9 s
+noticed  a log that waits: test_guard.Watch.test_log_that_nobody_reads, 6.6 s
+noticed  a journal that waits: test_guard.Watch.test_log_that_nobody_reads, 4.6 s
+noticed  a disk that waits: test_guard.Watch.test_log_in_a_file, 0.7 s
+noticed  a log that waits behind the server: test_server.Http.test_log_that_nobody_reads, 4.0 s
+noticed  a worker that holds up the watch: test_guard.Middle.test_worker_that_does_not_read, 10.4 s
+noticed  a server that holds up the watch: test_guard.End.test_server_that_does_not_read, 10.4 s
+noticed  a tick for each token: test_guard.Middle.test_nothing_waits_for_the_next_look, 1.3 s
+noticed  the worker's words get lost: test_server.Http.test_log_in_a_file, 1.2 s
+noticed  an output that ends: test_guard.Watch.test_output_that_ends, 20.4 s
+noticed  an input that ends: test_guard.Middle.test_worker_that_takes_no_input, 20.4 s
+noticed  an output that ends at the last moment: test_handoff.Double.test_while_it_closes, 6.9 s
+noticed  a guard that was away: test_guard.Watch.test_guard_that_was_away, 21.3 s
+noticed  a guard that was away at the end: test_guard.Watch.test_guard_that_was_away_at_the_end, 1.1 s
+noticed  a machine that slept: test_guard.Watch.test_machine_that_slept, 20.4 s
+noticed  an output that ends while the worker closes: test_guard.End.test_worker_that_closes_its_output_first, 1.7 s
+noticed  a guard that never sleeps: test_guard.End.test_worker_that_closes_its_output_first, 1.8 s
+noticed  a supervisor that no kill ends: test_guard.Watch.test_supervisor_that_no_kill_ends, 1.0 s
+noticed  a supervisor that takes a moment to die: test_guard.Watch.test_child_that_takes_a_moment_to_die, 1.9 s
+noticed  a worker that takes a moment to die: test_guard.Watch.test_child_that_takes_a_moment_to_die, 0.7 s
+noticed  REFUSED after a worker: test_guard.Watch.test_refused_is_never_said_after_a_worker, 0.4 s
+noticed  the word for `refused` after the start: test_guard.Middle.test_bad_worker, 5.0 s
+noticed  a lease for a server that has left: test_guard.Watch.test_server_that_leaves_before_the_lease, 20.2 s
+noticed  a lease that ended before the start: test_guard.Watch.test_lease_that_ends_before_the_worker_starts, 0.7 s
+noticed  a worker for a server that has left: test_guard.Watch.test_server_that_leaves_before_the_worker_starts, 0.7 s
+noticed  a simulated card that exists: test_input.Configuration.test_names_of_a_simulated_card, 0.1 s
+noticed  a simulated card with any name: test_input.Configuration.test_names_of_a_simulated_card, 0.1 s
+noticed  options that are neither true nor false: test_guard.Beginning.test_wrong_options_of_the_worker, 1.1 s
+noticed  options for the scalar worker: test_guard.Beginning.test_wrong_options_of_the_worker, 1.3 s
+noticed  options behind the command: test_guard.Beginning.test_options_of_the_worker, 0.5 s
+noticed  any first word: test_guard.Beginning.test_supervisor_that_is_not_believed, 4.0 s
+noticed  a signal is missing: test_guard.Beginning.test_supervisor_that_is_not_believed, 3.4 s
+noticed  another boot: test_guard.Beginning.test_supervisor_that_is_not_believed, 2.2 s
+noticed  the worker outlives the guard: test_guard.End.test_guard_that_is_killed, 5.5 s
+noticed  the worker of a guard that died first: test_guard.Children.test_guard_that_died_first, 0.1 s
+noticed  a number that somebody else has: test_guard.Children.test_number_that_somebody_else_has, 0.1 s
+noticed  the latch doesn't say running: test_guard.End.test_guard_that_is_killed, 0.4 s
+noticed  a word of ours that looks like somebody else's: test_guard.Middle.test_bad_worker, 1.3 s
+noticed  a fault leaves the latch armed: test_guard.Middle.test_bad_worker, 4.4 s
+noticed  a fault while closing is dropped: test_guard.End.test_lease_that_ends_while_the_worker_closes, 3.4 s
+noticed  a supervisor that keeps its lease: test_guard.End.test_supervisor_that_does_not_end, 1.9 s
+noticed  a supervisor that nobody asks to end: test_guard.Beginning.test_worker_that_never_opens, 20.4 s
+noticed  answers aren't read: test_guard.Middle.test_bad_worker, 1.6 s
+noticed  words that nobody asked for: test_guard.Middle.test_word_that_nobody_asked_for, 20.4 s
+noticed  the worker gets the environment: test_guard.Beginning.test_what_the_worker_gets, 0.4 s
+noticed  the worker can write its lease: test_guard.Beginning.test_what_the_worker_gets, 0.4 s
+noticed  NVIDIA's library is allowed: test_guard.Beginning.test_programs, 0.4 s
+noticed  another program: test_guard.Beginning.test_programs, 0.4 s
+noticed  a model that makes no sense: test_guard.Beginning.test_files_that_make_no_sense, 2.1 s
+noticed  more context than the engine has: test_input.Configuration.test_context, 0.1 s
+noticed  another limit than the engine's: test_input.Shared.test_numbers_that_the_engine_has_too, 0.1 s
+noticed  another page than the engine's: test_input.Shared.test_numbers_that_the_engine_has_too, 0.1 s
+noticed  a file that only JSON can read: test_input.Configuration.test_what_only_json_can_say, 0.1 s
+noticed  a path with half a character: test_input.Configuration.test_what_only_json_can_say, 0.1 s
+noticed  a reason that the log can't take: test_guard.Beginning.test_latch, 0.8 s
+noticed  a guard that died is forgotten: test_guard.Beginning.test_latch, 0.9 s
+noticed  a trip is forgotten: test_guard.Beginning.test_latch, 0.8 s
+noticed  another kind of latch: test_guard.Beginning.test_latch, 0.8 s
+noticed  a latch before its bytes: test_guard.Files.test_order_of_a_durable_write, 0.1 s
+noticed  a latch before its name: test_guard.Files.test_order_of_a_durable_write, 0.1 s
+noticed  a new latch while a guard runs: test_guard.Beginning.test_new_latch_while_a_guard_runs, 0.6 s
+noticed  two guards for a card: test_guard.Beginning.test_one_guard_for_a_card, 0.4 s
+noticed  a lock that ends with the guard: test_native.Native.test_worker_that_outlives_its_guard, 0.6 s
+noticed  two latches for a card: test_native.Native.test_two_latches_for_one_card, 0.6 s
+noticed  a conversation that isn't the same: test_session.Sessions.test_a_different_conversation, 0.5 s
+noticed  a remembered answer without a look: test_session.Sessions.test_fault_before_cached_reply, 0.4 s
+noticed  a remembered answer for nobody: test_session.Sessions.test_cancelled_prompt, 0.4 s
+noticed  a reason that looks like an answer: test_session.Sessions.test_reason_with_the_mark_of_an_answer, 0.8 s
+noticed  patience with a guard that hangs: test_session.Sessions.test_guard_that_hangs, 29.4 s
+noticed  files that changed before the start: test_session.Sessions.test_files_that_changed, 5.5 s
+noticed  the guard isn't told what was read: test_session.Sessions.test_files_that_changed, 5.6 s
+noticed  files that changed while loading: test_session.Sessions.test_files_that_change_while_loading, 0.9 s
+noticed  files that nobody could compare: test_session.Sessions.test_files_that_cannot_be_compared, 0.4 s
+noticed  another index: test_session.Sessions.test_files_that_changed, 5.2 s
+noticed  another config of the model: test_session.Sessions.test_files_that_changed, 5.2 s
+noticed  other weights: test_session.Sessions.test_files_that_changed, 5.3 s
+noticed  another policy: test_native.Native.test_another_policy, 0.4 s
+noticed  a guard of another mode: test_session.Sessions.test_guard_of_another_mode, 0.3 s
+noticed  a guard of another card: test_native.Native.test_guard_of_another_card, 0.2 s
+noticed  the server forgets a fault: test_session.Sessions.test_fault_while_idle, 5.4 s
+noticed  the idle watch as somebody's request: test_session.Sessions.test_two_requests_behind_the_idle_watch, 0.6 s
+noticed  a second request that waits: test_session.Sessions.test_two_requests_behind_the_idle_watch, 1.1 s
+noticed  a request that waits for the end: test_session.Sessions.test_request_while_the_server_ends, 1.2 s
+noticed  a worker after the end: test_session.Sessions.test_request_that_gets_in_after_the_end, 0.7 s
+noticed  a door that stays shut: test_session.Sessions.test_every_way_out_lets_the_next_one_in, 0.4 s
+noticed  another worker than the server expects: test_session.Sessions.test_guard_that_talks_nonsense, 0.2 s
+noticed  a wrong answer that the guard passed on: test_session.Sessions.test_guard_that_talks_nonsense, 0.2 s
+noticed  a good line before a wrong one: test_session.Sessions.test_guard_that_talks_nonsense, 0.2 s
+noticed  a guard that says DONE and stays: test_session.Sessions.test_guard_that_ends_badly, 6.7 s
+noticed  answers from memory that count for nothing: test_session.Sessions.test_answers_from_memory_keep_the_worker, 2.1 s
+noticed  an idle watch that ends: test_session.Sessions.test_worker_that_is_closed_under_the_idle_watch, 5.8 s
+noticed  a guard that ends badly: test_session.Sessions.test_guard_that_ends_badly, 0.7 s
+noticed  a signal that another thread gets: test_server.Http.test_signal_that_another_thread_gets, 31.1 s
+noticed  a server that never rests: test_server.Http.test_nothing_to_do, 1.4 s
+noticed  an idle watch that never rests: test_server.Http.test_nothing_to_do, 1.6 s
+noticed  a server that ends well after a fault: test_server.Http.test_fault_while_it_ends, 0.9 s
+noticed  a score that isn't finite: test_chat.Scores.test_printed_scores_come_back, 1.0 s
+noticed  two scores that are equal: test_input.Replies.test_good, 0.1 s
+noticed  markers in an answer: test_server.Http.test_markers_are_never_answered, 0.5 s
+noticed  [DONE] after a fault: test_server.Http.test_fault_in_a_stream, 3.4 s
+noticed  half an answer that looks complete: test_server.Http.test_end_during_an_answer, 5.6 s
+noticed  a stream that breaks off unseen: test_server.Http.test_server_that_dies_in_a_stream, 0.5 s
+noticed  chunks for a client that knows none: test_server.Http.test_client_of_http_1_0, 0.4 s
+noticed  a fault that looks like a dead server: test_server.Http.test_fault_in_a_stream, 1.4 s
+noticed  an error that comes before its stream: test_server.Http.test_second_request_waits_for_nobody, 0.4 s
+noticed  text that was held back: test_server.Http.test_thinking_stop_and_length, 1.2 s
+noticed  half of a body: test_server.Http.test_half_a_body, 0.4 s
+noticed  a length with thousands of digits: test_server.Http.test_headers_that_are_wrong, 0.5 s
+noticed  an error that can't be sent: test_server.Http.test_half_a_character, 0.4 s
+noticed  a connection that is reset: test_server.Http.test_log_of_odd_clients, 0.4 s
+noticed  a client that steers the terminal: test_server.Http.test_log_of_odd_clients, 0.4 s
+noticed  a client that sends more has left: test_server.Http.test_one_request_for_a_connection, 5.7 s
+noticed  a client that has left: test_server.Http.test_client_that_leaves, 1.8 s
+noticed  a stream of two answers: test_server.Http.test_whole_and_streamed, 0.4 s
+noticed  words that nobody knows: test_server.Http.test_command_line, 20.4 s
+noticed  a port that nobody has asked for: test_server.Http.test_port, 10.4 s
+noticed  a port that opens too early: test_server.Http.test_port, 0.5 s
+noticed  a port that somebody opens meanwhile: test_server.Http.test_port_that_somebody_opens_meanwhile, 1.5 s
+noticed  children that no signal ends: test_server.Http.test_signal_to_every_process, 0.9 s
+noticed  a server that waits for itself: test_server.Http.test_no_supervisor_no_port, 20.1 s
+noticed  any host name: test_server.Http.test_who_may_ask, 0.4 s
+noticed  open to the network: test_server.Http.test_who_may_ask, 0.4 s
+noticed  typed markers become markers: test_chat.Encoding.test_typed_markers_stay_text, 0.9 s
+noticed  half a character for the tokenizer: test_chat.Requests.test_odd_values, 0.9 s
+noticed  a number that is too large for a float: test_chat.Requests.test_odd_values, 0.8 s
+noticed  a letter for another byte: test_chat.Encoding.test_every_character, 0.9 s
+noticed  a marker that comes out anyway: test_chat.Encoding.test_marker_that_comes_out_anyway, 0.9 s
+noticed  a prompt that leaves no room: test_chat.Requests.test_room_for_the_answer, 0.9 s
+noticed  a message without a content: test_chat.Requests.test_bad, 1.0 s
+noticed  what a client library leaves empty: test_chat.Requests.test_good, 1.0 s
+noticed  text that waits without a reason: test_chat.Sending.test_nothing_waits_without_a_reason, 1.0 s
+noticed  a sum that the engine rounds in another way: test_chat.Choosing.test_model_that_is_sure, 1.0 s
+noticed  a choice where there is none: test_chat.Choosing.test_model_that_is_sure, 1.0 s
+noticed  a level that the checkpoint doesn't have: test_chat.Requests.test_effort, 1.0 s
+noticed  only the last system text: test_chat.Encoding.test_template, 1.1 s
+noticed  half of a stop text is sent: test_chat.Sending.test_stop, 0.9 s
+noticed  another order of the random numbers: test_engine.Scalar.test_scores_and_choices, 6.6 s
+156 of 156 planted mistakes were noticed
+
+$ check.sh --supervisor DIR --soak 600 SEED          exit 0, six side by side
+179 servers from seed 1000000 on, 12118 requests, {200: 3111, 503: 6259, None: 499, 429: 2249}. 0 broke a rule
+186 servers from seed 1010000 on, 12078 requests, {200: 2989, 429: 2202, 503: 6349, None: 538}. 0 broke a rule
+188 servers from seed 1020000 on, 12693 requests, {200: 3205, 503: 6443, None: 602, 429: 2443}. 0 broke a rule
+186 servers from seed 1030000 on, 12820 requests, {200: 3108, 429: 2363, 503: 6694, None: 655}. 0 broke a rule
+182 servers from seed 1040000 on, 11931 requests, {200: 2953, 503: 6246, None: 510, 429: 2222}. 0 broke a rule
+192 servers from seed 1050000 on, 12271 requests, {200: 3028, 429: 2360, 503: 6242, None: 641}. 0 broke a rule
+The same with a server that sleeps for good while it waits for a signal: 10 of 10 servers broke a rule.
+
+Search for rules that no test checks, by scripts that aren't kept. They change one place at a time and run the tests that reach it. Run on earlier states.
+guard, session, server, settings, wire, latch and lease, 682 changed conditions, operands, calls, assignments, handlers and edges: 622 noticed, 60 not. By reading, those 60 change the words or the order of a message, take away one of two checks that cover each other, or clean up right before the process ends.
+Every number in all program files made larger, and all of the above in chat.py, 469 changes, 41 of them left out by reading: 332 noticed, 96 not. With the tests written after that, 88 of the 96 again: 47 noticed, 41 not. The lines of the other 8 have changed since. Two are noticed on the new lines, two are gone, four make no difference.
+So 45 of the second list stay unnoticed. By reading: how long something waits, the words of a message, models of an absurd size, arguments that nobody uses, last digits.
+
+The checkpoint's own files, by scripts that aren't kept because they need these files, jinja2 or 3 GB of weights.
+6000 random conversations through chat.parse, with the levels of reasoning_effort that tekken.json names: the same tokens as with chat_template.jinja. In 1073 of them the template drops a system text that ours keeps, so it got the system texts as lists, which it adds up.
+6000 random token lists: the same text as tokenizers gives.
+As of commit 46d7981, after which lease.py and server.py have changed: the server in its scalar mode with the published config.json and tokenizer.json, an index of 29,664 tensors in 40 layers and random weights: ready after 1.1 s, and an answer of 2 tokens to a prompt of 4 after 1392 s, the same as from the decoder driven by hand.
+
+Merged with commit 2e7ce64 of k80/native-integration, without the tests that need its engine: 181 tests pass, and so do the five in ../supervisor/tests that run guard.py with a supervisor built from the same tree.
+
+Clients that others have written, by scripts that aren't kept because they need these programs.
+OpenAI's JavaScript library 7.59.0 under bun 1.4.5 and node v26.13.1: the list of models, whole and streamed answers, its helper for streams, refusals, two requests at once and a client that leaves a stream. A trip, a SIGTERM and a SIGKILL of the server in the middle of a whole answer, of a stream and of a stream with the helper: it throws each time.
+curl: whole, streamed, a body of 1.5 MB with Expect: 100-continue. A request in chunks gets 400, and HEAD 501.
+One server for long, with double.py: 300 sessions, then 20000 requests in one, then 3000 clients that leave or send nonsense. The same threads, descriptors and children after each. Memory of the server 31816 to 32152 KiB, then 31672 to 32036 KiB, of the guard 21628 to 21628 KiB.
+
+SHA-256 of what was tested
+66f46ffdf9d5f56c057c0bf9f9b6135844b400f7b0534920778fdaca3da24d1b  ./chat.py
+627845102aab96aac759d771bf6fd97059590a27e878dff37c7f71e8f36dba39  ./check.sh
+2b36948a9f848000f8928bd330d71310492b9c8c2d106b9957bdb41d36e15746  ./guard.py
+2e466de854d9c2e84d4259d32159b90fb677be8e811c527582b5e888118aba2f  ./latch.py
+a1e463335c17171b9f16bbfd824e41293904f2659fa0956a7a172a5aede2778f  ./lease.py
+2ed024cc8d8c93a09255d0078c98d460c6bec3b5cc02b1d7b9cb9794dfd2c654  ./server.py
+0740022f20ecd31e5a8809f1acacc8bedf341718feec4da41a36504054f5438d  ./session.py
+3963470ef4edc76d34001d99616e3dfb3ae27686166c4c2c48a5b9fdbb21ebfd  ./settings.py
+6edc47cc516398b19871ca363c0a0be84a84f79f2649d0193cff07dc26c8eda1  ./tests/bench.py
+cf8aa95199583ca5f5d15666ab24bf720c5e12d719e1ad062a070cf8cd1a76aa  ./tests/double.py
+a16e2609dca7d228225c1dfebba29fa59e5887d8b6ee99841cc8ac049aecaef0  ./tests/mutants.py
+951d0458715e8e5460c341f1a0d3c798ca37796caa6f6373f29912a625160bae  ./tests/scripted.py
+94e89fca4644e5150136d8b1840c9960f3392b5e02bab672c51c9a7040dc1b13  ./tests/simulated.py
+22793260a7db7a584df3080b55ac2bb1d93a883f01d15269675aab8faed4ea89  ./tests/soak.py
+639648d9e18f66ffa10f18a5f232960a2923a4bb86ef6e82439ecc2fe458a7eb  ./tests/test_chat.py
+fa974fa51aa1164b5113cbf454d98982e7557f7ee8dff404b5d8289349edac52  ./tests/test_engine.py
+1f592cea0c4177f5c5209ea6c0ff71dea58a75b6391035d4c6122cfba4c6bd29  ./tests/test_guard.py
+091fb24fac351005ac8504f4552f5f6f89ce57c4626e4b9971bd49cb603e9831  ./tests/test_handoff.py
+226239ddd83ec696d8f9ea10da8aa243ac4d26e86d7986d291ae1de9a51bcd22  ./tests/test_input.py
+a2799d14cf489ec88bd48364ede38640bb5978a9182512f522cf1a35dfa8286b  ./tests/test_native.py
+af596b5af1b463f0c1c5b48fed5c51b841ff2c3b06a746ec96a6d4a3e240f323  ./tests/test_server.py
+3f137a4074d279ad6819df069ecfeed462c22dd1393813e83f199f15b5fd7141  ./tests/test_session.py
+aa6f48b6f91157090b10bf1391798024fba1e8aa84039f1a0320e61a182dfc74  ./tests/tiny.py
+8f6529607143c9d0159bb358c731820e64c4d296c8c80009577caa4eec6e4d2d  ./wire.py
+4b8a9f37d45362c6e10869040e8a70121b1b294c3a73313507ae0cb896dfc2a6  tokenizers 1.0.0, tokenizers.abi3.so
+d1a79d6979bfe8037c6ef5cb42812ce9e0740261cdcdcd3e42e6e0d7d81547e3  tokenizer.json

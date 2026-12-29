@@ -1,0 +1,43 @@
+ok: check
+ok: 0 lint findings
+ok listed=0 picked=6 executed=6 passed=6 failed=0 skipped=0 refused=0
+ok: built fitq37.main -> ./emit
+ok: check
+ok: built fitq37.main -> ./emit
+ok: built planner.main -> ./plan
+packed: nvdisasm matches 6 kernels, 1505 instructions and all control fields
+projection: nvdisasm matches 10 kernels, 4942 instructions and all control fields
+packed: cuobjdump matches 6 kernels, 1505 instructions and all control fields
+projection: cuobjdump matches 10 kernels, 4942 instructions and all control fields
+fq1p5 d0: 128 rows, relative L2 4.8804456e-07, displaced rows rejected
+fq1p5 d1: 128 rows, relative L2 4.1121465e-07, displaced rows rejected
+fq1p75 d0: 128 rows, relative L2 6.3354386e-07, displaced rows rejected
+fq1p75 d1: 256 rows, relative L2 5.6337394e-07, displaced rows rejected
+fq2 d0: 128 rows, relative L2 4.1519219e-07, displaced rows rejected
+fq2 d1: 128 rows, relative L2 5.7087129e-07, displaced rows rejected
+fq2p5 d0: 128 rows, relative L2 1.069157e-06, displaced rows rejected
+fq2p5 d1: 128 rows, relative L2 1.1997822e-06, displaced rows rejected
+planner: 81 invalid shapes, spans, masks, formats and lengths refused before output
+fq4 d0: 128 rows, relative L2 7.3354694e-07, displaced rows rejected
+fq4 d1: 128 rows, relative L2 7.6208391e-07, displaced rows rejected
+fq4p5 d0: 128 rows, relative L2 4.5330914e-07, displaced rows rejected
+fq4p5 d1: 128 rows, relative L2 4.4844282e-07, displaced rows rejected
+fq5 d0: 128 rows, relative L2 7.081289e-07, displaced rows rejected
+fq5 d1: 128 rows, relative L2 7.4120337e-07, displaced rows rejected
+fq5p5 d0: 128 rows, relative L2 6.4536932e-07, displaced rows rejected
+fq5p5 d1: 128 rows, relative L2 5.5670829e-07, displaced rows rejected
+fq6 d0: 128 rows, relative L2 5.2607952e-07, displaced rows rejected
+fq6 d1: 128 rows, relative L2 4.7469174e-07, displaced rows rejected
+native launch pairs: 18 bank and descriptor pairs agree bitwise with direct launches
+native launch pairs: unequal input and output grids verified for all nine formats
+packed2_affine: 512 FP32 outputs match scalar reference bitwise
+packed2_dot4: 128 FP32 outputs match scalar reference bitwise
+fq2_partial: 640 FP32 outputs match scalar reference bitwise
+fq2_affine: 512 FP32 outputs match scalar reference bitwise
+fq4_partial: 640 FP32 outputs match scalar reference bitwise
+fq4_affine: 512 FP32 outputs match scalar reference bitwise
+lm_head: 131072 x 3072 FQ6 per die, 301989888-byte sparse stream, one byte short refused
+lm_head: all 24 input blocks and projection block 1023 of 1024 match Blood scalar results bitwise
+fitq37: OK
+fitq37-packed: OK
+fitq37-plan: OK

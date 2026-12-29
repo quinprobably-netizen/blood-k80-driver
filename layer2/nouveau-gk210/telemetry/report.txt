@@ -1,0 +1,45 @@
+REFUSED. This nouveau cannot feed a live supervisor on a Tesla K80.
+
+The source. Line numbers are those after the patches
+  68c7e6dc13e36829  drivers/gpu/drm/nouveau
+  e612524c0d6b1ff4  drivers/hwmon/hwmon.c
+  655e875adf122f7c  include/linux/hwmon.h
+  6e351b3a2b3cdc66  gk210-bringup.patch
+  audited: README.md was written from exactly this
+
+In the source, and not yet seen on a GK210
+            temp1_input                nouveau_hwmon.c:380: ret = nvkm_therm_temp_get(therm);
+            power1_input               nouveau_hwmon.c:508: *val = nvkm_iccsense_read_all(iccsense);
+
+power1_cap: a limit that something enforces
+  missing   a clock                    something nouveau can slow down
+                                       now: nvf2_chipset has no .clk (nvkm/engine/device/base.c:1813)
+  missing   a comparison               something that slows it down above the limit
+                                       now: the hwmon file is the only reader of the power sensors (nouveau_hwmon.c:508)
+  missing   a file                     HWMON_P_CAP, after the other two
+                                       now: hwmon is asked for HWMON_P_INPUT | HWMON_P_CAP_MAX | HWMON_P_CRIT (nouveau_hwmon.c:231)
+
+memory_health: one file with the values below
+  missing   the file                   all values at once, or an error
+                                       now: nouveau's own files have other names (nouveau_hwmon.c:46, :78, :111, :166, :189)
+
+  Live. The die has to be asked on every read. Only these can show how the memory is now
+  missing   ecc_enabled                the register that says whether this die runs with ECC
+  missing   volatile_corrected         counts from video memory, L2 and the shader units
+  missing   volatile_uncorrected       the same for errors that were not corrected
+                                       now: ECC is four names of error bits for the log, nothing else (nvkm/subdev/ltc/gf100.c:83, :84, nvkm/engine/gr/gf100.c:1290, :1291)
+
+  Record. The InfoROM keeps it across drivers. A baseline to compare with, never a sign of health
+  missing   lifetime_dram_corrected    the ECC record in this die's InfoROM
+  missing   lifetime_dram_uncorrected  the same
+  missing   retired_single_bit         the list of retired pages in this die's InfoROM
+  missing   retired_double_bit         the same
+                                       now: nothing reads an InfoROM
+
+  Driver. What nouveau itself has done about bad pages. Unknown is an error here, not 0
+  missing   retired_pending            a driver that marks a page at its error, until a load has taken it out
+  missing   retired_excluded           a count of the pages that the allocator really does not have
+                                       now: the allocator gets its memory without a look at retired pages (nvkm/subdev/fb/ramgf100.c:539, :548, :555)
+
+10 of 10 values are without a source. No module has been proven on a GK210, and this program cannot prove one.
+README.md says what would.

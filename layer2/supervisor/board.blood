@@ -1,0 +1,292 @@
+/// Finds the board once and opens everything that a look needs. The files stay open, so a later look asks the very same device: a file
+/// of one that was removed answers ENODEV, even if another has come to its place.
+///
+/// Two addresses have to be the two dies of one K80 on nouveau, below a port whose errors the kernel itself handles. All that is missing
+/// is listed at once.
+namespace supervisor
+
+/// Longest time to find everything.
+const SEARCH_NS: u64 = 2_000_000_000
+
+/// One of a device's three files of PCIe errors.
+priv struct Counter {
+    name: str
+    slot: u32
+    errors: Errors
+}
+
+/// What a device itself knows about its PCIe errors.
+priv struct Registers {
+    name: str
+    config: u32
+    /// Where they are in its configuration space.
+    at: u32
+}
+
+priv struct Die {
+    /// `die 0`, for messages.
+    name: str
+    folder: str
+    chip: str
+    config: u32
+    temperature: u32
+    power: u32
+    cap: u32
+    health: u32
+}
+
+pub struct Board {
+    /// Of the root port, the switch and the dies.
+    counters: Vec<Counter>
+    /// How many error messages of each kind reached the root port.
+    totals: Vec<(str, u32)>
+    registers: Vec<Registers>
+    /// The addresses of all these devices.
+    devices: Vec<str>
+    taint: u32
+    die0: Die
+    die1: Die
+}
+
+/// What was found so far, and what wasn't.
+priv struct Search {
+    files: Files
+    lacking: Vec<str>
+    counters: Vec<Counter>
+    totals: Vec<(str, u32)>
+    registers: Vec<Registers>
+    devices: Vec<str>
+}
+
+/// A device's open folder and its configuration space.
+@derive(Copy)
+priv struct Device {
+    folder: u32
+    config: u32
+}
+
+/// The slot of a file that isn't there. A search that lacks something fails, so nobody asks for it.
+const NOWHERE: u32 = std.u32.MAX
+
+priv fn Search.open(mut s: Search, name: str, base: u32, kind: u32, path: str) -> u32 needs { Shim } fails { Stop } {
+    if base == NOWHERE { return NOWHERE }
+    s.files.open(name, base, kind, path) catch {
+        Refused { why } => {
+            s.lacking.push(why)
+            NOWHERE
+        }
+        _ => ?
+    }
+}
+
+/// Whether something that is open from the start can be used.
+priv fn Search.check(mut s: Search, name: str, base: u32) -> bool needs { Shim } fails { Stop } {
+    s.files.check(name, base) catch {
+        Refused { why } => {
+            s.lacking.push(why)
+            return false
+        }
+        _ => ?
+    }
+    true
+}
+
+/// A file that has to say exactly `want`.
+priv fn Search.expect(mut s: Search, name: str, folder: u32, leaf: str, want: str) needs { Shim } fails { Stop } {
+    let slot = s.open(name, folder, SYSFS, leaf)?
+    if slot == NOWHERE { return }
+    let text = s.files.text(name, slot) catch {
+        Refused { why } => {
+            s.lacking.push(why)
+            return
+        }
+        _ => ?
+    }
+    if text != want { s.lacking.push("$name: '${shown(text.trim())}' instead of '${want.trim()}'") }
+}
+
+/// Where a link leads, or nothing.
+priv fn Search.link(mut s: Search, name: str, folder: u32, leaf: str) -> str needs { Shim } fails { Stop } {
+    if folder == NOWHERE { return "" }
+    s.files.link(name, folder, leaf) catch {
+        Refused { why } => {
+            s.lacking.push(why)
+            ""
+        }
+        _ => ?
+    }
+}
+
+/// A link whose target has to end with `end`.
+priv fn Search.leads(mut s: Search, name: str, folder: u32, leaf: str, end: str) needs { Shim } fails { Stop } {
+    let to = s.link(name, folder, leaf)?
+    if to != "" && !to.ends_with(end) { s.lacking.push("$name: it leads to '${shown(to)}'") }
+}
+
+/// The way from the host bridge to a device, or nothing.
+priv fn Search.way(mut s: Search, devices: u32, address: str) -> Vec<str> needs { Shim } fails { Stop } {
+    let to = s.link(address, devices, address)?
+    if to == "" { return [] }
+    way_to(address, to) catch {
+        Odd { what } => {
+            s.lacking.push("$address: $what")
+            []
+        }
+    }
+}
+
+/// Opens the device at `way[i]`, its counters and its registers.
+priv fn Search.device(mut s: Search, way: Vec<str>, i: u64) -> Device needs { Shim } fails { Stop } {
+    let address = way[i].clone()
+    let folder = s.open(address, SYS, FOLDER, "devices/${std.text.join(way.slice(0, i + 1), "/")}")?
+    for (leaf, errors) in [("aer_dev_correctable", Errors.Correctable), ("aer_dev_nonfatal", Errors.Nonfatal), ("aer_dev_fatal", Errors.Fatal)] {
+        let name = "$address $leaf"
+        let slot = s.open(name, folder, SYSFS, leaf)?
+        s.counters.push(Counter { name, slot, errors })
+    }
+    let name = "$address config"
+    let config = s.open(name, folder, SYSFS, "config")?
+    s.registers.push(Registers { name: name.clone(), config, at: s.errors_in(name, config)? })
+    s.devices.push(address)
+    Device { folder, config }
+}
+
+/// Where the registers of errors are, or nothing.
+priv fn Search.errors_in(mut s: Search, name: str, config: u32) -> u32 needs { Shim } fails { Stop } {
+    if config == NOWHERE { return NOWHERE }
+    find_errors(mut s.files, name, config) catch {
+        Refused { why } => {
+            s.lacking.push(why)
+            NOWHERE
+        }
+        _ => ?
+    }
+}
+
+/// Follows the list of extended capabilities, and reads no more than the heads. Some chips hang if somebody reads registers that they
+/// don't have.
+priv fn find_errors(mut f: Files, name: str, config: u32) -> u32 needs { Shim } fails { Stop, Refused } {
+    let at = CAPABILITIES
+    for _i in 0..CAPABILITIES_MOST {
+        let head = f.bytes(name, config, at, 4)?
+        let (id, next) = parse_capability(head) catch { Odd { what } => fail Refused { why: "$name: $what" } }
+        if id == ERRORS { return at }
+        if next < CAPABILITIES { break }
+        at = next
+    }
+    fail Refused { why: "$name: the device has no registers of PCIe errors" }
+}
+
+/// The kernel only runs this service on a port whose errors the firmware left to it. The counters are there without it, and then stay
+/// at zero whatever happens.
+priv fn Search.root_port(mut s: Search, address: str, folder: u32) needs { Shim } fails { Stop } {
+    let name = "$address error service"
+    let service = s.open(name, folder, FOLDER, "$address:pcie002")?
+    s.leads(name, service, "driver", "/bus/pci_express/drivers/aer")?
+    for leaf in ["aer_rootport_total_err_cor", "aer_rootport_total_err_nonfatal", "aer_rootport_total_err_fatal"] {
+        let total = "$address $leaf"
+        let slot = s.open(total, folder, SYSFS, leaf)?
+        s.totals.push((total, slot))
+    }
+}
+
+/// All devices from the root port down to both dies. They don't have to be a K80 for this. Answers the way to each die and the die.
+priv fn find_devices(mut s: Search, die0: str, die1: str) -> (Vec<str>, Device, Vec<str>, Device) needs { Shim } fails { Stop } {
+    let all = s.open("the PCI devices", SYS, FOLDER, "bus/pci/devices")?
+    let way0 = s.way(all, die0)?
+    let way1 = s.way(all, die1)?
+    // Without both ways nothing else has a place.
+    if way0.is_empty() || way1.is_empty() { fail Stop.Lacking { what: s.lacking.clone() } }
+    let shared = shared_way(way0, way1) catch {
+        Odd { what } => {
+            s.lacking.push(what)
+            fail Stop.Lacking { what: s.lacking.clone() }
+        }
+    }
+    for i in 1..shared {
+        let d = s.device(way0, i)?
+        if i == 1 { s.root_port(way0[1], d.folder)? }
+    }
+    let _port0 = s.device(way0, shared)?
+    let first = s.device(way0, shared + 1)?
+    let _port1 = s.device(way1, shared)?
+    let second = s.device(way1, shared + 1)?
+    (way0, first, way1, second)
+}
+
+/// What makes a device a die of a K80 on nouveau, and its sensors.
+priv fn Search.die(mut s: Search, name: str, way: Vec<str>, d: Device) -> Die needs { Shim } fails { Stop } {
+    let folder = d.folder
+    s.expect("$name vendor", folder, "vendor", "0x10de\n")?
+    s.expect("$name device", folder, "device", "0x102d\n")?
+    s.expect("$name class", folder, "class", "0x030200\n")?
+    s.leads("$name driver", folder, "driver", "/bus/pci/drivers/nouveau")?
+    let chip = s.chip("$name hwmon", folder)?
+    let sensors = if chip == "" { NOWHERE } else { s.open("$name $chip", folder, FOLDER, "hwmon/$chip")? }
+    s.expect("$name hwmon name", sensors, "name", "nouveau\n")?
+    Die {
+        name: name.clone()
+        folder: "/sys/devices/${std.text.join(way, "/")}"
+        chip
+        config: d.config
+        temperature: s.open("$name temp1_input", sensors, SYSFS, "temp1_input")?
+        power: s.open("$name power1_input", sensors, SYSFS, "power1_input")?
+        cap: s.open("$name power1_cap", sensors, SYSFS, "power1_cap")?
+        health: s.open("$name memory_health", folder, SYSFS, "memory_health")?
+    }
+}
+
+/// The only hwmon device of a die, or nothing.
+priv fn Search.chip(mut s: Search, name: str, folder: u32) -> str needs { Shim } fails { Stop } {
+    if folder == NOWHERE { return "" }
+    let names = s.files.names(name, folder, "hwmon") catch {
+        Refused { why } => {
+            s.lacking.push(why)
+            return ""
+        }
+        _ => ?
+    }
+    if names.len() == 1 && (try hwmon.parse_hwmon_chip_id(names[0])).is_ok() { return names[0].clone() }
+    s.lacking.push("$name: '${shown(std.text.join(names, " "))}' instead of one hwmon device")
+    ""
+}
+
+/// The driver has to come from the module nouveau, and that has to be the build in the policy.
+priv fn Search.module(mut s: Search, want: str) needs { Shim } fails { Stop } {
+    let driver = s.open("the driver nouveau", SYS, FOLDER, "bus/pci/drivers/nouveau")?
+    s.leads("the module of the driver nouveau", driver, "module", "/module/nouveau")?
+    let name = "nouveau's build ID"
+    let slot = s.open(name, SYS, SYSFS, "module/nouveau/notes/.note.gnu.build-id")?
+    if slot == NOWHERE { return }
+    let have = try { parse_build_id(s.files.bytes(name, slot, 0, 0)?)? } catch {
+        Refused { why } => {
+            s.lacking.push(why)
+            return
+        }
+        Odd { what } => {
+            s.lacking.push("$name: $what")
+            return
+        }
+        _ => ?
+    }
+    if have != want { s.lacking.push("$name: it is $have, and the policy is for $want") }
+}
+
+pub fn find_board(die0: str, die1: str, policy: Policy) -> Board needs { Shim } fails { Stop } {
+    let s = Search { files: Files.new(Shim.now() + SEARCH_NS), lacking: [], counters: [], totals: [], registers: [], devices: [] }
+    let sysfs = s.check("/sys", SYS)?
+    let _procfs = s.check("/proc", PROC)?
+    let _log = s.check(KERNEL_LOG, LOG)?
+    if !sysfs { fail Stop.Lacking { what: s.lacking } }
+    s.module(policy.nouveau_build_id)?
+    let (way0, device0, way1, device1) = find_devices(mut s, die0, die1)?
+    let first = s.die("die 0", way0, device0)?
+    let second = s.die("die 1", way1, device1)?
+    let taint = s.open("the taint mask", PROC, PROCFS, "sys/kernel/tainted")?
+    if !s.lacking.is_empty() { fail Stop.Lacking { what: s.lacking } }
+    s.files.settle() catch {
+        Refused { why } => fail Stop.Lacking { what: [why] }
+        _ => ?
+    }
+    Board { counters: s.counters, totals: s.totals, registers: s.registers, devices: s.devices, taint, die0: first, die1: second }
+}

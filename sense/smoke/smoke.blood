@@ -1,0 +1,83 @@
+/// Offline test binary for the supervisor. check.py adds this package to its copy of the workspace, so
+/// the shipping workspace and binary never see the lock below.
+///
+///   smoke check FILE    one line of readings per sample, prints 1 if `supervisor.check` passes it, else 0
+///   smoke pace FILE     replays readings through `supervisor.pace` and prints the pace and the whole state
+///   smoke once FILE     each line is a first tick of its own: C0 MW0 C1 MW1 PACE TARGET0 TARGET1
+///   smoke phase FD TAG  write one watchdog phase through the regular NVML page mapping
+///   smoke ...           anything else is the supervisor's own command line
+namespace smoke
+
+/// Only the fake exports this symbol. The loader binds it before main() (`-z now`), so this binary can
+/// never start against a real driver.
+priv extern service Lock {
+    fn fake() -> i32 = "k80_fake_nvml"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, nvml.Api, nvml.Monotonic, supervisor.HostPolicy, Lock } {
+        if Lock.fake() != 1 { return 4 }
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == "phase" {
+            let fd = std.num.parse_i32(args[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return 2 }
+            let page = nvml.Page.map_fd(fd) catch { nvml.Refused { .. } => return 3 }
+            page.phase(args[2])
+            return 0
+        }
+        if args.len() == 2 && (args[0] == "check" || args[0] == "pace" || args[0] == "once") {
+            let text = std.sys.Fs.read_text(args[1]) catch { std.sys.IoError { .. } | std.Malformed { .. } => return 2 }
+            let out = replay(args[0], text) catch { std.Malformed { .. } | std.Overflow { .. } => return 2 }
+            std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        supervisor.run(args)
+    }
+}
+
+priv fn replay(mode: str, text: str) -> std.bytes.Bytes fails { std.Malformed, std.Overflow } {
+    let out = std.bytes.Bytes.new()
+    let state = supervisor.PaceState.new()
+    let now: i64 = 30
+    for line in text.lines() {
+        let n: Vec<u64> = []
+        for word in std.text.split_whitespace(line) { n.push(std.num.parse_u64(word)?) }
+        if mode == "check" {
+            let rows: Vec<supervisor.Reading> = []
+            for i in 0..n.len() / 8 { rows.push(reading(n.view_of()[i * 8..i * 8 + 8])) }
+            out.push_str(if (try supervisor.check(rows, [0, 1])) is .Ok(_) { "1\n" } else { "0\n" })
+        } else if mode == "once" {
+            let fresh = supervisor.PaceState.new()
+            let t = supervisor.Targets { die0: n[5].to_i64(), die1: n[6].to_i64() }
+            out.push_i64(supervisor.pace(die(n[0], n[1]), die(n[2], n[3]), n[4].to_i64(), mut fresh, t))
+            out.push_byte('\n')
+        } else {
+            let t = supervisor.Targets { die0: n[4].to_i64(), die1: n[5].to_i64() }
+            now = supervisor.pace(die(n[0], n[1]), die(n[2], n[3]), now, mut state, t)
+            push_state(mut out, now, state)
+        }
+    }
+    out
+}
+
+priv fn reading(n: [u64]) -> supervisor.Reading {
+    supervisor.Reading {
+        celsius: n[0].to_u32(), milliwatts: n[1].to_u32(), limit: n[2].to_u32(),
+        graphics_mhz: n[3].to_u32(), memory_mhz: n[4].to_u32(),
+        corrected: n[5], uncorrected: n[6], pending: n[7].to_u32()
+    }
+}
+
+priv fn die(celsius: u64, milliwatts: u64) -> supervisor.Reading {
+    reading([celsius, milliwatts, 103000, 562, 2505, 0, 0, 0])
+}
+
+/// Floats go out as their bits, so equal text means equal state.
+priv fn push_state(mut out: std.bytes.Bytes, now: i64, s: supervisor.PaceState) {
+    out.push_str("$now ${s.step} ${s.hold} ${s.up_hold} ${s.idle} ")
+    out.push_str("${std.f64.to_bits(s.e0)} ${std.f64.to_bits(s.e1)} ")
+    if s.heat is .Some(heat) { out.push_i64(heat) } else { out.push_byte('-') }
+    if s.probe is .Some(p) {
+        out.push_str(" ${p.step} ${p.pace} ${std.f64.to_bits(p.e0)} ${std.f64.to_bits(p.e1)} ${p.locked}")
+    }
+    out.push_byte('\n')
+}

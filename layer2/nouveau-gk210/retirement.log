@@ -1,0 +1,13 @@
+6e351b3a2b3cdc660bdcfd0110703a2c8b1e2390e3d443606016441d7ceaafc5  gk210-bringup.patch
+PATCH_SPEC.md: 73 lines of Linux 7.4-rc7 are where it says
+gk210-bringup.patch: applies without fuzz and comes off again
+stock nouveau, behaviour.c:
+interrupts: 1024 cases, 0 end the channel before PGRAPH goes on
+VM_BIND: map/remap/unmap errors answered with 0, 0, 0, 0, 0
+patched, behaviour.c:
+interrupts: 1024 cases, 244 end the channel before PGRAPH goes on
+VM_BIND: map/remap/unmap errors answered with -22, -12, -22, -5, -16
+stock nouveau, retire.c:
+fences: trap, timeout, page fault and close all signal or free while the card still has the channel
+patched, retire.c:
+fences: trap, timeout, page fault, close and failed preempts, none signals while the card has the channel

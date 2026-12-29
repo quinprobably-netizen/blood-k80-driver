@@ -1,0 +1,885 @@
+nouveau: opt-in L2.3 GK210 clock + closed-loop power cap candidate (power1_cap)
+
+CANDIDATE ONLY. Stacks cleanly on top of gk210-bringup.patch for Linux 7.4-rc7.
+No GK210 has run this code; never install on Frank. telemetry/gate.py still
+refuses this source (status 3) until verified under load with an external power
+meter on the spare K80 (PATCH_SPEC.md section 7, steps 3-6) and until the nine
+memory_health values are resolved separately.
+
+Changes:
+ 1. nvkm/engine/device/base.c: wire .clk = gk104_clk_new on nvf2_chipset (GK210).
+ 2. nvkm/subdev/clk/priv.h & gk104.c:
+    - add clk->func->within_boot (gk104_clk_within_boot) that runs gk104_clk_calc()
+      without touching hardware and rejects any cstate whose calculated divider/PLL
+      frequency exceeds boot clocks;
+    - propagate nvkm_msec() -ETIMEDOUT errors out of gk104_clk_prog_*() instead of
+      discarding them and returning 0.
+ 3. include/nvkm/subdev/clk.h & nvkm/subdev/clk/base.c: add opt-in closed-loop
+    power cap governor (nouveau.config=NvPowerCap=<uW>, 10..300 W) that:
+    - establishes a verified boot ceiling (pcap_boot_state) from bstate + all
+      domains/C-states/memory + clk->func->within_boot, and dynamically refreshes
+      pcap_max_state on nvkm_clk_ustate(), nvkm_pstate_work(), and pcap_work so
+      policy or power-source switches can never retain a stale above-boot ceiling;
+    - propagates RAM calc/prog errors (< 0) out of nvkm_pstate_prog();
+    - polls nvkm_iccsense_read_all() every 100 ms, stepping down immediately above
+      cap, failing safe to pstate 0 on negative sensor readings, and requiring 5
+      consecutive samples below 5% hysteresis to step back up (never while errored);
+    - restores clk->pstate, latches pcap_prog_err, returns that error from
+      power1_cap readback, and retries on subsequent ticks (including ustate=-1)
+      until programming succeeds;
+    - separates pcap_accept (cleared before cancel_delayed_work_sync) from
+      pcap_enforcing (cleared only after flush_work(&clk->work)).
+ 4. nouveau_hwmon.c: expose power1_cap (0644) ONLY when nvkm_clk_power_cap_supported()
+    is true, and bound sysfs writes in 64-bit long before narrowing to u32.
+
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/clk.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/clk.h
+@@ -109,6 +109,20 @@
+ 	u32 base_khz;
+ 	u32 boost_khz;
+ 
++	/* L2.3 closed-loop power-cap governor (opt-in via NvPowerCap=<uW>). */
++	struct mutex pcap_lock;
++	struct delayed_work pcap_work;
++	u32  pcap_uw;
++	int  pcap_boot_state; /* verified boot ceiling from bstate + calc (immutable after init) */
++	int  pcap_max_state;  /* live upper ceiling for active ustate/pwrsrc */
++	int  pcap_state;      /* current power-cap pstate ceiling (0..pcap_max_state) */
++	int  pcap_applied;    /* last pstate successfully programmed while enforcing */
++	int  pcap_prog_err;   /* latched nvkm_pstate_prog() failure; nonzero disables readback */
++	u8   pcap_below;
++	bool pcap_accept;     /* true while new work/writes are allowed (cleared before cancel) */
++	bool pcap_enforcing;  /* true while pstate_work must apply ceiling (cleared after flush) */
++	bool pcap_fault;
++
+ 	/*XXX: die, these are here *only* to support the completely
+ 	 *     bat-shit insane what-was-nouveau_hw.c code
+ 	 */
+@@ -124,6 +138,15 @@
+ int nvkm_clk_tstate(struct nvkm_clk *, u8 temperature);
+ int nvkm_clk_pwrsrc(struct nvkm_device *);
+ 
++#define NVKM_CLK_PCAP_MIN_UW    10000000U
++#define NVKM_CLK_PCAP_MAX_UW   300000000U
++#define NVKM_CLK_PCAP_POLL_MS        100U
++#define NVKM_CLK_PCAP_HOLD             5U
++
++bool nvkm_clk_power_cap_supported(struct nvkm_clk *);
++int  nvkm_clk_power_cap_get(struct nvkm_clk *, u32 *uw);
++int  nvkm_clk_power_cap_set(struct nvkm_clk *, u32 uw);
++
+ int nv04_clk_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_clk **);
+ int nv40_clk_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_clk **);
+ int nv50_clk_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_clk **);
+--- a/drivers/gpu/drm/nouveau/nouveau_hwmon.c
++++ b/drivers/gpu/drm/nouveau/nouveau_hwmon.c
+@@ -32,6 +32,7 @@
+ #include "nouveau_drv.h"
+ #include "nouveau_hwmon.h"
+ 
++#include <nvkm/subdev/clk.h>
+ #include <nvkm/subdev/iccsense.h>
+ #include <nvkm/subdev/volt.h>
+ 
+@@ -228,7 +229,7 @@
+ 	HWMON_CHANNEL_INFO(pwm,
+ 			   HWMON_PWM_INPUT | HWMON_PWM_ENABLE),
+ 	HWMON_CHANNEL_INFO(power,
+-			   HWMON_P_INPUT | HWMON_P_CAP_MAX | HWMON_P_CRIT),
++			   HWMON_P_INPUT | HWMON_P_CAP | HWMON_P_CAP_MAX | HWMON_P_CRIT),
+ 	NULL
+ };
+ 
+@@ -255,6 +256,8 @@
+ 	switch (attr) {
+ 	case hwmon_power_input:
+ 		return 0444;
++	case hwmon_power_cap:
++		return nvkm_clk_power_cap_supported(nvxx_clk(drm)) ? 0644 : 0;
+ 	case hwmon_power_max:
+ 		if (iccsense->power_w_max)
+ 			return 0444;
+@@ -507,6 +510,14 @@
+ 			return -EINVAL;
+ 		*val = nvkm_iccsense_read_all(iccsense);
+ 		break;
++	case hwmon_power_cap: {
++		u32 cap = 0;
++		int ret = nvkm_clk_power_cap_get(nvxx_clk(drm), &cap);
++		if (ret)
++			return ret;
++		*val = cap;
++		break;
++	}
+ 	case hwmon_power_max:
+ 		*val = iccsense->power_w_max;
+ 		break;
+@@ -574,6 +585,19 @@
+ 	}
+ }
+ 
++static int
++nouveau_power_write(struct device *dev, u32 attr, int channel, long val)
++{
++	struct drm_device *drm_dev = dev_get_drvdata(dev);
++	struct nouveau_drm *drm = nouveau_drm(drm_dev);
++
++	if (attr != hwmon_power_cap)
++		return -EOPNOTSUPP;
++	if (val < (long)NVKM_CLK_PCAP_MIN_UW || val > (long)NVKM_CLK_PCAP_MAX_UW)
++		return -EINVAL;
++	return nvkm_clk_power_cap_set(nvxx_clk(drm), (u32)val);
++}
++
+ static umode_t
+ nouveau_is_visible(const void *data, enum hwmon_sensor_types type, u32 attr,
+ 			int channel)
+@@ -641,6 +665,8 @@
+ 		return nouveau_temp_write(dev, attr, channel, val);
+ 	case hwmon_pwm:
+ 		return nouveau_pwm_write(dev, attr, channel, val);
++	case hwmon_power:
++		return nouveau_power_write(dev, attr, channel, val);
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
+@@ -1803,9 +1803,8 @@
+ };
+ 
+ /* Tesla K80. Everything is taken from GK110B, none of it is known to be right
+- * for this chip. Left out, because compute needs none of it:
+- *  - .clk: its .init reads every clock domain and fails on one it does not
+- *    know, and nothing can change a clock while it is absent.
++ * for this chip. L2.3 adds .clk (gk104_clk_new, unproven on GK210) so the
++ * closed-loop power cap governor can step pstates down. Still left out:
+  *  - .disp, .mxm: the board has no outputs.
+  *  - .mspdec, .msppp, .msvld: video.
+  */
+@@ -1815,6 +1814,7 @@
+ 	.bar      = { 0x00000001, gf100_bar_new },
+ 	.bios     = { 0x00000001, nvkm_bios_new },
+ 	.bus      = { 0x00000001, gf100_bus_new },
++	.clk      = { 0x00000001, gk104_clk_new },
+ 	.devinit  = { 0x00000001, gf100_devinit_new },
+ 	.fb       = { 0x00000001, gk110_fb_new },
+ 	.fuse     = { 0x00000001, gf100_fuse_new },
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/base.c
+@@ -29,6 +29,7 @@
+ #include <subdev/bios/perf.h>
+ #include <subdev/bios/vpstate.h>
+ #include <subdev/fb.h>
++#include <subdev/iccsense.h>
+ #include <subdev/therm.h>
+ #include <subdev/volt.h>
+ 
+@@ -299,41 +300,72 @@
+ 				ret = ram->func->prog(ram);
+ 		} while (ret > 0);
+ 		ram->func->tidy(ram);
++		if (ret < 0)
++			return ret;
+ 	}
+ 
+ 	return nvkm_cstate_prog(clk, pstate, NVKM_CLK_CSTATE_HIGHEST);
+ }
+ 
++static bool nvkm_clk_pcap_sync_ceiling_locked(struct nvkm_clk *clk, int ustate);
++
+ static void
+ nvkm_pstate_work(struct work_struct *work)
+ {
+ 	struct nvkm_clk *clk = container_of(work, typeof(*clk), work);
+ 	struct nvkm_subdev *subdev = &clk->subdev;
+-	int pstate;
++	bool pcap_enforcing;
++	int pcap_state, pcap_max, pcap_err;
++	int pstate, ustate;
+ 
+ 	if (!atomic_xchg(&clk->waiting, 0))
+ 		return;
+ 	clk->pwrsrc = power_supply_is_system_supplied();
+ 
+-	nvkm_trace(subdev, "P %d PWR %d U(AC) %d U(DC) %d A %d T %d°C D %d\n",
++	mutex_lock(&clk->pcap_lock);
++	ustate = clk->pwrsrc ? clk->ustate_ac : clk->ustate_dc;
++	nvkm_clk_pcap_sync_ceiling_locked(clk, ustate);
++	pcap_enforcing = clk->pcap_enforcing && clk->pcap_uw != 0 && clk->pcap_max_state >= 1;
++	pcap_state = clk->pcap_state;
++	pcap_max = clk->pcap_max_state;
++	pcap_err = clk->pcap_prog_err;
++	mutex_unlock(&clk->pcap_lock);
++
++	nvkm_trace(subdev, "P %d PWR %d U(AC) %d U(DC) %d A %d T %d°C D %d CAP %d(%d/%d)\n",
+ 		   clk->pstate, clk->pwrsrc, clk->ustate_ac, clk->ustate_dc,
+-		   clk->astate, clk->temp, clk->dstate);
++		   clk->astate, clk->temp, clk->dstate, pcap_enforcing ? 1 : 0, pcap_state, pcap_max);
+ 
+-	pstate = clk->pwrsrc ? clk->ustate_ac : clk->ustate_dc;
++	pstate = ustate;
+ 	if (clk->state_nr && pstate != -1) {
+ 		pstate = (pstate < 0) ? clk->astate : pstate;
+ 		pstate = min(pstate, clk->state_nr - 1);
+ 		pstate = max(pstate, clk->dstate);
++		if (pcap_enforcing)
++			pstate = min(pstate, max(pcap_state, 0));
++	} else if (clk->state_nr && pcap_enforcing &&
++		   (pcap_state < pcap_max || clk->pstate >= 0 || pcap_err)) {
++		/* Never raise above verified boot ceiling pcap_max. */
++		pstate = min(max(pcap_state, 0), pcap_max);
+ 	} else {
+ 		pstate = clk->pstate = -1;
+ 	}
+ 
+ 	nvkm_trace(subdev, "-> %d\n", pstate);
+-	if (pstate != clk->pstate) {
++	if (pstate != clk->pstate || (pcap_enforcing && pstate >= 0 && pcap_err)) {
++		int prev_pstate = clk->pstate;
+ 		int ret = nvkm_pstate_prog(clk, pstate);
+ 		if (ret) {
+ 			nvkm_error(subdev, "error setting pstate %d: %d\n",
+ 				   pstate, ret);
++			/* nvkm_pstate_prog mutates clk->pstate before programming; restore on error. */
++			clk->pstate = prev_pstate;
++		}
++		if (pcap_enforcing) {
++			mutex_lock(&clk->pcap_lock);
++			clk->pcap_prog_err = ret;
++			if (!ret)
++				clk->pcap_applied = pstate;
++			mutex_unlock(&clk->pcap_lock);
+ 		}
+ 	}
+ 
+@@ -533,8 +565,13 @@
+ {
+ 	int ret = nvkm_clk_ustate_update(clk, req);
+ 	if (ret >= 0) {
++		int ustate;
++		mutex_lock(&clk->pcap_lock);
+ 		if (ret -= 2, pwr) clk->ustate_ac = ret;
+ 		else		   clk->ustate_dc = ret;
++		ustate = power_supply_is_system_supplied() ? clk->ustate_ac : clk->ustate_dc;
++		nvkm_clk_pcap_sync_ceiling_locked(clk, ustate);
++		mutex_unlock(&clk->pcap_lock);
+ 		return nvkm_pstate_calc(clk, true);
+ 	}
+ 	return ret;
+@@ -577,6 +614,271 @@
+ 	return 0;
+ }
+ 
++static bool
++nvkm_clk_power_cap_ready(const struct nvkm_clk *clk)
++{
++	struct nvkm_iccsense *iccsense;
++
++	if (!clk || !clk->allow_reclock || clk->state_nr < 2)
++		return false;
++	if (!clk->subdev.device)
++		return false;
++	iccsense = clk->subdev.device->iccsense;
++	if (!iccsense || !iccsense->data_valid || list_empty(&iccsense->rails))
++		return false;
++	return true;
++}
++
++static bool
++nvkm_clk_cstate_within_boot(struct nvkm_clk *clk,
++			    struct nvkm_cstate *cs)
++{
++	const struct nvkm_domain *domain = clk->domains;
++	u32 mem = cs->domain[nv_clk_src_mem];
++	u32 boot_mem = clk->bstate.base.domain[nv_clk_src_mem];
++
++	if (mem && (!boot_mem || mem > boot_mem))
++		return false;
++	while (domain && domain->name != nv_clk_src_max) {
++		u32 freq = cs->domain[domain->name];
++		u32 boot = clk->bstate.base.domain[domain->name];
++		if (freq && (!boot || freq > boot))
++			return false;
++		domain++;
++	}
++	/* Verify actual calculated divider/PLL frequencies stay at or below boot. */
++	if (!clk->func || !clk->func->within_boot || !clk->func->within_boot(clk, cs))
++		return false;
++	return true;
++}
++
++static bool
++nvkm_clk_pstate_within_boot(struct nvkm_clk *clk,
++			    struct nvkm_pstate *ps,
++			    enum nv_clk_src dom)
++{
++	struct nvkm_cstate *cs;
++
++	if (!ps->base.domain[dom])
++		return false;
++	if (!nvkm_clk_cstate_within_boot(clk, &ps->base))
++		return false;
++	list_for_each_entry(cs, &ps->list, head) {
++		if (!nvkm_clk_cstate_within_boot(clk, cs))
++			return false;
++	}
++	return true;
++}
++
++/* Determine a verified boot pstate ceiling from bstate and the chipset's actual
++ * calculated divider/PLL frequencies. Every reachable state 0..best (base, all
++ * C-states, all domains, and memory) must stay at or below boot.
++ */
++static int
++nvkm_clk_pcap_boot_ceiling(struct nvkm_clk *clk)
++{
++	struct nvkm_pstate *ps;
++	enum nv_clk_src dom = nv_clk_src_gpc;
++	u32 boot_core;
++	int idx = 0, best = -1;
++
++	if (clk->state_nr < 2)
++		return -1;
++	boot_core = clk->bstate.base.domain[dom];
++	if (!boot_core) {
++		dom = nv_clk_src_core;
++		boot_core = clk->bstate.base.domain[dom];
++	}
++	if (!boot_core)
++		return -1;
++
++	list_for_each_entry(ps, &clk->states, head) {
++		if (!nvkm_clk_pstate_within_boot(clk, ps, dom))
++			break;
++		best = idx;
++		idx++;
++	}
++	return best >= 1 ? best : -1;
++}
++
++static int
++nvkm_clk_pcap_ceiling_for(const struct nvkm_clk *clk, int ustate)
++{
++	if (clk->state_nr < 2)
++		return -1;
++	if (ustate == -2)
++		return clk->state_nr - 1;
++	if (ustate >= 0) {
++		int top = min(ustate, clk->state_nr - 1);
++		return top >= 1 ? top : -1;
++	}
++	return clk->pcap_boot_state >= 1 ? clk->pcap_boot_state : -1;
++}
++
++static bool
++nvkm_clk_pcap_sync_ceiling_locked(struct nvkm_clk *clk, int ustate)
++{
++	int ceil = nvkm_clk_pcap_ceiling_for(clk, ustate);
++	bool changed = false;
++
++	clk->pcap_max_state = ceil;
++	if (ceil < 1) {
++		if (clk->pcap_enforcing)
++			changed = true;
++		clk->pcap_enforcing = false;
++		clk->pcap_accept = false;
++		clk->pcap_state = 0;
++		clk->pcap_below = 0;
++	} else if (clk->pcap_state > ceil) {
++		clk->pcap_state = ceil;
++		clk->pcap_below = 0;
++		changed = true;
++	}
++	return changed;
++}
++
++bool
++nvkm_clk_power_cap_supported(struct nvkm_clk *clk)
++{
++	bool ok;
++	int ustate;
++
++	if (!nvkm_clk_power_cap_ready(clk))
++		return false;
++	mutex_lock(&clk->pcap_lock);
++	ustate = power_supply_is_system_supplied() ? clk->ustate_ac : clk->ustate_dc;
++	ok = clk->pcap_accept && clk->pcap_enforcing &&
++	     clk->pcap_uw != 0 && nvkm_clk_pcap_ceiling_for(clk, ustate) >= 1;
++	mutex_unlock(&clk->pcap_lock);
++	return ok;
++}
++
++static bool
++nvkm_clk_pcap_step(struct nvkm_clk *clk, int power_uw)
++{
++	u32 cap = clk->pcap_uw;
++	u32 hyst, low, cur;
++	int top = min(clk->pcap_max_state, clk->state_nr - 1);
++	int prev = clk->pcap_state;
++
++	if (!cap || top < 1)
++		return false;
++
++	if (power_uw < 0) {
++		/* Sensor error or shunt overflow: fail safe to lowest pstate. */
++		clk->pcap_fault = true;
++		clk->pcap_below = 0;
++		clk->pcap_state = 0;
++		return prev != 0 || clk->pcap_prog_err != 0;
++	}
++
++	clk->pcap_fault = false;
++	cur = (u32)power_uw;
++	hyst = max_t(u32, cap / 20U, 1000000U);
++	low = cap > hyst ? cap - hyst : 0;
++
++	if (cur > cap) {
++		clk->pcap_below = 0;
++		if (clk->pcap_state > 0)
++			clk->pcap_state--;
++	} else if (cur <= low) {
++		if (!clk->pcap_prog_err && clk->pcap_state < top) {
++			if (++clk->pcap_below >= NVKM_CLK_PCAP_HOLD) {
++				clk->pcap_below = 0;
++				clk->pcap_state++;
++			}
++		} else {
++			clk->pcap_below = 0;
++		}
++	} else {
++		clk->pcap_below = 0;
++	}
++
++	return clk->pcap_state != prev || clk->pcap_prog_err != 0;
++}
++
++static void
++nvkm_clk_pcap_work(struct work_struct *work)
++{
++	struct nvkm_clk *clk = container_of(work, typeof(*clk), pcap_work.work);
++	struct nvkm_iccsense *iccsense;
++	bool clamped, recalc = false;
++	int power_uw;
++
++	mutex_lock(&clk->pcap_lock);
++	clamped = nvkm_clk_pcap_sync_ceiling_locked(clk,
++		power_supply_is_system_supplied() ? clk->ustate_ac : clk->ustate_dc);
++	if (!clk->pcap_accept || !clk->pcap_enforcing || !clk->pcap_uw ||
++	    clk->pcap_max_state < 1 || !nvkm_clk_power_cap_ready(clk)) {
++		mutex_unlock(&clk->pcap_lock);
++		if (clamped)
++			nvkm_pstate_calc(clk, false);
++		return;
++	}
++	iccsense = clk->subdev.device->iccsense;
++	power_uw = nvkm_iccsense_read_all(iccsense);
++	recalc = nvkm_clk_pcap_step(clk, power_uw);
++	if (clamped)
++		recalc = true;
++	if (clk->pcap_accept && clk->pcap_uw)
++		schedule_delayed_work(&clk->pcap_work,
++				      msecs_to_jiffies(NVKM_CLK_PCAP_POLL_MS));
++	mutex_unlock(&clk->pcap_lock);
++
++	if (recalc)
++		nvkm_pstate_calc(clk, false);
++}
++
++int
++nvkm_clk_power_cap_get(struct nvkm_clk *clk, u32 *uw)
++{
++	u32 cap;
++	bool ok;
++	int err;
++
++	if (!nvkm_clk_power_cap_ready(clk))
++		return -EOPNOTSUPP;
++	mutex_lock(&clk->pcap_lock);
++	ok = clk->pcap_accept && clk->pcap_enforcing &&
++	     clk->pcap_uw != 0 &&
++	     nvkm_clk_pcap_ceiling_for(clk,
++		power_supply_is_system_supplied() ? clk->ustate_ac : clk->ustate_dc) >= 1;
++	cap = clk->pcap_uw;
++	err = clk->pcap_prog_err;
++	mutex_unlock(&clk->pcap_lock);
++	if (!ok)
++		return -EOPNOTSUPP;
++	if (err)
++		return err;
++	*uw = cap;
++	return 0;
++}
++
++int
++nvkm_clk_power_cap_set(struct nvkm_clk *clk, u32 uw)
++{
++	if (!nvkm_clk_power_cap_ready(clk))
++		return -EOPNOTSUPP;
++	if (uw < NVKM_CLK_PCAP_MIN_UW || uw > NVKM_CLK_PCAP_MAX_UW)
++		return -EINVAL;
++	mutex_lock(&clk->pcap_lock);
++	nvkm_clk_pcap_sync_ceiling_locked(clk,
++		power_supply_is_system_supplied() ? clk->ustate_ac : clk->ustate_dc);
++	if (!clk->pcap_uw || clk->pcap_max_state < 1) {
++		mutex_unlock(&clk->pcap_lock);
++		return -EOPNOTSUPP;
++	}
++	if (!clk->pcap_accept || !clk->pcap_enforcing) {
++		mutex_unlock(&clk->pcap_lock);
++		return -ENODEV;
++	}
++	clk->pcap_uw = uw;
++	clk->pcap_below = 0;
++	mod_delayed_work(system_percpu_wq, &clk->pcap_work, 0);
++	mutex_unlock(&clk->pcap_lock);
++	return 0;
++}
++
+ /******************************************************************************
+  * subdev base class implementation
+  *****************************************************************************/
+@@ -591,7 +893,17 @@
+ nvkm_clk_fini(struct nvkm_subdev *subdev, enum nvkm_suspend_state suspend)
+ {
+ 	struct nvkm_clk *clk = nvkm_clk(subdev);
++	/* Stop new polls/writes first, but keep pcap_enforcing set until queued
++	 * pstate work drains so teardown cannot raise clocks above an active cap.
++	 */
++	mutex_lock(&clk->pcap_lock);
++	clk->pcap_accept = false;
++	mutex_unlock(&clk->pcap_lock);
++	cancel_delayed_work_sync(&clk->pcap_work);
+ 	flush_work(&clk->work);
++	mutex_lock(&clk->pcap_lock);
++	clk->pcap_enforcing = false;
++	mutex_unlock(&clk->pcap_lock);
+ 	if (clk->func->fini)
+ 		clk->func->fini(clk);
+ 	return 0;
+@@ -627,6 +939,30 @@
+ 	clk->dstate = 0;
+ 	clk->pstate = -1;
+ 	clk->temp = 90; /* reasonable default value */
++	{
++		bool ready = clk->pcap_uw && nvkm_clk_power_cap_ready(clk);
++		int boot_ceil = ready ? nvkm_clk_pcap_boot_ceiling(clk) : -1;
++		int ustate = power_supply_is_system_supplied() ? clk->ustate_ac : clk->ustate_dc;
++		int ceil;
++		mutex_lock(&clk->pcap_lock);
++		clk->pcap_boot_state = boot_ceil;
++		ceil = nvkm_clk_pcap_ceiling_for(clk, ustate);
++		clk->pcap_max_state = ceil;
++		clk->pcap_state = ceil >= 0 ? ceil : 0;
++		clk->pcap_applied = -1;
++		clk->pcap_prog_err = 0;
++		clk->pcap_below = 0;
++		clk->pcap_fault = false;
++		if (clk->pcap_uw && ceil >= 1 && nvkm_clk_power_cap_ready(clk)) {
++			clk->pcap_enforcing = true;
++			clk->pcap_accept = true;
++			schedule_delayed_work(&clk->pcap_work, 0);
++		} else {
++			clk->pcap_enforcing = false;
++			clk->pcap_accept = false;
++		}
++		mutex_unlock(&clk->pcap_lock);
++	}
+ 	nvkm_pstate_calc(clk, true);
+ 	return 0;
+ }
+@@ -685,6 +1021,11 @@
+ 	INIT_WORK(&clk->work, nvkm_pstate_work);
+ 	init_waitqueue_head(&clk->wait);
+ 	atomic_set(&clk->waiting, 0);
++	mutex_init(&clk->pcap_lock);
++	INIT_DELAYED_WORK(&clk->pcap_work, nvkm_clk_pcap_work);
++	clk->pcap_boot_state = -1;
++	clk->pcap_max_state = -1;
++	clk->pcap_applied = -1;
+ 
+ 	/* If no pstates are provided, try and fetch them from the BIOS */
+ 	if (!func->pstates) {
+@@ -714,6 +1055,13 @@
+ 
+ 	clk->boost_mode = nvkm_longopt(device->cfgopt, "NvBoost",
+ 				       NVKM_CLK_BOOST_NONE);
++	{
++		long cap = nvkm_longopt(device->cfgopt, "NvPowerCap", 0);
++		if (cap >= (long)NVKM_CLK_PCAP_MIN_UW && cap <= (long)NVKM_CLK_PCAP_MAX_UW)
++			clk->pcap_uw = (u32)cap;
++		else if (cap != 0)
++			nvkm_warn(subdev, "ignoring out-of-range NvPowerCap=%ld uW\n", cap);
++	}
+ 	return 0;
+ }
+ 
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk104.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk104.c
+@@ -31,6 +31,7 @@
+ 
+ struct gk104_clk_info {
+ 	u32 freq;
++	u32 pll_freq;
+ 	u32 ssel;
+ 	u32 mdiv;
+ 	u32 dsrc;
+@@ -283,6 +284,15 @@
+ 	return ret;
+ }
+ 
++/* Effective frequency of shared PLL 0x1370e0 (hubk06) after gk104_clk_prog_2(). */
++static u32
++gk104_clk_shared_pll(struct gk104_clk *clk)
++{
++	if (clk->eng[0x07].freq)
++		return clk->eng[0x07].coef ? clk->eng[0x07].pll_freq : 0;
++	return read_pll(clk, 0x1370e0);
++}
++
+ static int
+ calc_clk(struct gk104_clk *clk,
+ 	 struct nvkm_cstate *cstate, int idx, int dom)
+@@ -302,11 +312,15 @@
+ 
+ 	/* see if we can get any closer using PLLs */
+ 	if (clk0 != freq && (0x0000ff87 & (1 << idx))) {
+-		if (idx <= 7)
+-			clk1 = calc_pll(clk, idx, freq, &info->coef);
+-		else
+-			clk1 = cstate->domain[nv_clk_src_hubk06];
+-		clk1 = calc_div(clk, idx, clk1, freq, &div1P);
++		u32 pll;
++		if (idx <= 7) {
++			pll = calc_pll(clk, idx, freq, &info->coef);
++			info->pll_freq = info->coef ? pll : 0;
++		} else {
++			pll = gk104_clk_shared_pll(clk);
++		}
++		if (pll)
++			clk1 = calc_div(clk, idx, pll, freq, &div1P);
+ 	}
+ 
+ 	/* select the method which gets closest to target freq */
+@@ -353,7 +367,7 @@
+ 	return 0;
+ }
+ 
+-static void
++static int
+ gk104_clk_prog_0(struct gk104_clk *clk, int idx)
+ {
+ 	struct gk104_clk_info *info = &clk->eng[idx];
+@@ -362,27 +376,31 @@
+ 		nvkm_mask(device, 0x1371d0 + (idx * 0x04), 0x8000003f, info->ddiv);
+ 		nvkm_wr32(device, 0x137160 + (idx * 0x04), info->dsrc);
+ 	}
++	return 0;
+ }
+ 
+-static void
++static int
+ gk104_clk_prog_1_0(struct gk104_clk *clk, int idx)
+ {
+ 	struct nvkm_device *device = clk->base.subdev.device;
+ 	nvkm_mask(device, 0x137100, (1 << idx), 0x00000000);
+-	nvkm_msec(device, 2000,
++	if (nvkm_msec(device, 2000,
+ 		if (!(nvkm_rd32(device, 0x137100) & (1 << idx)))
+ 			break;
+-	);
++	) < 0)
++		return -ETIMEDOUT;
++	return 0;
+ }
+ 
+-static void
++static int
+ gk104_clk_prog_1_1(struct gk104_clk *clk, int idx)
+ {
+ 	struct nvkm_device *device = clk->base.subdev.device;
+ 	nvkm_mask(device, 0x137160 + (idx * 0x04), 0x00000100, 0x00000000);
++	return 0;
+ }
+ 
+-static void
++static int
+ gk104_clk_prog_2(struct gk104_clk *clk, int idx)
+ {
+ 	struct gk104_clk_info *info = &clk->eng[idx];
+@@ -396,18 +414,20 @@
+ 
+ 		/* Test PLL lock */
+ 		nvkm_mask(device, addr + 0x00, 0x00000010, 0x00000000);
+-		nvkm_msec(device, 2000,
++		if (nvkm_msec(device, 2000,
+ 			if (nvkm_rd32(device, addr + 0x00) & 0x00020000)
+ 				break;
+-		);
++		) < 0)
++			return -ETIMEDOUT;
+ 		nvkm_mask(device, addr + 0x00, 0x00000010, 0x00000010);
+ 
+ 		/* Enable sync mode */
+ 		nvkm_mask(device, addr + 0x00, 0x00000004, 0x00000004);
+ 	}
++	return 0;
+ }
+ 
+-static void
++static int
+ gk104_clk_prog_3(struct gk104_clk *clk, int idx)
+ {
+ 	struct gk104_clk_info *info = &clk->eng[idx];
+@@ -416,24 +436,27 @@
+ 		nvkm_mask(device, 0x137250 + (idx * 0x04), 0x00003f00, info->mdiv);
+ 	else
+ 		nvkm_mask(device, 0x137250 + (idx * 0x04), 0x0000003f, info->mdiv);
++	return 0;
+ }
+ 
+-static void
++static int
+ gk104_clk_prog_4_0(struct gk104_clk *clk, int idx)
+ {
+ 	struct gk104_clk_info *info = &clk->eng[idx];
+ 	struct nvkm_device *device = clk->base.subdev.device;
+ 	if (info->ssel) {
+ 		nvkm_mask(device, 0x137100, (1 << idx), info->ssel);
+-		nvkm_msec(device, 2000,
++		if (nvkm_msec(device, 2000,
+ 			u32 tmp = nvkm_rd32(device, 0x137100) & (1 << idx);
+ 			if (tmp == info->ssel)
+ 				break;
+-		);
++		) < 0)
++			return -ETIMEDOUT;
+ 	}
++	return 0;
+ }
+ 
+-static void
++static int
+ gk104_clk_prog_4_1(struct gk104_clk *clk, int idx)
+ {
+ 	struct gk104_clk_info *info = &clk->eng[idx];
+@@ -442,6 +465,7 @@
+ 		nvkm_mask(device, 0x137160 + (idx * 0x04), 0x40000000, 0x40000000);
+ 		nvkm_mask(device, 0x137160 + (idx * 0x04), 0x00000100, 0x00000100);
+ 	}
++	return 0;
+ }
+ 
+ static int
+@@ -450,7 +474,7 @@
+ 	struct gk104_clk *clk = gk104_clk(base);
+ 	struct {
+ 		u32 mask;
+-		void (*exec)(struct gk104_clk *, int);
++		int (*exec)(struct gk104_clk *, int);
+ 	} stage[] = {
+ 		{ 0x007f, gk104_clk_prog_0   }, /* div programming */
+ 		{ 0x007f, gk104_clk_prog_1_0 }, /* select div mode */
+@@ -460,7 +484,7 @@
+ 		{ 0x007f, gk104_clk_prog_4_0 }, /* (maybe) select pll mode */
+ 		{ 0xff80, gk104_clk_prog_4_1 },
+ 	};
+-	int i, j;
++	int i, j, ret;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(stage); i++) {
+ 		for (j = 0; j < ARRAY_SIZE(clk->eng); j++) {
+@@ -468,7 +492,9 @@
+ 				continue;
+ 			if (!clk->eng[j].freq)
+ 				continue;
+-			stage[i].exec(clk, j);
++			ret = stage[i].exec(clk, j);
++			if (ret)
++				return ret;
+ 		}
+ 	}
+ 
+@@ -482,12 +508,72 @@
+ 	memset(clk->eng, 0x00, sizeof(clk->eng));
+ }
+ 
++static bool
++gk104_clk_within_boot(struct nvkm_clk *base, struct nvkm_cstate *cs)
++{
++	struct gk104_clk *clk = gk104_clk(base);
++	struct nvkm_device *device = base->subdev.device;
++	static const struct {
++		int idx;
++		enum nv_clk_src dom;
++	} map[] = {
++		{ 0x00, nv_clk_src_gpc    },
++		{ 0x01, nv_clk_src_rop    },
++		{ 0x02, nv_clk_src_hubk07 },
++		{ 0x07, nv_clk_src_hubk06 },
++		{ 0x08, nv_clk_src_hubk01 },
++		{ 0x0c, nv_clk_src_pmu    },
++		{ 0x0e, nv_clk_src_vdec   },
++	};
++	u32 cur_pll = read_pll(clk, 0x1370e0);
++	u32 new_pll;
++	bool ok = true;
++	int i;
++
++	gk104_clk_tidy(base);
++	if (gk104_clk_calc(base, cs) != 0) {
++		gk104_clk_tidy(base);
++		return false;
++	}
++	new_pll = gk104_clk_shared_pll(clk);
++	for (i = 0; i < ARRAY_SIZE(map); i++) {
++		int idx = map[i].idx;
++		u32 actual = clk->eng[idx].freq;
++		u32 boot = base->bstate.base.domain[map[i].dom];
++
++		if (idx > 7) {
++			if (actual && clk->eng[idx].ssel) {
++				u32 sdiv = ((clk->eng[idx].mdiv >> 8) & 0x3f) + 2;
++				u32 hw = new_pll ? (new_pll * 2) / sdiv : 0;
++				if (!hw || hw > actual)
++					actual = hw;
++				if (!new_pll) {
++					ok = false;
++					break;
++				}
++			} else if (!actual && (!new_pll || new_pll > cur_pll) &&
++				   (nvkm_rd32(device, 0x137160 + (idx * 4)) & 0x40000103) == 0x40000103) {
++				/* Unreprogrammed dependent domain on shared PLL 0x1370e0 would lose clock or speed up. */
++				ok = false;
++				break;
++			}
++		}
++		if (actual && (!boot || actual > boot)) {
++			ok = false;
++			break;
++		}
++	}
++	gk104_clk_tidy(base);
++	return ok;
++}
++
+ static const struct nvkm_clk_func
+ gk104_clk = {
+ 	.read = gk104_clk_read,
+ 	.calc = gk104_clk_calc,
+ 	.prog = gk104_clk_prog,
+ 	.tidy = gk104_clk_tidy,
++	.within_boot = gk104_clk_within_boot,
+ 	.domains = {
+ 		{ nv_clk_src_crystal, 0xff },
+ 		{ nv_clk_src_href   , 0xff },
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/priv.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/priv.h
+@@ -11,6 +11,7 @@
+ 	int (*calc)(struct nvkm_clk *, struct nvkm_cstate *);
+ 	int (*prog)(struct nvkm_clk *);
+ 	void (*tidy)(struct nvkm_clk *);
++	bool (*within_boot)(struct nvkm_clk *, struct nvkm_cstate *);
+ 	struct nvkm_pstate *pstates;
+ 	int nr_pstates;
+ 	struct nvkm_domain domains[];

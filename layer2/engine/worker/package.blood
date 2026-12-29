@@ -1,0 +1,18 @@
+Package {
+    name: "drm_ffi"
+    entry: "drm_ffi.main"
+    ffi: Ffi {
+        symbols: ["k80_drm_*"]
+        linux: Link {
+            c_sources: ["drm_worker.c", "guard.c", "linux_ops.c"]
+            c_flags: ["-DK80_SERVE_LEASE"], libs: ["pthread"]
+        }
+    }
+    deps: [
+        Dep { name: "queue", caps: [] }, Dep { name: "submission", caps: [] }
+        Dep { name: "planner", caps: [] }, Dep { name: "fitq37", caps: [] }
+        Dep { name: "buffers", caps: [] }, Dep { name: "execute", caps: [] }
+        Dep { name: "resident", caps: [] }, Dep { name: "k80", caps: [] }
+        Dep { name: "decode", caps: [] }
+    ]
+}

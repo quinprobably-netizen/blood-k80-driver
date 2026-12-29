@@ -1,0 +1,40 @@
+2026-12-29, Blood 0.0.19, GCC 16.2.1, offline. No card took part, and nothing is timed.
+release.log has the SHA-256 of the files.
+
+$ check.sh --mutants
+28 mistakes to plant
+nothing wrong with the compiler before that
+isa: '0xe380000000000002': most inputs: Wrong: fitq_compat_project_fq1p5, 128 by 16384, vector 0: 111 words differ
+isa: '0x78b803e100000002': most inputs: Wrong: fitq_compat_input, 128 by 16384, vector 0: 128 words differ
+isa: 'if is_conversion(i.op) {}': fitq_compat_input: Wrong: fitq_compat_input: waits two conversions 2 cycles apart, 4 needed; two conversions 1 cycles apart, 4 needed; two conversions 2 cycles
+waits: 'else if is_wide(op) { 9 }': fitq_compat_input: Wrong: fitq_compat_input: waits 0x738 DADD to 0x778: read after 9 cycles, 10 needed; 0x738 DADD to 0x778: read after 9 cycles, 10 needed; 0x7
+waits: 'CONVERSIONS_APART: u64 = 2': fitq_compat_input: Wrong: fitq_compat_input: waits two conversions 3 cycles apart, 4 needed; two conversions 3 cycles apart, 4 needed; two conversions 3 cycles
+waits: 'op == .DMul { 2 }': fitq_compat_project_fq2: Wrong: fitq_compat_project_fq2: waits 0x1050 DMUL to 0x1058: write after read after 2 cycles, 3 needed
+source: 'SCALED: u64 = 0x3ab0000000000000': most inputs: Wrong: fitq_compat_project_fq1p5, 128 by 16384, vector 0: 111 words differ
+source: 'real(k.unit.to_u32()).to_f64() * scaled': most inputs: Wrong: fitq_compat_project_fq1p5, 128 by 16384, vector 0: 111 words differ
+source: 'let sum = if order == .Card { in_series(mut d, v) }': most inputs: Wrong: fitq_compat_input, 128 by 16384, vector 0: 83 words differ
+source: 'for r in 0..4 { for lane in 0u64..32 { for t in 0..v.len() {': order of sums: Wrong: fitq_compat_input2, 128 by 4224, vector 0: 14 words differ
+source: 'let one = e.sums[15 - n]': most inputs: Wrong: fitq_compat_project_fq1p5, 128 by 16384, vector 0: 94 words differ
+source: 'if n == 14 { d.join(total, e.series) }': most inputs: Wrong: fitq_compat_project_fq1p5, 128 by 16384, vector 0: 111 words differ
+source: 'weigh(mut d, 4 * q + i, x[0][q] + i,': tool and image: Wrong: cubin
+source: 'acc[2 * t + r / 2] + 2 * (r / 2)': most inputs: Wrong: fitq_compat_project_fq1p5, 128 by 16384, vector 0: 111 words differ
+source: 'd.with(.AddImm, left, 4), 2)': most inputs: Fault: block 0, 0xca8 LD.E.128: load of 16 bytes at 0x500008100 is outside every buffer
+source: '.TestGe, a: left, b: numbers[n]': order of sums: Wrong: fitq_compat_project2_fq2, 128 by 4224, vector 0: 128 words differ
+source: 'imm: 0xfffffffd }': order of sums: Wrong: fitq_compat_project2_fq2, 128 by 4224, vector 0: 128 words differ
+source: 'ALWAYS': order of sums: Wrong: fitq_compat_project2_fq2, 128 by 4224, vector 0: 128 words differ
+source: 'd.join(sums[t], four[0] + n,': most inputs: Wrong: fitq_compat_project2_fq1p5, 128 by 16384, vector 1: 111 words differ
+source: 'd.of(.DSub, wide_sum(sums.acc, t, r), middle[0])': most inputs: Wrong: fitq_compat_project2_fq1p5, 128 by 16384, vector 1: 111 words differ
+source: 'd.of(.DMul, d.of(.DMul, off, scale), unit)': order of factors: Wrong: fitq_compat_project_fq2, 128 by 128, vector 0: 128 words differ
+source: 'let b = d.of(.FSub, v[1], v[0])': most inputs: Wrong: fitq_compat_project_fq1p5, 128 by 16384, vector 0: 58 words differ
+kernel: '': tool and image: KeyError: '.text.fitq_compat_input'
+kernel: 'compile(k, vectors)?': tool and image: KeyError: '.text.fitq_compat_input'
+main: '${name_of(k, 1, .Compat)}': tool and image: Wrong: compat
+compat_oracle: 'sum = (sum.to_f32() + one).to_f64()': fq2: Wrong: fitq_compat_input and its CPU reference inputs of 2^0: 2 words differ
+compat_oracle: 'real(j.scratch[16 * c + 8 + n]) * small_level(k, tile, i % 16, 8 + n) + eight[n]': fq2: Wrong: fitq_compat_project_fq2 and its CPU reference inputs of 2^0: 97 words differ
+compat_oracle: 'acc = (acc.to_f32() + sum).to_f64()': fq2: Wrong: fitq_compat_project_fq2 and its CPU reference inputs of 2^0: 113 words differ
+28 planted mistakes, each noticed
+built
+nothing wrong with the kernels before that
+short waits noticed, but for 62: fitq_compat_project_fq1p5 0x230 0x270 0xca0, fitq_compat_project_fq1p75 0xd30, fitq_compat_project_fq2 0x230 0xe58, fitq_compat_project_fq2p5 0x260 0xeb0, fitq_compat_project_fq4 0x238 0xff0, fitq_compat_project_fq4p5 0x260 0x1050, fitq_compat_project_fq5 0x268 0x1248, fitq_compat_project_fq5p5 0x270 0x1260, fitq_compat_project_fq6 0x268 0x1330, fitq_compat_project2_fq1p5 0x2e0 0x1118 0x1120 0x1168 0x1188, fitq_compat_project2_fq1p75 0x11a8 0x11b0 0x11f8 0x1218, fitq_compat_project2_fq2 0x2e0 0x12d0 0x12d8 0x1320 0x1338, fitq_compat_project2_fq2p5 0x310 0x1328 0x1330 0x1378 0x1398, fitq_compat_project2_fq4 0x2e8 0x1468 0x1470 0x14b8 0x14d8, fitq_compat_project2_fq4p5 0x310 0x14c8 0x14d0 0x1518 0x1530, fitq_compat_project2_fq5 0x318 0x16b8 0x16c8 0x1710 0x1728, fitq_compat_project2_fq5p5 0x320 0x16d8 0x16e0 0x1728 0x1748, fitq_compat_project2_fq6 0x318 0x17a8 0x17b0 0x17f8 0x1818
+13809 instructions broken one at a time, each noticed but for 27 that clear the lower half of an FP64 zero
+PASSED

@@ -1,0 +1,9 @@
+/// Camp 2 only. Original 0000000000000 after reinstall. No allowance for
+/// additional errors. A changed baseline requires a fresh qualification.
+namespace supervisor
+
+const DIE1_SAMPLE_SBE: u64 = 0
+const DIE1_MAX_SBE: u64 = 0
+const DIE1_DRAM_MIN: u64 = 1281
+const DIE1_DRAM_MAX: u64 = 1281
+const VERIFY_BEFORE_SAMPLING: bool = true

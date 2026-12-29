@@ -1,0 +1,8 @@
+Package {
+    name: "k80"
+    version: "0.1.0"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "cuda", source: .Path { path: "../cuda" }, allow_ffi: true }
+    ]
+}

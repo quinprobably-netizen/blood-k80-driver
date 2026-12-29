@@ -1,0 +1,28 @@
+test_amd_dma_fq_shared_group_and_optional_files_omitted (test_preflight.CleanFixtureAndInterfaceTests.test_amd_dma_fq_shared_group_and_optional_files_omitted) ... ok
+test_cli_json_and_text_exit_codes (test_preflight.CleanFixtureAndInterfaceTests.test_cli_json_and_text_exit_codes) ... ok
+test_committed_concrete_fixture_passes_and_never_authorizes (test_preflight.CleanFixtureAndInterfaceTests.test_committed_concrete_fixture_passes_and_never_authorizes) ... ok
+test_conflicting_or_disabled_memory_bars (test_preflight.CleanFixtureAndInterfaceTests.test_conflicting_or_disabled_memory_bars) ... ok
+test_missing_and_aliased_root_port_totals (test_preflight.CleanFixtureAndInterfaceTests.test_missing_and_aliased_root_port_totals) ... ok
+test_rc7_aer_requires_the_whole_report_on_each_path (test_preflight.CleanFixtureAndInterfaceTests.test_rc7_aer_requires_the_whole_report_on_each_path) ... ok
+test_blacklist_and_modprobe_conflicts (test_preflight.DriverAndModuleAndBlacklistAdverseTests.test_blacklist_and_modprobe_conflicts) ... ok
+test_bound_driver_symlink_dangling_uevent_override_drivers_dir_and_drm (test_preflight.DriverAndModuleAndBlacklistAdverseTests.test_bound_driver_symlink_dangling_uevent_override_drivers_dir_and_drm) ... ok
+test_loaded_or_builtin_nvidia_nouveau_and_packages (test_preflight.DriverAndModuleAndBlacklistAdverseTests.test_loaded_or_builtin_nvidia_nouveau_and_packages) ... ok
+test_aer_cmdline_missing_file_nonzero_counter_and_rootport_failures (test_preflight.IommuAndAerAdverseTests.test_aer_cmdline_missing_file_nonzero_counter_and_rootport_failures) ... ok
+test_iommu_cmdline_and_group_type_and_isolation_failures (test_preflight.IommuAndAerAdverseTests.test_iommu_cmdline_and_group_type_and_isolation_failures) ... ok
+test_missing_and_stale_and_future_manifests (test_preflight.ManifestAndFreshnessAdverseTests.test_missing_and_stale_and_future_manifests) ... ok
+test_rejects_authorization_or_serial_claims_and_duplicate_keys_and_mismatches (test_preflight.ManifestAndFreshnessAdverseTests.test_rejects_authorization_or_serial_claims_and_duplicate_keys_and_mismatches) ... ok
+test_duplicate_aliased_function_and_hidden_device_and_non_bridge_ancestor (test_preflight.PciTopologyAdverseTests.test_duplicate_aliased_function_and_hidden_device_and_non_bridge_ancestor) ... ok
+test_fallen_off_bus_wrong_class_boot_vga_uevent_and_unassigned_bar1 (test_preflight.PciTopologyAdverseTests.test_fallen_off_bus_wrong_class_boot_vga_uevent_and_unassigned_bar1) ... ok
+test_separate_bridges_without_shared_pcie_bridge (test_preflight.PciTopologyAdverseTests.test_separate_bridges_without_shared_pcie_bridge) ... ok
+test_wrong_gk210_count_and_extra_nvidia_device (test_preflight.PciTopologyAdverseTests.test_wrong_gk210_count_and_extra_nvidia_device) ... ok
+test_refuses_live_system_roots (test_preflight.RootSafetyAndPathJailTests.test_refuses_live_system_roots) ... ok
+test_refuses_symlink_as_bundle_root (test_preflight.RootSafetyAndPathJailTests.test_refuses_symlink_as_bundle_root) ... ok
+test_rejects_absolute_symlink_escape_inside_bundle (test_preflight.RootSafetyAndPathJailTests.test_rejects_absolute_symlink_escape_inside_bundle) ... ok
+test_rejects_relative_dotdot_escape_inside_bundle (test_preflight.RootSafetyAndPathJailTests.test_rejects_relative_dotdot_escape_inside_bundle) ... ok
+test_rejects_symlink_loop_fifo_and_nul_bytes (test_preflight.RootSafetyAndPathJailTests.test_rejects_symlink_loop_fifo_and_nul_bytes) ... ok
+
+----------------------------------------------------------------------
+Ran 22 tests in 2.708s
+
+OK
+PASSED

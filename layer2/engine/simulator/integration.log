@@ -1,0 +1,22 @@
+837f0b821014ee2a08d65aec130766caadee0eebddf00fd90b47754bcb266510  drm_ffi/fake_drm.c
+20304f9775bb039440f6ca85a565e32d331562346283b813a115093a89289c06  engine/simulator/fitq_device.h
+d011b86f1649abf719f87c02b78d9f0480fbfccd43c2a96616e110b1d8cd6171  engine/simulator/device.py
+ffe79f9ea1ba48efe4cf39d1ab5d5792caef753b37e131560a3f1c312a8807ba  engine/simulator/client.py
+2c6dd7abb9c64d14ba9d68a117e6b86ceb61d29700a8055d7b05ecf09429e154  engine/simulator/check.py
+the card is in the fake only, and only with FITQ_TEST_DEVICE
+arguments end where the launch says, over split mappings too, and stores wait for the end
+descriptors: of 4096 flipped bits 3976 are refused, the others change the grid, the bank's address or the registers
+126 projections in fq1p5, fq1p75, fq2, fq2p5, fq4, fq4p5, fq5, fq5p5, fq6 on two dies give every bit of the Blood reference, scratch too. They read no byte too many, and each descriptor gives exactly the registers that the code uses
+768 rows by 1024 inputs, six blocks shared by several processes: every bit of the reference
+v4c vectors: both halves of 9 formats, relative L2 error at most 1.1e-06
+22 bits flipped in the card's memory just before a launch: always the reference's answer for the flipped input, 19 differ from the plain one
+60 bits flipped in the code in the card's memory: 18 other answers, as the interpreter gives alone, 37 refused, 5 without effect
+40 missing or doubled buffers and wrong records: nothing published, and the card names the launch
+early, late, trapped and foreign fences, half results, faults and hangs in each of four launches on two dies: never an answer
+bad fault lists, odd messages and flips in no memory end the test itself, and without a card the channel dies
+no memory error or data race under Clang's sanitizers
+projection launches in fq6: 128 x 128 in 0.1 s, 512 x 1024 in 1.7 s, 1024 x 2048 in 5.3 s
+24 runs, eight at a time: 2.9 s
+no process of the card is left
+178 s
+PASSED

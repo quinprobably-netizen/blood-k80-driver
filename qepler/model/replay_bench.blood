@@ -1,0 +1,56 @@
+namespace qmodel
+
+// Both comparisons of replay.blood on one matrix, in one process and on one mapping of its file. bench_replay.sh builds this
+// in place of main.blood.
+
+priv fn opened(index: str, root: str, tensor: str) -> (decode.Weights, u64) needs { std.sys.Fs } fails { decode.Unusable } {
+    let text = std.sys.Fs.read_text(index) catch { std.sys.IoError { .. } | std.Malformed { .. } => fail decode.Unusable { what: "cannot read $index" } }
+    let x = decode.Index.parse(text)?
+    let id = x.find(tensor)?
+    (decode.Weights.open(move x, root)?, id)
+}
+
+/// INDEX ROOT TENSOR TURNS [ROW]...
+/// TURNS has an s for each run of `compare` and a w for each of `compare_wide`, in their order. Both look at the answer that
+/// the threads give. So if both accept it, both have computed the same bytes. Then the ROWs are changed, and both have to
+/// name the same row. Gives the threads, the nanoseconds of each turn, and that row.
+priv fn bench(args: [str]) -> str needs { Recorder, std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    let (w, id) = opened(args[0], args[1], args[2]) catch { decode.Unusable { what } => fail .Unusable(what) }
+    defer decode.Weights.close(move w)
+    let t = w.index.tensors[id].clone()
+    let x = [((i * 37 % 101).to_f64() / 50.0 - 1.0).to_f32().to_bits() for i in 0..t.inputs]
+    let r = reference(w, id, x, t.rows)?
+    let source = w.data(id)
+    let groups = [group for group in 0..t.rows / 128]
+    let parts = std.tasks.par_map_dynamic(groups, 1) { group => try expected(r, source, group) }
+    let y: Vec<u32> = []
+    for part in parts { for v in part.clone()? { y.push(v) } }
+    let off = Meter.off()
+    let times: Vec<str> = []
+    for turn in args[3].chars() {
+        let began = std.perf.now_ns()
+        if turn == 's' { compare(w, id, x, y, mut off)? } else { compare_wide(w, id, x, y, mut off)? }
+        times.push("${std.perf.now_ns() - began}")
+    }
+    let named = "null"
+    if args.len() > 4 {
+        for row in args[4..] {
+            let at = std.num.parse_u64(row) catch { std.Malformed { .. } | std.Overflow { .. } => fail .Unusable("row $row") }
+            y[at] = ~y[at]
+        }
+        let .Some(.Mismatch { row, .. }) = (try compare(w, id, x, y, mut off)).err() else { fail .Unusable("changed rows were accepted") }
+        if (try compare_wide(w, id, x, y, mut off)).err() != .Some(Stop.Mismatch { matrix: id, row }) { fail .Unusable("another row than $row") }
+        named = "$row"
+    }
+    "{\"threads\": ${std.tasks.Tasks.width()}, \"ns\": [${std.text.join(times, ", ")}], \"row\": $named}\n"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Recorder, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 4 { std.sys.Stdio.eprintln("usage: replay-bench INDEX ROOT TENSOR TURNS [ROW]..."); return 2 }
+        let line = bench(args.view_of()) catch { why => { std.sys.Stdio.eprintln("$why"); return 1 } }
+        std.sys.Stdio.write_out(line) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

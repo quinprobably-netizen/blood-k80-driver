@@ -1,0 +1,4 @@
+lm_head: 131072 x 3072 FQ6 per die, 301989888-byte sparse stream, one byte short refused
+lm_head: all 24 input blocks and projection block 1023 of 1024 match Blood scalar results bitwise
+e7fb104b3d1092b2469cd68cdd7f2ef9ac58ce7989d656c5d0423a6eb3e269bf  projection/emit
+b3f7a188491883eac3b9345697732d8f227dab576ecacdc55b1982131b6ad23c  projection/plan

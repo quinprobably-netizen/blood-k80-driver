@@ -1,0 +1,103 @@
+namespace drm_ffi
+
+// A worker owns one model and one allocation policy for its entire life.
+// The service protocol cannot change placement between requests.
+@derive(Copy, Eq, Show)
+priv struct ModelOptions {
+    video_weights: bool, video_kv: bool, fuse_pairs: bool, copy_engine: bool = false
+    // Near the original engine, with each projection in two parts. See decode/parity.blood.
+    parity: bool = false
+    // Bit-exact original engine rounding: host compat math + compat SM37 kernels (1- or 2-vector) + compat CPU replay.
+    exact: bool = false
+}
+
+fn ModelOptions.defaults() -> ModelOptions {
+    ModelOptions { video_weights: false, video_kv: false, fuse_pairs: false }
+}
+
+// Stop at the command. In particular, never strip the final spare-board
+// acknowledgement or reinterpret a filename as an option.
+priv fn model_options(args: [str]) -> Option<(u64, ModelOptions)> {
+    let o = ModelOptions.defaults()
+    for i in 0..args.len() {
+        let arg = args[i]
+        if arg == "--video-weights" && !o.video_weights {
+            o.video_weights = true
+        } else if arg == "--video-kv" && !o.video_kv {
+            o.video_kv = true
+        } else if arg == "--fuse-pairs" && !o.fuse_pairs {
+            o.fuse_pairs = true
+        } else if arg == "--copy-engine" && !o.copy_engine {
+            o.copy_engine = true
+        } else if arg == "--parity" && !o.parity && !o.exact {
+            o.parity = true
+        } else if arg == "--exact" && !o.exact && !o.parity {
+            o.exact = true
+        } else if !arg.starts_with("-") && (i == 0 || arg == "trace" || arg == "generate" || arg == "serve") {
+            if o.copy_engine && !o.video_weights && !o.video_kv { return .None }
+            return .Some((i, o))
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+test "placement and pairing apply to the model only" {
+    assert model_options(["matrix", "--video-weights"]) == .Some((0, ModelOptions.defaults()))
+    assert model_options(["--video-weights", "serve"]) ==
+        .Some((1, ModelOptions { video_weights: true, video_kv: false, fuse_pairs: false }))
+    assert model_options(["--fuse-pairs", "--video-kv", "generate"]) ==
+        .Some((2, ModelOptions { video_weights: false, video_kv: true, fuse_pairs: true }))
+    assert model_options(["--video-kv", "--video-weights", "--fuse-pairs", "trace"]) ==
+        .Some((3, ModelOptions { video_weights: true, video_kv: true, fuse_pairs: true }))
+}
+
+test "the copy engine needs a video destination in any option order" {
+    assert model_options(["--copy-engine", "serve"]).is_none()
+    assert model_options(["--fuse-pairs", "--copy-engine", "trace"]).is_none()
+    assert model_options(["--video-kv", "--copy-engine", "--copy-engine", "generate"]).is_none()
+    assert model_options(["--copy-engine", "--video-weights", "pair"]).is_none()
+    assert model_options(["--copy-engine", "--video-kv", "trace"]) ==
+        .Some((2, ModelOptions { video_weights: false, video_kv: true, fuse_pairs: false, copy_engine: true }))
+    assert model_options(["--video-weights", "--fuse-pairs", "--copy-engine", "serve"]) ==
+        .Some((3, ModelOptions { video_weights: true, video_kv: false, fuse_pairs: true, copy_engine: true }))
+}
+
+test "parity is off unless asked for, and goes with any placement" {
+    assert !ModelOptions.defaults().parity
+    for command in ["trace", "generate", "serve"] {
+        assert model_options(["--parity", command.clone()]) == .Some((1, ModelOptions { parity: true, ..ModelOptions.defaults() }))
+        assert model_options(["--fuse-pairs", "--parity", "--video-weights", command.clone()]) ==
+            .Some((3, ModelOptions { video_weights: true, video_kv: false, fuse_pairs: true, parity: true }))
+    }
+    // It is no destination for copies, and one matrix alone has no arithmetic around it.
+    assert model_options(["--parity", "--copy-engine", "trace"]).is_none()
+    for command in ["matrix", "project", "pair"] { assert model_options(["--parity", command.clone()]).is_none() }
+}
+
+test "exact is off unless asked for, combines with placement and pairing, and rejects parity" {
+    assert !ModelOptions.defaults().exact
+    for command in ["trace", "generate", "serve"] {
+        assert model_options(["--exact", command.clone()]) == .Some((1, ModelOptions { exact: true, ..ModelOptions.defaults() }))
+        assert model_options(["--fuse-pairs", "--exact", "--video-weights", "--video-kv", "--copy-engine", command.clone()]) ==
+            .Some((5, ModelOptions { video_weights: true, video_kv: true, fuse_pairs: true, copy_engine: true, exact: true }))
+        assert model_options(["--exact", "--parity", command.clone()]).is_none()
+        assert model_options(["--parity", "--exact", command.clone()]).is_none()
+    }
+    assert model_options(["--exact", "--copy-engine", "trace"]).is_none()
+    for command in ["matrix", "project", "pair"] { assert model_options(["--exact", command.clone()]).is_none() }
+}
+
+test "never accept a partial, repeated or misplaced mode" {
+    assert model_options([]).is_none()
+    assert model_options(["--on-the-spare-k80", "trace"]).is_none()
+    assert model_options(["--video-weights"]).is_none()
+    assert model_options(["--fuse-pair", "trace"]).is_none()
+    assert model_options(["--video-kv", "project"]).is_none()
+    assert model_options(["--fuse-pairs", "pair"]).is_none()
+    assert model_options(["--video-weights", "matrix"]).is_none()
+    for flag in ["--video-kv", "--fuse-pairs", "--video-weights", "--parity", "--exact"] {
+        assert model_options([flag.clone(), flag.clone(), "serve"]).is_none()
+    }
+}

@@ -1,0 +1,66 @@
+/// The hard limits for Frank's K80, the same ones as `check()` in fitq-pace-v2/sensors.py. One reading
+/// past any of them ends the run. Nothing here is a control target: `pace` keeps the dies well below.
+namespace supervisor
+
+/// A limit, identity, memory fault or kernel message that a person has to look at. Final.
+@derive(Eq, Show)
+pub struct Breach { pub why: str }
+
+/// Not true yet. Another look may find it true.
+@derive(Eq, Show)
+pub struct NotYet { pub why: str }
+
+/// One die in one sample, in the order the telemetry stream prints it.
+@derive(Copy, Eq, Show)
+pub struct Reading {
+    pub celsius: u32
+    pub milliwatts: u32
+    pub limit: u32
+    pub graphics_mhz: u32
+    pub memory_mhz: u32
+    /// ECC errors since the driver loaded.
+    pub corrected: u64
+    pub uncorrected: u64
+    /// 1 if a page waits to be retired.
+    pub pending: u32
+}
+
+@derive(Copy)
+struct Limit {
+    /// The enforced power cap, exactly.
+    cap: u32
+    /// Milliwatts one reading must stay below.
+    milliwatts: u32
+}
+
+const DIES: u64 = 2
+const LIMITS: [Limit; 2] = [
+    Limit { cap: 103000, milliwatts: 97000 },
+    Limit { cap: 117000, milliwatts: 111000 }
+]
+const GRAPHICS_MHZ: u32 = 562
+const MEMORY_MHZ: u32 = 2505
+const CELSIUS: u32 = 70
+const BOARD_MILLIWATTS: u32 = 207000
+
+priv fn need(ok: bool, why: str) fails { Breach } {
+    if !ok { fail Breach { why: why.clone() } }
+}
+
+pub fn check(rows: [Reading], baseline: [u64; 2]) fails { Breach } {
+    need(rows.len() == DIES, "card count")?
+    for i in 0..DIES {
+        let r = rows[i]
+        let limit = LIMITS[i]
+        need(0 < r.graphics_mhz && r.graphics_mhz <= GRAPHICS_MHZ, "die $i graphics clock ${r.graphics_mhz} MHz")?
+        need(0 < r.memory_mhz && r.memory_mhz <= MEMORY_MHZ, "die $i memory clock ${r.memory_mhz} MHz")?
+        need(r.limit == limit.cap, "die $i power cap ${r.limit} mW")?
+        need(r.corrected == baseline[i], "die $i corrected ECC ${r.corrected}")?
+        need(r.uncorrected == 0, "die $i uncorrected ECC ${r.uncorrected}")?
+        need(r.pending == 0, "die $i has a page waiting to be retired")?
+        need(0 < r.celsius && r.celsius < CELSIUS, "die $i temperature ${r.celsius} C")?
+        need(0 < r.milliwatts && r.milliwatts < limit.milliwatts, "die $i power ${r.milliwatts} mW")?
+    }
+    let board = rows[0].milliwatts + rows[1].milliwatts
+    need(board < BOARD_MILLIWATTS, "combined power $board mW")?
+}

@@ -1,0 +1,63 @@
+namespace queue
+
+// The way into a kernel, and what goes through it. `Kernel.Pretended` in mock.blood is one, `drm_ffi.LinuxKernel` another.
+
+/// How a call to the kernel went wrong. None of the three says that nothing happened.
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    /// The errno.
+    Refused(u32)
+    /// It did not come back in time. It may still act, at any moment.
+    Silent
+    /// It said yes, with an answer that cannot be true.
+    Odd
+}
+
+/// Arrays that an ioctl's structure points to, one behind the other. A real caller has to put the address of its own
+/// buffer into the pointer fields, which only it knows.
+pub struct Array {
+    /// The pointer field, and where in `bytes` it has to point.
+    pub pointer: str
+    pub from: u64
+}
+
+/// One ioctl, complete but for the addresses.
+pub struct Packet {
+    pub request: u32
+    pub record: Record
+    pub arrays: Vec<Array>
+    pub bytes: Vec<u8>
+}
+
+pub fn Packet.new(shape: Shape) -> Packet {
+    let request = shape.request()
+    assert request.is_some()
+    Packet { request: request ?? 0, record: Record.new(shape), arrays: [], bytes: [] }
+}
+
+pub fn Packet.point(mut p: Packet, pointer: str, element: Record) {
+    p.arrays.push(Array { pointer: pointer.clone(), from: p.bytes.len() })
+    for b in element.bytes { p.bytes.push(b) }
+}
+
+pub enum Answer {
+    /// The call came back with 0. This is what it left in the structure.
+    Done(Vec<u8>)
+    Refused(u32)
+    /// It did not come back in time.
+    Silent
+}
+
+/// A service and not a trait, because Blood allows a trait's methods no effects, and a real kernel is one. Every operation can
+/// be `Silent`. After that the caller makes no other call.
+pub service Kernel {
+    /// A new file of the device.
+    fn open_file(die: u64) -> u64 fails { Trouble }
+    fn ioctl(file: u64, p: Packet) -> Answer
+    /// Through a mapping of the buffer with this window.
+    fn store(file: u64, window: u64, from: u64, bytes: [u8]) fails { Trouble }
+    fn load(file: u64, window: u64, from: u64, bytes: u64) -> Vec<u8> fails { Trouble }
+    fn close_file(file: u64) fails { Trouble }
+    /// A moment, between two looks at something.
+    fn sleep()
+}

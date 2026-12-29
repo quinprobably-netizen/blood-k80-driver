@@ -1,0 +1,374 @@
+namespace drm_ffi
+
+// Against fake_drm.c, which check.sh links into its scratch copy. Without it these tests do not build. Each test is a process of
+// its own, so one that ends under quarantine takes no other with it.
+
+/// fake_drm.c. Faults count from the calls made so far.
+extern service Fake {
+    fn fault(at: u64, how: i32) = "fake_drm_fault"
+    fn release() = "fake_drm_release"
+    fn disguise(what: i32) = "fake_drm_disguise"
+    fn pull() = "fake_drm_pull"
+    fn count(what: i32) -> u64 = "fake_drm_count"
+    fn ms() -> u64 = "fake_drm_ms"
+}
+
+const HANG: i32 = -1
+const DO_AND_HANG: i32 = -2
+const CALLS: i32 = 0
+const AFTER_HANG: i32 = 1
+const NONSENSE: i32 = 2
+const CPU_MAPS: i32 = 3
+const HANDLES: i32 = 4
+const GPU_MAPS: i32 = 5
+const CHANNELS: i32 = 6
+const FILES: i32 = 7
+const KILLED: i32 = 8
+const LAUNCHES: i32 = 9
+
+const PATH: str = "/fake/nouveau"
+/// Short enough to wait for, and long enough for a busy machine.
+const LIMIT: u32 = 400
+
+priv fn wanted(kernel: str, lanes: u64) -> submission.Request {
+    let r = submission.fixture(kernel, lanes)
+    assert r is .Some(_)
+    let .Some(x) = move r else { return wanted("dequant", 1) }
+    x
+}
+
+/// Nothing is open, mapped or allocated any more, and the fake was never asked for something odd.
+priv fn clean() -> bool needs { Fake } {
+    for what in [NONSENSE, AFTER_HANG, CPU_MAPS, HANDLES, GPU_MAPS, CHANNELS, FILES] { if Fake.count(what) != 0 { return false } }
+    true
+}
+
+test "launches through the worker" {
+    provide { DrmWorker, Fake, LinuxKernel(PATH.clone(), LIMIT, .None) } {
+        let host = submission.Host.new()
+        let s = queue.Session.new(1000)
+        s.open(mut host, 0, 1)?
+        for lanes in [1u64, 33, 257, 1024] {
+            for kernel in ["dequant", "offset", "unsigned_weight", "unsigned_offset"] {
+                let r = wanted(kernel, lanes)
+                let want = submission.expected(kernel, r)
+                assert s.run(mut host, move r)?.bytes == want
+                // Between two launches only the file and its channel are there.
+                assert Fake.count(HANDLES) == 0 && Fake.count(GPU_MAPS) == 0 && Fake.count(CPU_MAPS) == 0
+            }
+        }
+        s.close(mut host)?
+        assert Fake.count(LAUNCHES) == 16 && clean() && DrmWorker.quarantined() == 0
+    }
+}
+
+test "two sessions at once" {
+    provide { DrmWorker, Fake, LinuxKernel(PATH.clone(), LIMIT, .Some("/fake/peer")) } {
+        let host = submission.Host.new()
+        let a = queue.Session.new(1000)
+        let b = queue.Session.new(1000)
+        a.open(mut host, 0, 1)?
+        b.open(mut host, 1, 1)?
+        for kernel in ["dequant", "offset"] {
+            let r = wanted(kernel, 33)
+            let want = submission.expected(kernel, r)
+            assert b.run(mut host, move r)?.bytes == want
+            let r = wanted(kernel, 65)
+            let want = submission.expected(kernel, r)
+            assert a.run(mut host, move r)?.bytes == want
+        }
+        a.close(mut host)?
+        b.close(mut host)?
+        assert clean()
+    }
+}
+
+// The errno comes through as it is, from every kind of call.
+test "errno" {
+    provide { DrmWorker, Fake, LinuxKernel(PATH.clone(), LIMIT, .None) } {
+        // open, fstat, VERSION
+        for (at, errno) in [(0u64, 13i32), (1, 5), (2, 25)] {
+            Fake.fault(at, errno)
+            assert (try queue.Nouveau.open()) is .Err(queue.Trouble.Refused(e)) && e == errno.to_u32()
+            assert Fake.count(FILES) == 0
+        }
+        let n = queue.Nouveau.open()?
+        n.start()?
+        let b = n.buffer(5000, .System, 1)?
+        Fake.fault(0, 12)
+        assert (try n.map(b, 0x7800000000)) is .Err(queue.Trouble.Refused(12))
+        n.map(b, 0x7800000000)?
+        // mmap, then the copy: into the file, and out of it into the buffer.
+        Fake.fault(0, 1)
+        assert (try n.write(b, 0, [1, 2, 3])) is .Err(queue.Trouble.Refused(1))
+        for at in [1u64, 1] {
+            Fake.fault(at, 14)
+            assert (try n.write(b, 0, [1, 2, 3])) is .Err(queue.Trouble.Refused(14))
+        }
+        n.write(b, 4997, [1, 2, 3])?
+        assert n.read(b, 4996, 4)? == [0xa5, 1, 2, 3]
+        // An errno of EXEC that means a dead channel, and one of CPU_PREP that means work.
+        Fake.fault(0, 19)
+        assert n.health()? == .Faulted
+        Fake.fault(0, 16)
+        assert !n.idle(b)?
+        // The CPU's mapping is taken away before the handle. If that fails, the handle stays.
+        Fake.fault(0, 22)
+        assert (try n.discard(b)) is .Err(queue.Trouble.Refused(22)) && Fake.count(HANDLES) == 1
+        n.unmap(b, 0x7800000000)?
+        n.discard(b)?
+        n.close()?
+        assert clean() && DrmWorker.quarantined() == 0
+    }
+}
+
+// The private ioctls of nouveau have other meanings elsewhere. NVIDIA's own driver has a node here too.
+test "another driver" {
+    provide { DrmWorker, Fake, LinuxKernel(PATH.clone(), LIMIT, .None) } {
+        for what in [1i32, 2] {
+            Fake.disguise(what)
+            let before = Fake.count(CALLS)
+            assert (try queue.Nouveau.open()) is .Err(queue.Trouble.Refused(19))
+            // open, fstat, VERSION if it is a DRM device at all, close.
+            assert Fake.count(CALLS) - before == (if what == 1 { 4u64 } else { 3 })
+        }
+        Fake.disguise(0)
+        queue.Nouveau.open()?.leave()?
+        assert clean()
+    }
+}
+
+test "no such file" {
+    provide { DrmWorker, Fake, LinuxKernel("/fake/other", LIMIT, .None) } {
+        assert (try queue.Nouveau.open()) is .Err(queue.Trouble.Refused(2)) && clean()
+    }
+}
+
+// The memory behind the mappings goes away, as with a card that fell off the bus. A plain access would end this process.
+test "memory that is gone" {
+    provide { DrmWorker, Fake, LinuxKernel(PATH.clone(), LIMIT, .None) } {
+        let n = queue.Nouveau.open()?
+        n.start()?
+        let b = n.buffer(5000, .System, 1)?
+        n.write(b, 0, [1])?
+        Fake.pull()
+        assert (try n.write(b, 0, [1])) is .Err(queue.Trouble.Refused(14)) && (try n.read(b, 4096, 9)) is .Err(queue.Trouble.Refused(14))
+        assert DrmWorker.quarantined() == 0
+    }
+}
+
+// What a wrong caller could ask for does not reach the kernel.
+test "arguments" {
+    provide { DrmWorker, Fake, LinuxKernel(PATH.clone(), LIMIT, .None) } {
+        let n = queue.Nouveau.open()?
+        n.start()?
+        let b = n.buffer(5000, .System, 1)?
+        n.write(b, 0, [1])?
+        let calls = Fake.count(CALLS)
+        for (from, bytes) in [(8193u64, 0u64), (8192, 1), (0, 8193), (std.u64.MAX, 2)] { assert (try n.read(b, from, bytes)) is .Err(queue.Trouble.Refused(22)) }
+        assert (try n.read(queue.Buffer { window: b.window + 4096, ..b }, 0, 1)) is .Err(queue.Trouble.Refused(22))
+        assert (try n.discard(queue.Buffer { handle: 9, ..b })) is .Err(queue.Trouble.Refused(22))
+        // Below Blood: a size that is not the request's, half a pair, a pointer past the record, one past the arrays, another kind
+        // of device, a file that nobody opened.
+        let record: Vec<u8> = [0 for _ in 0..40]
+        let odd: Vec<(u32, Vec<u32>)> = [
+            (0xc0106451, [32, 0]), (0xc0286451, [32]), (0xc0286451, [40, 0]), (0xc0286451, [32, 8]), (0xc0286451, [33, 0]), (0xc0284651, [32, 0])
+        ]
+        for (request, pointers) in odd { assert DrmWorker.ioctl(1, request, mut record, pointers, [0, 0, 0, 0, 0, 0, 0, 0], LIMIT) == -22 }
+        let much: Vec<u8> = [0 for _ in 0..193]
+        assert DrmWorker.store(1, b.window, 8192, 8000, much, LIMIT) == -14 && DrmWorker.store(1, b.window, 8191, 0, much, LIMIT) == -22
+        assert Fake.count(CALLS) == calls
+        assert DrmWorker.ioctl(2, 0xc0286451, mut record, [32, 0], [0, 0, 0, 0, 0, 0, 0, 0], LIMIT) == -9 && DrmWorker.close(0, LIMIT) == -9
+        assert Fake.count(CALLS) == calls
+        // A closed file does not come back under its number.
+        n.leave()?
+        assert (try n.facts()) is .Err(queue.Trouble.Refused(9)) && (try n.leave()) is .Err(queue.Trouble.Refused(9))
+        queue.Nouveau.open()?.leave()?
+        assert (try n.facts()) is .Err(queue.Trouble.Refused(9)) && Fake.count(FILES) == 0
+    }
+}
+
+/// After a call that hung: every other is silent at once, and nothing reaches the device, not even when the hung one returns.
+priv fn silent_from_now_on(n: queue.Nouveau, b: queue.Buffer) needs { queue.Kernel, DrmWorker, Fake } {
+    assert DrmWorker.quarantined() == 1
+    let calls = Fake.count(CALLS)
+    let start = Fake.ms()
+    assert (try queue.Nouveau.open()) is .Err(queue.Trouble.Silent) && (try n.facts()) is .Err(queue.Trouble.Silent)
+    assert (try n.write(b, 0, [1])) is .Err(queue.Trouble.Silent) && (try n.read(b, 0, 1)) is .Err(queue.Trouble.Silent)
+    assert (try n.health()) is .Err(queue.Trouble.Silent) && (try n.discard(b)) is .Err(queue.Trouble.Silent) && (try n.leave()) is .Err(queue.Trouble.Silent)
+    // Seven calls, and not one of them waited.
+    assert Fake.ms() - start < LIMIT.to_u64()
+    assert Fake.count(CALLS) == calls && Fake.count(AFTER_HANG) == 0
+    Fake.release()
+    assert Fake.count(CALLS) == calls && Fake.count(AFTER_HANG) == 0 && DrmWorker.quarantined() == 1
+    assert (try n.health()) is .Err(queue.Trouble.Silent) && Fake.count(CALLS) == calls
+}
+
+test "an ioctl that hangs" {
+    provide { DrmWorker, Fake, LinuxKernel(PATH.clone(), LIMIT, .None) } {
+        let n = queue.Nouveau.open()?
+        n.start()?
+        let b = n.buffer(1, .System, 1)?
+        n.write(b, 0, [1])?
+        Fake.fault(0, HANG)
+        let start = Fake.ms()
+        assert (try n.map(b, 0x7800000000)) is .Err(queue.Trouble.Silent)
+        let waited = Fake.ms() - start
+        assert waited >= LIMIT.to_u64() && waited < 20 * LIMIT.to_u64()
+        assert Fake.count(GPU_MAPS) == 0
+        silent_from_now_on(n, b)
+        // It did happen in the end, long after everybody stopped waiting. Nobody takes it back.
+        assert Fake.count(GPU_MAPS) == 1 && Fake.count(CPU_MAPS) == 1 && Fake.count(FILES) == 1
+    }
+}
+
+// The memory of the call belongs to the call. This one is written to long after its caller has gone on.
+test "an answer that comes too late" {
+    provide { DrmWorker, Fake, LinuxKernel(PATH.clone(), LIMIT, .None) } {
+        let n = queue.Nouveau.open()?
+        n.start()?
+        let b = n.buffer(1, .System, 1)?
+        Fake.fault(0, DO_AND_HANG)
+        assert (try n.buffer(1, .System, 2)) is .Err(queue.Trouble.Silent)
+        assert Fake.count(HANDLES) == 2
+        silent_from_now_on(n, b)
+        assert Fake.count(HANDLES) == 2
+    }
+}
+
+// The kernel hangs in open, and the file turns up when nobody wants it any more. It is not even closed.
+test "an open that hangs" {
+    provide { DrmWorker, Fake, LinuxKernel(PATH.clone(), LIMIT, .None) } {
+        Fake.fault(0, DO_AND_HANG)
+        assert (try queue.Nouveau.open()) is .Err(queue.Trouble.Silent) && DrmWorker.quarantined() == 1
+        Fake.release()
+        assert Fake.count(CALLS) == 1 && Fake.count(FILES) == 1
+    }
+}
+
+test "a copy that hangs" {
+    provide { DrmWorker, Fake, LinuxKernel(PATH.clone(), LIMIT, .None) } {
+        let n = queue.Nouveau.open()?
+        n.start()?
+        let b = n.buffer(1, .System, 1)?
+        n.write(b, 0, [1])?
+        // Out of the buffer into the file, which never ends.
+        Fake.fault(0, HANG)
+        assert (try n.read(b, 0, 1)) is .Err(queue.Trouble.Silent)
+        silent_from_now_on(n, b)
+    }
+}
+
+// All of a launch, and then the push hangs and happens later. The host keeps its memory, and a second session gets nowhere.
+test "a push that hangs" {
+    provide { DrmWorker, Fake, LinuxKernel(PATH.clone(), LIMIT, .None) } {
+        let host = submission.Host.new()
+        let s = queue.Session.new(1000)
+        s.open(mut host, 0, 1)?
+        let before = Fake.count(CALLS)
+        let _ = s.run(mut host, wanted("dequant", 33))?
+        let used = Fake.count(CALLS) - before
+        assert used > 60
+        // The EXEC of the next launch comes behind nine GEM_NEW, nine VM_BIND, eight stores with an mmap and two copies each, and
+        // eight loads with two.
+        Fake.fault(9 + 9 + 8 * 3 + 8 * 2, HANG)
+        assert (try s.run(mut host, wanted("offset", 33))) is .Err(queue.Stopped.At(.Push, .Silent))
+        assert s.lost.len() == 9 && Fake.count(AFTER_HANG) == 0 && Fake.count(HANDLES) == 9
+        let next = queue.Session.new(1000)
+        assert (try next.open(mut host, 0, 2)) is .Err(queue.Stopped.At(.Open, .Silent))
+        Fake.release()
+        assert Fake.count(AFTER_HANG) == 0 && Fake.count(HANDLES) == 9 && Fake.count(KILLED) == 0
+    }
+}
+
+// A failed unmap during close still unmaps the rest, closes the fd once, and leaves Blood and C agreed that the file is gone.
+test "close after a failed unmap" {
+    provide { DrmWorker, Fake, LinuxKernel(PATH.clone(), LIMIT, .None) } {
+        let a = queue.Nouveau.open()?
+        a.start()?
+        let a1 = a.buffer(4096, .System, 1)?
+        let a2 = a.buffer(4096, .System, 2)?
+        a.write(a1, 0, [1, 2, 3])?
+        a.write(a2, 0, [4, 5, 6])?
+        let b = queue.Nouveau.open()?
+        b.start()?
+        let b1 = b.buffer(4096, .System, 3)?
+        b.write(b1, 0, [7, 8, 9])?
+        assert Fake.count(FILES) == 2 && Fake.count(CPU_MAPS) == 3
+
+        // First munmap in do_close fails with ENOMEM; the other mapping of `a` still unmaps and `a`'s fd still closes.
+        Fake.fault(0, 12)
+        assert (try a.leave()) is .Err(queue.Trouble.Refused(12))
+        assert Fake.count(FILES) == 1 && Fake.count(CPU_MAPS) == 2 && Fake.count(NONSENSE) == 0 && DrmWorker.quarantined() == 0
+
+        // Both C and Blood now refuse every operation on `a` without touching the device.
+        let calls = Fake.count(CALLS)
+        assert (try a.facts()) is .Err(queue.Trouble.Refused(9)) && (try a.leave()) is .Err(queue.Trouble.Refused(9))
+        assert (try a.read(a1, 0, 1)) is .Err(queue.Trouble.Refused(22)) && (try a.write(a2, 0, [1])) is .Err(queue.Trouble.Refused(22))
+        assert (try a.discard(a1)) is .Err(queue.Trouble.Refused(22))
+        assert Fake.count(CALLS) == calls
+
+        // The sibling file is untouched and tears down cleanly; a failure on the second unmap also closes its fd one-shot.
+        assert b.read(b1, 0, 3)? == [7, 8, 9]
+        let b2 = b.buffer(4096, .System, 4)?
+        b.write(b2, 0, [10, 11, 12])?
+        assert Fake.count(CPU_MAPS) == 3
+        Fake.fault(1, 22)
+        assert (try b.leave()) is .Err(queue.Trouble.Refused(22))
+        assert Fake.count(FILES) == 0 && Fake.count(CPU_MAPS) == 2 && Fake.count(NONSENSE) == 0 && DrmWorker.quarantined() == 0
+        let after = Fake.count(CALLS)
+        assert (try b.facts()) is .Err(queue.Trouble.Refused(9)) && (try b.leave()) is .Err(queue.Trouble.Refused(9))
+        assert (try b.read(b1, 0, 1)) is .Err(queue.Trouble.Refused(22)) && Fake.count(CALLS) == after
+    }
+}
+
+// On Linux close(2) releases the fd even when it returns an error. It is never retried, and Blood and C both fail closed.
+test "close that refuses" {
+    provide { DrmWorker, Fake, LinuxKernel(PATH.clone(), LIMIT, .None) } {
+        let n = queue.Nouveau.open()?
+        n.start()?
+        let b = n.buffer(4096, .System, 1)?
+        n.write(b, 0, [4, 5, 6])?
+        assert Fake.count(FILES) == 1 && Fake.count(CPU_MAPS) == 1
+
+        // Call 0 is munmap(b); call 1 is close(fd), failing with EIO.
+        Fake.fault(1, 5)
+        assert (try n.leave()) is .Err(queue.Trouble.Refused(5))
+        assert Fake.count(FILES) == 0 && Fake.count(CPU_MAPS) == 0 && Fake.count(NONSENSE) == 0 && DrmWorker.quarantined() == 0
+
+        let calls = Fake.count(CALLS)
+        assert (try n.leave()) is .Err(queue.Trouble.Refused(9)) && (try n.facts()) is .Err(queue.Trouble.Refused(9))
+        assert (try n.read(b, 0, 1)) is .Err(queue.Trouble.Refused(22)) && (try n.write(b, 0, [1])) is .Err(queue.Trouble.Refused(22))
+        assert (try n.discard(b)) is .Err(queue.Trouble.Refused(22))
+        assert Fake.count(CALLS) == calls
+
+        // A new file still works cleanly after a refused close.
+        queue.Nouveau.open()?.leave()?
+        assert clean() && DrmWorker.quarantined() == 0
+    }
+}
+
+// If an unmap hangs during close, quarantine stops the rest of teardown: no further unmap and no close after the hang.
+test "a close that hangs" {
+    provide { DrmWorker, Fake, LinuxKernel(PATH.clone(), LIMIT, .None) } {
+        let gone = queue.Nouveau.open()?
+        gone.start()?
+        let old = gone.buffer(4096, .System, 1)?
+        gone.leave()?
+
+        let n = queue.Nouveau.open()?
+        n.start()?
+        let b1 = n.buffer(4096, .System, 2)?
+        let b2 = n.buffer(4096, .System, 3)?
+        n.write(b1, 0, [1])?
+        n.write(b2, 0, [2])?
+        Fake.fault(0, HANG)
+        assert (try n.leave()) is .Err(queue.Trouble.Silent)
+        assert Fake.count(CPU_MAPS) == 2 && Fake.count(FILES) == 1
+        silent_from_now_on(n, b1)
+        // Even a file whose windows were already dropped reports Silent once quarantined.
+        assert (try gone.read(old, 0, 1)) is .Err(queue.Trouble.Silent) && (try gone.discard(old)) is .Err(queue.Trouble.Silent)
+        // Only the hung munmap finished on release; the second mapping and the fd were left alone.
+        assert Fake.count(CPU_MAPS) == 1 && Fake.count(FILES) == 1
+    }
+}

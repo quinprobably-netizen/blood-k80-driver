@@ -1,0 +1,106 @@
+namespace fitq37
+
+// NVIDIA's words for this card, one for each form, from its listing of the v4c image.
+test "words are those of NVIDIA" {
+    let seen = [
+        (0x64c03c00059c0062u64, Inst { op: .MovBank, d: 24, imm: 0x2c }),
+        (0xe4c03c00138c0106, Inst { op: .MovReg, d: 65, b: 39, when: 3 }),
+        (0x74000000581fc1f2, Inst { op: .MovImm, d: 124, imm: 0xb0 }),
+        (0x86400000129c01fe, Inst { op: .Special, d: 127, imm: 0x25 }),
+        (0x400000000e1df9e9, Inst { op: .AddImm, d: 122, a: 126, imm: 0x1c }),
+        (0x40800000401c8831, Inst { op: .AddImmCarry, d: 12, a: 34, imm: 0x80 }),
+        (0xe0800000359ce892, Inst { op: .Add, d: 36, a: 58, b: 107 }),
+        (0xe08400000f00486a, Inst { op: .AddCarry, d: 26, a: 18, b: 30, when: 0 }),
+        (0xe080400012043c36, Inst { op: .AddHigh, d: 13, a: 15, b: 36, when: 1 }),
+        (0xe088000004a41416, Inst { op: .Sub, d: 5, a: 5, b: 9, when: 1, unless: true }),
+        (0x608400002c108ca2, Inst { op: .AddBankCarry, d: 40, a: 35, imm: 0x160, when: 4 }),
+        (0x608040002c803046, Inst { op: .AddBankHigh, d: 17, a: 12, imm: 0x164, when: 0 }),
+        (0x2e525850699c606a, Inst { op: .MulImm, d: 26, a: 24, imm: 0xa4b0a0d3 }),
+        (0xc2400000021df9d1, Inst { op: .ShlImm, d: 116, a: 126, imm: 4 }),
+        (0xc1400000021c686d, Inst { op: .ShrImm, d: 27, a: 26, imm: 4 }),
+        (0xe7c3fc00109c787a, Inst { op: .ShrReg, d: 30, a: 30, b: 33, c: 255 }),
+        (0xc7e154000e9d5861, Inst { op: .ShrPair, d: 24, a: 86, c: 85, imm: 0x1d }),
+        (0x20078787879c6968, Inst { op: .AndImm, d: 90, a: 26, imm: 0x0f0f0f0f }),
+        (0xe20010001d9ce836, Inst { op: .Or, d: 13, a: 58, b: 59 }),
+        (0xe2002000089c804e, Inst { op: .Xor, d: 19, a: 32, b: 17 }),
+        (0xb6015421909d58e5, Inst { op: .Bytes, d: 57, a: 86, c: 85, imm: 0x4321 }),
+        (0xcc004000319c819e, Inst { op: .Fma, d: 103, a: 32, b: 99, c: 16 }),
+        (0xcc107800059c602e, Inst { op: .FmaSub, d: 11, a: 24, b: 11, c: 30 }),
+        (0xe2c000000a1c3432, Inst { op: .FAdd, d: 12, a: 13, b: 20 }),
+        (0xe2c10000029c1032, Inst { op: .FSub, d: 12, a: 4, b: 5 }),
+        (0xe34000000f9dec6e, Inst { op: .FMul, d: 27, a: 123, b: 31 }),
+        (0x201eda82799c282e, Inst { op: .FMulImm, d: 11, a: 10, imm: 0x3db504f3 }),
+        (0xda583c007f9c3062, Inst { op: .Pick, d: 24, a: 12, b: 255, c: 15 }),
+        (0xdb581c007f9c809e, Inst { op: .TestNe, a: 32, b: 255, p: 4 }),
+        (0xdb401c00059c3c5e, Inst { op: .TestGt, a: 15, b: 11, p: 2 }),
+        (0xdb601c00079c2c3e, Inst { op: .TestGe, a: 11, b: 15, p: 1 }),
+        (0xc480000000203050, Inst { op: .Load32, d: 20, a: 12, when: 0, unless: true }),
+        (0xc5800000041ca860, Inst { op: .Load64, d: 24, a: 42, imm: 8 }),
+        (0xc6800000001d0070, Inst { op: .Load128, d: 28, a: 64 }),
+        (0xe4800000001c0834, Inst { op: .Store32, d: 13, a: 2 }),
+        (0xe6800000001ce060, Inst { op: .Store128, d: 24, a: 56 }),
+        (0x78b803e7809c383e, Inst { op: .Swap, d: 15, a: 14, imm: 1 }),
+        (0x78bb83e1399d7d82, Inst { op: .Quad, d: 96, a: 95, b: 115 }),
+        (0x78b803e13f1c6d7e, Inst { op: .Fetch, d: 95, a: 27, b: 126 }),
+        (0x1200001fb800003c, Inst { op: .Branch, imm: 0x4480 - 0x510, when: 0 }),
+        (0x180000000000003c, Inst { op: .Exit, when: 0 }),
+    ]
+    for (seen_word, i) in seen { assert pack(i)? == seen_word }
+    assert pack(Inst { op: .Idle })? == 0xe4c03c007f9c03fe
+}
+
+fn refused(i: Inst) -> bool { (try pack(i)) is .Err(Refused.Operand { .. }) }
+
+test "operands that do not fit are refused" {
+    let add = Inst { op: .Add, d: 3, a: 4, b: 5 }
+    assert !refused(add)
+    // Registers: missing, one too many, RZ as a destination, no place yet.
+    assert refused(Inst { d: NONE, ..add })
+    assert refused(Inst { c: 6, ..add })
+    assert refused(Inst { d: ZERO, ..add })
+    assert !refused(Inst { a: ZERO, ..add })
+    assert refused(Inst { a: 256, ..add })
+    assert refused(Inst { a: VIRTUAL, ..add })
+    // Pairs and fours start at their own multiples and end before RZ.
+    let load = Inst { op: .Load128, d: 8, a: 2 }
+    assert !refused(load)
+    for d in [9u64, 10, 11, 252, 255] { assert refused(Inst { d, ..load }) }
+    for a in [3u64, 254, 255] { assert refused(Inst { a, ..load }) }
+    let pair = Inst { op: .Load64, d: 10, a: 2 }
+    assert !refused(pair)
+    for d in [9u64, 11, 254, 255] { assert refused(Inst { d, ..pair }) }
+    let store = Inst { op: .Store128, d: 8, a: 2 }
+    assert refused(Inst { d: 255, ..store })
+    // Literals.
+    for imm in [2u64, 0x184, 0x1000, 1 << 32] { assert refused(Inst { imm, ..load }) }
+    assert refused(Inst { imm: 1, ..add })
+    assert refused(Inst { op: .ShlImm, d: 1, a: 2, imm: 32 })
+    assert refused(Inst { op: .ShrPair, d: 1, a: 2, c: 3, imm: 32 })
+    assert refused(Inst { op: .AndImm, d: 1, a: 2, imm: 1 << 32 })
+    assert refused(Inst { op: .Bytes, d: 1, a: 2, c: 3, imm: 0x8000 })
+    for imm in [0u64, 3, 32] { assert refused(Inst { op: .Swap, d: 1, a: 2, imm }) }
+    for imm in [0x20u64, 0x22, 0x27] { assert refused(Inst { op: .Special, d: 1, imm }) }
+    for imm in [0x141u64, 0x200] { assert refused(Inst { op: .MovBank, d: 1, imm }) }
+    assert refused(Inst { op: .Branch, imm: 1 << 24 })
+    // Guards and predicates.
+    assert refused(Inst { when: 8, ..add })
+    assert refused(Inst { unless: true, ..add })
+    assert refused(Inst { p: 0, ..add })
+    let check = Inst { op: .TestNe, a: 1, b: 2, p: 0 }
+    assert !refused(check)
+    assert refused(Inst { p: 7, ..check })
+    assert refused(Inst { p: 8, ..check })
+}
+
+// No operand reaches another field: changing one changes only bits of its own.
+test "operands keep to their fields" {
+    let fma = Inst { op: .Fma, d: 0, a: 0, b: 0, c: 0 }
+    let base = pack(fma)?
+    for k in 0..7 {
+        let r: u64 = 1 << k
+        assert pack(Inst { d: r, ..fma })? ^ base == r << 2
+        assert pack(Inst { a: r, ..fma })? ^ base == r << 10
+        assert pack(Inst { b: r, ..fma })? ^ base == r << 23
+        assert pack(Inst { c: r, ..fma })? ^ base == r << 42
+    }
+}

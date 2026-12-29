@@ -1,0 +1,4 @@
+Package {
+    name: "hostmath"
+    ffi: Ffi { symbols: ["fitq_test_*"] }
+}

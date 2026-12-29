@@ -1,0 +1,184 @@
+namespace decode
+
+// decode check CONFIG INDEX | serve CONFIG INDEX ROOT | trace/compat/parity CONFIG INDEX ROOT RUN...
+//        fixture DIR SEED WORDS...
+
+priv const USAGE: str = """
+usage: decode check CONFIG INDEX             does the index describe the network of the config?
+       decode serve CONFIG INDEX ROOT        operations on standard input, a line each, an answer each
+       decode trace CONFIG INDEX ROOT RUN... feed runs of tokens such as 5,9,2 and write numbers to standard output
+       decode compat CONFIG INDEX ROOT RUN...  trace in the arithmetic of the original engine's CPU side
+       decode parity CONFIG INDEX ROOT RUN...  trace with split projections and the original host arithmetic
+       decode fixture DIR SEED WORDS...      write a small random model with packed formats of these words a tile
+Operations, with token numbers behind the first four:
+  PROMPT, FIRST    start over. STEP or MORE, PUSH    go on. FIRST and PUSH answer without scores
+  MARK ID POSITION    remembers the end of the text, which is at POSITION. Each ID is higher than the last
+  EDIT, EDITPUSH ID POSITION TOKEN...    go on from there instead, as often as you like. EDITPUSH answers without scores
+  GENERATE COUNT TEMPERATURE TOP_P SEED [STOP]    CLEAR    QUIT
+Exit 0 done, 1 reading or writing failed, 2 refused with nothing on standard output.
+"""
+
+priv fn check(config: str, index: str) -> str needs { std.sys.Fs } fails { Unusable } {
+    let c = Config.parse(read(config)?)?
+    let x = Index.parse(read(index)?)?
+    let p = Plan.of(c, x)?
+    let recurrent: u64 = 0
+    for b in c.blocks { if b.mixer is .Recurrent { recurrent += 1 } }
+    let out = "${p.layers.len()} layers, $recurrent of them recurrent, ${x.tensors.len()} tensors, each with its place and its shape\n"
+    for (f, n) in x.formats() {
+        let state = if projection(f) is .Some(_) { "" } else { ", no projection on this host" }
+        out.push("${f.name()} $n$state\n")
+    }
+    out
+}
+
+/// The most likely tokens with their scores, the best first, as the K80 engine prints them.
+priv fn top(s: Session, seconds: f64) -> str {
+    let ids = best(s.scores, CANDIDATES)
+    let most = s.scores[ids[0].to_u64()]
+    let sum: f64 = 0.0
+    for v in s.scores { sum += std.f32.exp(v - most).to_f64() }
+    // The fourth number is a count of page faults there. Nobody counts them here.
+    let out = "TOP ${s.cache.past} $seconds ${1.0 / sum} 0"
+    for t in ids { out.push(" $t ${s.scores[t.to_u64()]}") }
+    out
+}
+
+/// Both workers speak this protocol. The scalar CLI can report a partial sample and
+/// carry on. A device worker must withhold the entire reply and retire on failure.
+pub fn operation(mut s: Session, m: Model, w: Weights, words: Vec<str>, partial: bool) -> str needs { Projector, std.sys.Clock } fails { Error } {
+    if words.is_empty() { fail .Token }
+    let what = words[0]
+    if what == "CLEAR" && words.len() == 1 {
+        s.clear()
+        return "CLEARED"
+    }
+    let from = std.sys.Clock.now()
+    if what == "GENERATE" && (words.len() == 5 || words.len() == 6) {
+        let count = std.num.parse_u64(words[1]) catch { _ => fail Error.Scores }
+        let how = Choice { temperature: std.num.parse_f64(words[2]) catch { _ => fail Error.Scores }, top_p: std.num.parse_f64(words[3]) catch { _ => fail Error.Scores } }
+        if words.len() == 6 { how.stop = .Some(tokens(words.view_of()[5..])?[0]) }
+        if !partial {
+            if !how.right() || count == 0 { fail .Scores }
+            if count > m.plan.config.context - s.cache.past { fail .Context }
+            if how.stop is .Some(id) && id.to_u64() >= m.plan.config.vocabulary { fail .Token }
+        }
+        s.random = Twister.new(std.num.parse_u32(words[4]) catch { _ => fail Error.Scores })
+        let out = "TOKENS"
+        for _ in 0..count {
+            // What came before an error is in the cache, so it has to be told.
+            let one = s.next(m, w, how) catch { e => {
+                if !partial { fail e }
+                out.push(" ERROR ${reason(e)}")
+                return out
+            } }
+            let .Some(t) = one else { break }
+            out.push(" $t")
+        }
+        return out
+    }
+    let start = what == "PROMPT" || what == "FIRST"
+    let mark = what == "MARK" || what == "EDIT" || what == "EDITPUSH"
+    let want = what == "PROMPT" || what == "STEP" || what == "MORE" || what == "EDIT"
+    if !start && !want && !mark && what != "PUSH" {
+        if !partial { fail .Token }
+        return "ERROR unknown operation"
+    }
+    if mark {
+        on_mark(mut s, m, w, words, want)?
+    } else {
+        if !partial && words.len() > m.plan.config.context + 1 { fail .Context }
+        let ids = tokens(words.view_of()[1..])?
+        if start { s.start(m, w, ids, want)? } else { s.feed(m, w, ids, want)? }
+    }
+    let seconds = (std.sys.Clock.now() - from).to_f64() / 1000000000.0
+    if want { top(s, seconds) } else { "OK ${s.cache.past} $seconds" }
+}
+
+pub fn reason(e: Error) -> str {
+    match e {
+        .Token => "no token, or one outside the vocabulary",
+        .Context => "the context is full",
+        .Projection { layer, stage, fault } => "projection $fault in layer $layer, stage $stage",
+        .Answer { layer, stage } => "the projector answered with something unusable in layer $layer, stage $stage",
+        .Numbers { layer } => "numbers that are not finite in layer $layer",
+        .Scores => "no scores to choose from, or a choice that makes no sense",
+        .Mark => "no such mark, or none can be made with this ID or at this position",
+    }
+}
+
+priv fn serve(m: Model, w: Weights) needs { Projector, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let s = Session.new(m, 0)
+    std.sys.Stdio.write_out("READY cpu ${w.index.tensors.len()}\n")?
+    let input = std.bytes.Bytes.new()
+    loop {
+        let end = std.slice.find_index(input.view_of(), { b => b == '\n' })
+        let .Some(n) = end else {
+            if std.sys.Stdio.read_in(mut input)? == 0 { return }
+            continue
+        }
+        let line = std.text.from_utf8_lossy(input.view_of()[0..n])
+        input.consume(n + 1)
+        let words = [t.clone() for t in line.split(" ") if !t.trim().is_empty()]
+        if words.len() == 1 && words[0] == "QUIT" { return }
+        let answer = if words.is_empty() { "ERROR unknown operation" } else {
+            operation(mut s, m, w, words, true) catch { e => "ERROR ${reason(e)}" }
+        }
+        std.sys.Stdio.write_out("$answer\n")?
+    }
+}
+
+priv fn write_fixture(dir: str, seed: str, formats: [str]) needs { std.sys.Fs } fails { Unusable, std.sys.IoError } {
+    let n = std.num.parse_u32(seed) catch { _ => fail Unusable { what: "$seed: no seed" } }
+    let words = [std.num.parse_u64(f) catch { _ => fail Unusable { what: "$f: no format" } } for f in formats]
+    let f = Fixture.make(n, words)?
+    // A model that cannot be loaded is not worth writing.
+    let (w, _) = f.load()?
+    w.close()
+    std.sys.write_text(std.path.join(dir, "config.json"), f.config)?
+    std.sys.write_text(std.path.join(dir, "index"), f.index)?
+    for i in 0..f.files.len() { if f.files[i].len() > 0 { std.sys.Fs.write(std.path.join(dir, file_name(i)), f.files[i])? } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            if args.len() == 3 && args[0] == "check" {
+                std.sys.Stdio.write_out(check(args[1], args[2])?)?
+            } else if (args.len() == 4 && args[0] == "serve") || (args.len() > 4 && (args[0] == "trace" || args[0] == "parity")) {
+                let (w, m) = load(args[1], args[2], args[3])?
+                defer Weights.close(move w)
+                if args[0] == "parity" { m.enter_parity() }
+                provide { Projector.Scalar(w) } {
+                    if args[0] == "serve" { serve(m, w)? } else { std.sys.Stdio.write_out(trace(m, w, args.view_of()[4..])?.view_of())? }
+                }
+            } else if args.len() > 4 && args[0] == "compat" {
+                let (w, m) = load(args[1], args[2], args[3])?
+                defer Weights.close(move w)
+                let out = compat(move m, w, args.view_of()[4..])?
+                std.sys.Stdio.eprintln("decode: these are the bits of the original engine's CPU side, not those of the kernels")
+                std.sys.Stdio.write_out(out.view_of())?
+            } else if args.len() > 3 && args[0] == "fixture" {
+                write_fixture(args[1], args[2], args.view_of()[3..])?
+            } else {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("decode: reading or writing failed")
+                return 1
+            },
+            Unusable { what } => {
+                std.sys.Stdio.eprintln("decode: $what")
+                return 2
+            },
+            e => {
+                std.sys.Stdio.eprintln("decode: ${reason(e)}")
+                return 2
+            },
+        }
+        0
+    }
+}

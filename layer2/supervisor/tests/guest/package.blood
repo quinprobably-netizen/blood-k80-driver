@@ -1,0 +1,6 @@
+Package {
+    name: "guest"
+    version: "0.1.0"
+    entry: "guest.main"
+    deps: [Dep { name: "supervisor", source: .Path { path: "../supervisor" }, allow_ffi: true }]
+}

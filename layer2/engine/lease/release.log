@@ -1,0 +1,165 @@
+2026-12-28, offline, Clang 23.1.7. No K80, no lease from a real supervisor.
+
+4166339c6ca8884efe36f57945a874506d8204bb9e2a1dff89ace6115dbd2adb  layer2/engine/lease/guard.c
+72fd3b619ceb413373b649d58021b628988310a5be542489f8e00dd5968b22a3  layer2/engine/lease/guard.h
+0d24f1b0833e673986c2cffb88bfeab2267292fe9099670e5aaa0fa7a7a15f81  layer2/drm_ffi/drm_worker.c
+887ce8d8417aadd50cfa649908c85d182e2791b44524cda3d518f945ffc66559  layer2/drm_ffi/linux_ops.c
+2c48c6acce29f09b0510538a2a12d81fd393c94e536ab62d6f0a6fd9e5092968  layer2/engine/lease/check/check.sh
+96e90d43212d04cb1627e7c515fb9d6a2bba0273ec7165e98fae912e0b92e231  layer2/engine/lease/check/card.c
+d10ada0e6f63bd8a0bec150f00fd3049221cf17c4c2d804738d33174b6f4080b  layer2/engine/lease/check/card.h
+e6abddb385fad034c8a9d630045ccff2552f38922e77ab21768498b4c03c3032  layer2/engine/lease/check/guard_check.c
+e816c58a6bff5ec98a29e86d07ebc8040a96769e4249b28183be36bd684093e4  layer2/engine/lease/check/mutants.py
+bc78ce04294e043b8dbf1a0acacad66b5dd4eef773be9cb1d5219a07f0a5916f  layer2/engine/lease/check/service.py
+
+check.sh, then check.sh --mutants
+
+no flag: drm_worker.o has the same code as without the lines for the lease
+a session without the flag, and with it but no start: 44 device calls, 4 launches. With a lease: 50 device calls, 4 launches
+simulated: a session without a board, and sysfs isn't asked. A board is refused at the start, also an empty one
+links: the program with linux_ops.c, and not if its guard was built for the simulated card
+== thread
+start: 30 cases, and no device call after a refusal
+sticky: 3 bad leases, 3 states, 11 kinds of calls, before and after the page is good again
+during: lost inside each of 50 device calls, 3 ways. That call was the last and its result was not handed out
+hang: each of 50 device calls, and a question of the guard. Silent within the limit, and no call after it came back
+pace 100: die 0 worked 55.6 % and die 1 96.7 % of the time, together 97 % of die 0's work. 1.03 times the least time
+pace  50: die 0 worked 27.5 % and die 1 47.8 % of the time, together 92 % of die 0's work. 1.05 times the least time
+pace  30: die 0 worked 16.5 % and die 1 28.7 % of the time, together 84 % of die 0's work. 1.04 times the least time
+pace  10: die 0 worked  5.5 % and die 1  9.5 % of the time, together 29 % of die 0's work. 1.05 times the least time
+pace   1: die 0 worked  0.6 % and die 1  1.0 % of the time, together 49 % of die 0's work. 1.04 times the least time
+change 0: 50 to 20 %, rest of 161 ms after 40
+change 1: 50 to 25 %, rest of 120 ms after 40
+change 2: 25 to 100 %, rest of 120 ms after 40
+revoke: a rest ends at once when the lease does, and after 480 ms without a supervisor. No launch
+deadline: a rest of more than half the limit is refused before it begins, or when it becomes too long. Never silent
+end: 7 cases. A launch is over only when a buffer that it knew is idle
+dies: each die once, two at most, and work only by EXEC
+visible: the caller still gets idle, the fence and a dead channel after the guard asked first
+board: both dies asked about once and in order. 20 boards refused at the start and 14 nodes at an open, each for good
+fixtures: 25 accepted, 21 refused, at the start and later
+worker_check: 5 modes with the flag and no start
+== address,undefined
+start: 30 cases, and no device call after a refusal
+sticky: 3 bad leases, 3 states, 11 kinds of calls, before and after the page is good again
+during: lost inside each of 50 device calls, 3 ways. That call was the last and its result was not handed out
+hang: each of 50 device calls, and a question of the guard. Silent within the limit, and no call after it came back
+pace 100: die 0 worked 55.6 % and die 1 96.9 % of the time, together 96 % of die 0's work. 1.03 times the least time
+pace  50: die 0 worked 27.9 % and die 1 48.6 % of the time, together 95 % of die 0's work. 1.03 times the least time
+pace  30: die 0 worked 16.7 % and die 1 29.1 % of the time, together 89 % of die 0's work. 1.03 times the least time
+pace  10: die 0 worked  5.6 % and die 1  9.8 % of the time, together 74 % of die 0's work. 1.02 times the least time
+pace   1: die 0 worked  0.6 % and die 1  1.0 % of the time, together 49 % of die 0's work. 1.02 times the least time
+change 0: 50 to 20 %, rest of 160 ms after 40
+change 1: 50 to 25 %, rest of 120 ms after 40
+change 2: 25 to 100 %, rest of 120 ms after 40
+revoke: a rest ends at once when the lease does, and after 480 ms without a supervisor. No launch
+deadline: a rest of more than half the limit is refused before it begins, or when it becomes too long. Never silent
+end: 7 cases. A launch is over only when a buffer that it knew is idle
+dies: each die once, two at most, and work only by EXEC
+visible: the caller still gets idle, the fence and a dead channel after the guard asked first
+board: both dies asked about once and in order. 20 boards refused at the start and 14 nodes at an open, each for good
+fixtures: 25 accepted, 21 refused, at the start and later
+worker_check: 5 modes with the flag and no start
+PASSED
+noticed by fixtures  a lease of 480 ms is still good: guard_check.c:397: (at_start ? k80_drm_guard_start() == 0 : k80_drm_guard_check() == 0) == (int)fixture_good
+noticed by start     any pace above 100 is good: guard_check.c:372: k80_drm_guard_start() is 0, not 129
+noticed by start     a page without seals is taken: guard_check.c:372: k80_drm_guard_start() is 0, not 129
+noticed by start     a refused start leaves the worker without a guard: guard_check.c:264: open_die("/die/0", 0) is 1, not -126
+noticed by start     a start after a device call is taken: guard_check.c:372: k80_drm_guard_start() is 0, not 16
+noticed by sticky    a bad lease is forgotten once the page is good again: guard_check.c:263: k80_drm_guard_check() is 0, not 128
+noticed by sticky    no look at the lease before a call: guard_check.c:282: card_calls() is 26, not 16
+noticed by sticky    no look at the lease before an ioctl: guard_check.c: call 6 on file 1 gave -22 after the end
+noticed by sticky    no look at the lease before a mapping: guard_check.c:282: card_calls() is 18, not 16
+noticed by during    a result is handed out after the lease has ended: guard_check.c:446: jobs is 4, not 3
+noticed by hang      the guard asks on after a call that never came back: guard_check.c:480: card_calls() is 4, not 3
+noticed by pace      no rest: launch 2 on die 0: 0.092 ms of rest after 4.000 ms of work at 50 %
+noticed by pace      half the rest: launch 2 on die 0: 2.182 ms of rest after 4.000 ms of work at 50 %
+noticed by pace      nobody looks at the other die during a rest: guard_check.c:543: exec((uint64_t)d + 1, done[d] % 2 == 0) is -62, not 0
+noticed by change    the pace of the moment and not the lowest: launch 1 on die 0: 40.202 ms of rest after 40.000 ms of work at 20 %
+noticed by revoke    the lease is not looked at during a rest: guard_check.c:627: took >= 90 * MS && took < 600 * MS
+noticed by deadline  a rest of any length: guard_check.c:669: exec(1, 1) is -1000000, not -62
+noticed by end       the caller's buffer decides when a launch is over: guard_check.c:692: exec(1, 1) is -16, not 0
+noticed by end       a new buffer may stand in while a launch runs: guard_check.c:697: exec(1, 1) is 0, not -6
+noticed by end       a buffer counts after it was unmapped: guard_check.c:697: exec(1, 1) is 0, not -6
+noticed by end       a buffer counts after its handle was closed: guard_check.c:713: close_handle(1, 1) == 0 && new_buffer(1) == 0 && map(1, 3, 3) == 0 && exec(1, 1) == 0 && exec(1, 1) == 0
+noticed by end       a launch while the last one runs: guard_check.c:692: exec(1, 1) is -62, not 0
+noticed by dies      a die may be opened twice: guard_check.c:738: open_die("/die/0", 0) is -18, not -17
+noticed by dies      work by GEM_PUSHBUF: guard_check.c:751: call(1, DRM_IOCTL_NOUVEAU_GEM_PUSHBUF, &old, sizeof old) is 0, not -1
+noticed by board     a worker without a board: guard_check.c:779: k80_drm_guard_start() is 0, not 89
+noticed by board     an empty board counts as none: guard_check.c:779: k80_drm_guard_start() is 0, not 89
+noticed by board     a board of any length: guard_check.c:779: k80_drm_guard_start() is 0, not 89
+noticed by board     any text of the right length is a board: guard_check.c:779: k80_drm_guard_start() is 0, not 89
+noticed by board     a board with one die twice: guard_check.c:779: k80_drm_guard_start() is 0, not 89
+noticed by board     nobody asks which die was opened first: guard_check.c:788: strcmp(card_asked, "0") == 0
+noticed by board     nobody asks which die was opened second: guard_check.c:790: strcmp(card_asked, "01") == 0
+noticed by board     the dies of the board in any order: guard_check.c:826: open_die(CASES[i].second != NULL ? CASES[i].second : CASES[i].first, CASES[i].second != NULL) is 1, not -18
+noticed by board     the beginning of the right answer: guard_check.c:826: open_die(CASES[i].second != NULL ? CASES[i].second : CASES[i].first, CASES[i].second != NULL) is 1, not -18
+noticed by board     an answer that was cut off: guard_check.c:826: open_die(CASES[i].second != NULL ? CASES[i].second : CASES[i].first, CASES[i].second != NULL) is 1, not -18
+noticed by board     a node that the kernel doesn't know: guard_check.c:826: open_die(CASES[i].second != NULL ? CASES[i].second : CASES[i].first, CASES[i].second != NULL) is 1, not -2
+noticed by board     after a wrong die the right one may be opened: guard_check.c:828: card_calls() is 5, not 4
+noticed by during    no look at the lease before sysfs is asked: guard_check.c:444: card_calls() is 4, not 3
+noticed by board     an answer from after the end of the lease: guard_check.c:840: open_die("/die/1", 0) is -18, not -128
+noticed by simulated the simulated card takes a board: guard_check.c:870: k80_drm_guard_start() is 0, not 89
+noticed by simulated the simulated card takes an empty board: guard_check.c:870: k80_drm_guard_start() is 0, not 89
+40 of 40 planted mistakes noticed
+PASSED
+
+service.py, in the build folder of engine/check.sh after that had passed
+
+lease: the program with the real calls looks for a node only once it has a board, and the simulated worker takes none
+lease: the same scores at pace 100 in 8.5 s and at pace 40 in 23.3 s, 144 launches
+lease: revoked after 4.2 s, exit 1 after 4.4 s and 71 launches, no answer and no cleanup
+lease: above 100 after 4.2 s, exit 1 after 4.4 s and 69 launches, no answer and no cleanup
+lease: abandoned after 4.2 s, exit 1 after 4.8 s and 77 launches, no answer and no cleanup
+lease: exit 3 after 30.1 s for a call that never came back, no answer
+
+Two runs that no script here repeats. They show what the tests above take for granted: what sysfs answers on a real kernel, and in which
+order the program with the real calls asks. The stock kernel 7.4.0-rc7-1-mainline in QEMU with an emulated processor, and a small module that
+registers render nodes under the name nouveau on QEMU's pci-testdev. It has no memory and no engine, so nothing about a K80 follows from this.
+
+1. drm_worker.c, guard.c and linux_ops.c on two cards. A positive number is an open file, a negative one an errno
+
+     as booted: /sys/dev/char/226:128/device -> ../../../0000:01:00.0
+     as booted: /sys/dev/char/226:129/device -> ../../../0000:02:00.0
+     as booted: /sys/dev/char/226:130/device -> No such file or directory
+ok   both dies in order                             start 0, first 1, second 2
+ok   no board                                       start 89, first -89, then the right one -89
+ok   an empty board                                 start 89, first -89, then the right one -89
+ok   the board the other way round                  start 0, first -18, then the right one -18
+ok   the nodes the other way round                  start 0, first -18, then the right one -18
+ok   the second die is another card                 start 0, first 1, second -18, then the right one -18
+ok   a name that leads to the other die             start 0, first -18, then the right one -18
+     after rebinding in the other order: /sys/dev/char/226:128/device -> ../../../0000:02:00.0
+     after rebinding in the other order: /sys/dev/char/226:129/device -> ../../../0000:01:00.0
+     after rebinding in the other order: /sys/dev/char/226:130/device -> No such file or directory
+ok   the nodes changed cards                        start 0, first -18, then the right one -18
+ok   the dies are found by address, not by name     start 0, first 1, second 2
+     card gone, file still open: /sys/dev/char/226:128/device -> No such file or directory
+     card gone, file still open: /sys/dev/char/226:129/device -> ../../../0000:01:00.0
+     card gone, file still open: /sys/dev/char/226:130/device -> No such file or directory
+     the guard about that file: start 0, opened -1, errno 2
+ok   a card that went away after the open is refused with 2
+     the card is back as renderD130
+ok   its old number is not given out while the file is open
+ok   it is after the file was closed
+GUEST PASS
+
+2. fitq-run serve on three cards. O is an open, g a GETPARAM and V the VM_INIT that starts a die, each with the bus of its card. The module
+refuses VM_INIT with 19, so that is where the right nodes end. The control is the same program with the guard.c of 2d5a6fe
+
+       /sys/dev/char/226:128/device -> ../../../0000:01:00.0
+       /sys/dev/char/226:129/device -> ../../../0000:02:00.0
+       /sys/dev/char/226:130/device -> ../../../0000:03:00.0
+ok   both nodes as they should be                               exit 1, errno 19, O1g1g1g1g1O2g2g2g2g2V1
+ok   no board                                                   exit 2, fitq: a current supervisor lease is required, no card asked
+ok   an empty board                                             exit 2, fitq: a current supervisor lease is required, no card asked
+ok   one die twice on the board                                 exit 2, fitq: a current supervisor lease is required, no card asked
+ok   the nodes the other way round                              exit 1, errno 18, O2
+ok   the board the other way round                              exit 1, errno 18, O1
+ok   the first node is on a card that nobody watches            exit 1, errno 18, O3
+ok   the second node is on a card that nobody watches           exit 1, errno 18, O1g1g1g1g1O3
+ok   two names for the first die                                exit 1, errno 17, O1g1g1g1g1O1
+ok   control, the nodes the other way round                     exit 1, errno 19, O2g2g2g2g2O1g1g1g1g1V2
+ok   control, the first node is on a card that nobody watches   exit 1, errno 19, O3g3g3g3g3O2g2g2g2g2V3
+ok   the cards changed places behind the names                  exit 1, errno 18, O2
+ok   and the names for them now                                 exit 1, errno 19, O1g1g1g1g1O2g2g2g2g2V1
+GUEST PASS

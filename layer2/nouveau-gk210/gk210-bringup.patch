@@ -1,0 +1,1074 @@
+nouveau: draft support for GK210 (Tesla K80, chipset 0xf2), for a spare card
+
+DRAFT. No K80 has seen it. Do not send it upstream and do not install it on
+Frank.
+
+Base: Linux 7.4-rc7, drivers/gpu/drm/nouveau as in the release tarball.
+
+What was checked, by check.sh next to this file:
+ - it applies to that tree without fuzz, and comes off again;
+ - the changed files compile without a warning in that tree, with Clang and a
+   configuration that has nouveau switched off (its options are given by hand).
+   All of nouveau compiles that way too (check.sh --full);
+ - the changed functions of parts 2 to 4, cut out and run against stand-ins, do
+   what the parts say (reference/behaviour.c and reference/retire.c). One
+   thread, and a model of the card.
+link.sh links it into a kernel and boots that without a card. Its logs name the
+patch they are about.
+
+Nothing here shows that GK210 takes GK110B's tables, microcode or power-up
+sequence, or that its host engine reports a preemption the way part 4 reads it.
+PATCH_SPEC.md says how to find out, and when to give up.
+
+Parts 1 to 3 are independent of each other. Part 4 goes on top of them.
+nouveau_exec.c and nouveau_sched.c are in more than one part.
+
+
+----- 1 of 4: device: know GK210
+
+Without this nouveau refuses the chip ("unknown chipset"). The table is that of
+GK110B, less what compute does not need.
+
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
+@@ -1802,6 +1802,43 @@ nvf1_chipset = {
+ 	.sw       = { 0x00000001, gf100_sw_new },
+ };
+ 
++/* Tesla K80. Everything is taken from GK110B, none of it is known to be right
++ * for this chip. Left out, because compute needs none of it:
++ *  - .clk: its .init reads every clock domain and fails on one it does not
++ *    know, and nothing can change a clock while it is absent.
++ *  - .disp, .mxm: the board has no outputs.
++ *  - .mspdec, .msppp, .msvld: video.
++ */
++static const struct nvkm_device_chip
++nvf2_chipset = {
++	.name = "GK210",
++	.bar      = { 0x00000001, gf100_bar_new },
++	.bios     = { 0x00000001, nvkm_bios_new },
++	.bus      = { 0x00000001, gf100_bus_new },
++	.devinit  = { 0x00000001, gf100_devinit_new },
++	.fb       = { 0x00000001, gk110_fb_new },
++	.fuse     = { 0x00000001, gf100_fuse_new },
++	.gpio     = { 0x00000001, gk104_gpio_new },
++	.i2c      = { 0x00000001, gk110_i2c_new },
++	.iccsense = { 0x00000001, gf100_iccsense_new },
++	.imem     = { 0x00000001, nv50_instmem_new },
++	.ltc      = { 0x00000001, gk104_ltc_new },
++	.mc       = { 0x00000001, gk104_mc_new },
++	.mmu      = { 0x00000001, gk104_mmu_new },
++	.pci      = { 0x00000001, gk104_pci_new },
++	.pmu      = { 0x00000001, gk110_pmu_new },
++	.privring = { 0x00000001, gk104_privring_new },
++	.therm    = { 0x00000001, gk104_therm_new },
++	.timer    = { 0x00000001, nv41_timer_new },
++	.top      = { 0x00000001, gk104_top_new },
++	.volt     = { 0x00000001, gk104_volt_new },
++	.ce       = { 0x00000007, gk104_ce_new },
++	.dma      = { 0x00000001, gf119_dma_new },
++	.fifo     = { 0x00000001, gk110_fifo_new },
++	.gr       = { 0x00000001, gk110b_gr_new },
++	.sw       = { 0x00000001, gf100_sw_new },
++};
++
+ static const struct nvkm_device_chip
+ nv106_chipset = {
+ 	.name = "GK208B",
+@@ -3321,6 +3358,7 @@ nvkm_device_ctor(const struct nvkm_devic
+ 	case 0x0ea: device->chip = &nvea_chipset; break;
+ 	case 0x0f0: device->chip = &nvf0_chipset; break;
+ 	case 0x0f1: device->chip = &nvf1_chipset; break;
++	case 0x0f2: device->chip = &nvf2_chipset; break;
+ 	case 0x106: device->chip = &nv106_chipset; break;
+ 	case 0x108: device->chip = &nv108_chipset; break;
+ 	case 0x117: device->chip = &nv117_chipset; break;
+
+----- 2 of 4: gr: end the channel on a PGRAPH error (NvGrTrapKill)
+
+gf100_gr_intr() logs a shader trap or a refused method and lets the channel go
+on, up to a fence that says the work is done. With this it ends the channel
+first, the way gf100_runq_intr() does for host errors, so that the next EXEC
+says ENODEV. On by default for GK210, off for every other chip.
+nouveau.config=NvGrTrapKill=0 or =1 overrides both.
+
+The fence of userspace is a number in memory and may arrive while the interrupt
+of a trap before it is still waiting for a CPU. So EXEC first waits until PGRAPH
+has no interrupt pending. It looks under the lock that interrupt handlers run
+under, so a handler that has cleared the interrupt has also ended the channel.
+If PGRAPH does not come to rest within two seconds, EXEC says EBUSY. This too
+only happens with NvGrTrapKill. It does not help against a trap that PGRAPH
+raises after the fence has been written. Only a card can show whether there are
+any.
+
+
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf100.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf100.h
+@@ -83,6 +83,9 @@ struct gf100_gr {
+ 
+ 	bool firmware;
+ 
++	/* An error of a channel ends that channel, see gf100_gr_intr(). */
++	bool trap_kill;
++
+ 	/*
+ 	 * Used if the register packs are loaded from NVIDIA fw instead of
+ 	 * using hardcoded arrays. To be allocated with vzalloc().
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf100.c
+@@ -35,6 +35,7 @@
+ #include <subdev/therm.h>
+ #include <subdev/timer.h>
+ #include <engine/fifo.h>
++#include <engine/fifo/chan.h>
+ 
+ #include <nvif/class.h>
+ #include <nvif/cl9097.h>
+@@ -1620,6 +1621,7 @@ gf100_gr_intr(struct nvkm_inth *inth)
+ 	u32 code = nvkm_rd32(device, 0x400110);
+ 	u32 class;
+ 	const char *name = "unknown";
++	bool fatal = false;
+ 	int chid = -1;
+ 
+ 	chan = nvkm_chan_get_inst(&gr->base.engine, (u64)inst << 12, &flags);
+@@ -1648,6 +1650,7 @@ gf100_gr_intr(struct nvkm_inth *inth)
+ 				   "subc %d class %04x mthd %04x data %08x\n",
+ 				   chid, inst << 12, name, subc,
+ 				   class, mthd, data);
++			fatal = true;
+ 		}
+ 		nvkm_wr32(device, 0x400100, 0x00000010);
+ 		stat &= ~0x00000010;
+@@ -1659,6 +1662,7 @@ gf100_gr_intr(struct nvkm_inth *inth)
+ 			   chid, inst << 12, name, subc, class, mthd, data);
+ 		nvkm_wr32(device, 0x400100, 0x00000020);
+ 		stat &= ~0x00000020;
++		fatal = true;
+ 	}
+ 
+ 	if (stat & 0x00100000) {
+@@ -1670,6 +1674,7 @@ gf100_gr_intr(struct nvkm_inth *inth)
+ 			   name, subc, class, mthd, data);
+ 		nvkm_wr32(device, 0x400100, 0x00100000);
+ 		stat &= ~0x00100000;
++		fatal = true;
+ 	}
+ 
+ 	if (stat & 0x00200000) {
+@@ -1678,6 +1683,7 @@ gf100_gr_intr(struct nvkm_inth *inth)
+ 		gf100_gr_trap_intr(gr);
+ 		nvkm_wr32(device, 0x400100, 0x00200000);
+ 		stat &= ~0x00200000;
++		fatal = true;
+ 	}
+ 
+ 	if (stat & 0x00080000) {
+@@ -1689,13 +1695,47 @@ gf100_gr_intr(struct nvkm_inth *inth)
+ 	if (stat) {
+ 		nvkm_error(subdev, "intr %08x\n", stat);
+ 		nvkm_wr32(device, 0x400100, stat);
++		fatal = true;
+ 	}
+ 
++	/* The next write lets PGRAPH go on with the channel, past the error and
++	 * up to a fence that says the work is done. Userspace would take it for
++	 * a result. Same call, same locks as in gf100_runq_intr().
++	 */
++	if (fatal && gr->trap_kill && chan)
++		nvkm_chan_error(chan, true);
++
+ 	nvkm_wr32(device, 0x400500, 0x00010001);
+ 	nvkm_chan_put(&chan, flags);
+ 	return IRQ_HANDLED;
+ }
+ 
++/* Userspace may see the end of its work before the interrupt of a trap in it
++ * has been handled. Interrupt handlers run under this lock, so nothing pending
++ * here means that gf100_gr_intr() has also ended the channel.
++ */
++static int
++gf100_gr_settle(struct nvkm_gr *base)
++{
++	struct gf100_gr *gr = gf100_gr(base);
++	struct nvkm_device *device = gr->base.engine.subdev.device;
++	u32 stat;
++
++	if (!gr->trap_kill)
++		return 0;
++
++	nvkm_msec(device, 2000,
++		spin_lock_irq(&device->intr.lock);
++		stat = nvkm_rd32(device, 0x400100);
++		spin_unlock_irq(&device->intr.lock);
++		if (!stat)
++			return 0;
++		usleep_range(10, 20);
++	);
++
++	return -EBUSY;
++}
++
+ static void
+ gf100_gr_init_fw(struct nvkm_falcon *falcon,
+ 		 struct nvkm_blob *code, struct nvkm_blob *data)
+@@ -2518,6 +2558,7 @@ gf100_gr_ = {
+ 	.chan_new = gf100_gr_chan_new,
+ 	.object_get = gf100_gr_object_get,
+ 	.chsw_load = gf100_gr_chsw_load,
++	.settle = gf100_gr_settle,
+ 	.ctxsw.pause = gf100_gr_fecs_stop_ctxsw,
+ 	.ctxsw.resume = gf100_gr_fecs_start_ctxsw,
+ 	.ctxsw.inst = gf100_gr_ctxsw_inst,
+@@ -2637,6 +2678,8 @@ gf100_gr_new_(const struct gf100_gr_fwif
+ 		return PTR_ERR(fwif);
+ 
+ 	gr->func = fwif->func;
++	gr->trap_kill = nvkm_boolopt(device->cfgopt, "NvGrTrapKill",
++				     device->chipset == 0x0f2);
+ 
+ 	ret = nvkm_falcon_ctor(&gf100_gr_flcn, &gr->base.engine.subdev,
+ 			       "fecs", 0x409000, &gr->fecs.falcon);
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/gr/priv.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/gr/priv.h
+@@ -29,6 +29,8 @@ struct nvkm_gr_func {
+ 	 */
+ 	u64 (*units)(struct nvkm_gr *);
+ 	bool (*chsw_load)(struct nvkm_gr *);
++	/* Waits until every interrupt raised so far has been handled. */
++	int (*settle)(struct nvkm_gr *);
+ 	struct {
+ 		int (*pause)(struct nvkm_gr *);
+ 		int (*resume)(struct nvkm_gr *);
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/gr/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/gr/base.c
+@@ -78,6 +78,14 @@ nvkm_gr_units(struct nvkm_gr *gr)
+ }
+ 
+ int
++nvkm_gr_settle(struct nvkm_gr *gr)
++{
++	if (gr && gr->func->settle)
++		return gr->func->settle(gr);
++	return 0;
++}
++
++int
+ nvkm_gr_tlb_flush(struct nvkm_gr *gr)
+ {
+ 	if (gr->func->tlb_flush)
+--- a/drivers/gpu/drm/nouveau/include/nvkm/engine/gr.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/engine/gr.h
+@@ -28,6 +28,7 @@ struct nvkm_gr {
+ };
+ 
+ u64 nvkm_gr_units(struct nvkm_gr *);
++int nvkm_gr_settle(struct nvkm_gr *);
+ int nvkm_gr_tlb_flush(struct nvkm_gr *);
+ int nvkm_gr_ctxsw_pause(struct nvkm_device *);
+ int nvkm_gr_ctxsw_resume(struct nvkm_device *);
+--- a/drivers/gpu/drm/nouveau/nouveau_exec.c
++++ b/drivers/gpu/drm/nouveau/nouveau_exec.c
+@@ -376,6 +376,11 @@ nouveau_exec_ioctl_exec(struct drm_devic
+ 	if (!chan)
+ 		return nouveau_abi16_put(abi16, -ENOENT);
+ 
++	/* The answer below is what userspace goes by after its work has ended. */
++	ret = nvkm_gr_settle(nvxx_gr(cli->drm));
++	if (ret)
++		return nouveau_abi16_put(abi16, ret);
++
+ 	if (unlikely(atomic_read(&chan->killed)))
+ 		return nouveau_abi16_put(abi16, -ENODEV);
+ 
+
+----- 3 of 4: uvmm: report a mapping that failed
+
+op_map() drops the error of the page table update, and a synchronous VM_BIND
+answers 0 for a mapping that does not exist. With this the job goes on with its
+other operations, keeps the first error, puts it on its fence (what the
+scheduler does with it already) and a synchronous VM_BIND returns it.
+
+The job is not taken apart by the caller in that case. It ran, the scheduler
+owns it, and the VA space keeps the range until it is unmapped.
+
+--- a/drivers/gpu/drm/nouveau/nouveau_sched.h
++++ b/drivers/gpu/drm/nouveau/nouveau_sched.h
+@@ -92,7 +92,7 @@ int nouveau_job_ucopy_syncs(struct nouve
+ int nouveau_job_init(struct nouveau_job *job,
+ 		     struct nouveau_job_args *args);
+ void nouveau_job_fini(struct nouveau_job *job);
+-int nouveau_job_submit(struct nouveau_job *job);
++int nouveau_job_submit(struct nouveau_job *job, int *result);
+ void nouveau_job_done(struct nouveau_job *job);
+ void nouveau_job_free(struct nouveau_job *job);
+ 
+--- a/drivers/gpu/drm/nouveau/nouveau_sched.c
++++ b/drivers/gpu/drm/nouveau/nouveau_sched.c
+@@ -269,8 +269,12 @@ nouveau_job_fence_attach(struct nouveau_
+ 	}
+ }
+ 
++/* An error returned means that the job was not queued and is still the caller's.
++ * What a synchronous job came to goes to @result, if that is not NULL: the job
++ * belongs to the scheduler by then and may be gone already.
++ */
+ int
+-nouveau_job_submit(struct nouveau_job *job)
++nouveau_job_submit(struct nouveau_job *job, int *result)
+ {
+ 	struct nouveau_sched *sched = job->sched;
+ 	struct dma_fence *done_fence = NULL;
+@@ -280,6 +284,9 @@ nouveau_job_submit(struct nouveau_job *j
+ 	};
+ 	int ret;
+ 
++	if (result)
++		*result = 0;
++
+ 	ret = nouveau_job_add_deps(job);
+ 	if (ret)
+ 		goto err;
+@@ -333,6 +340,8 @@ nouveau_job_submit(struct nouveau_job *j
+ 		 * until it has run.
+ 		 */
+ 		dma_fence_wait(done_fence, false);
++		if (result)
++			*result = min(dma_fence_get_status(done_fence), 0);
+ 		dma_fence_put(done_fence);
+ 	}
+ 
+--- a/drivers/gpu/drm/nouveau/nouveau_exec.c
++++ b/drivers/gpu/drm/nouveau/nouveau_exec.c
+@@ -276,7 +276,7 @@ nouveau_exec(struct nouveau_exec_job_arg
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = nouveau_job_submit(&job->base);
++	ret = nouveau_job_submit(&job->base, NULL);
+ 	if (ret)
+ 		goto err_job_fini;
+ 
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+@@ -841,82 +841,91 @@ op_gem_obj(struct drm_gpuva_op *op)
+ 	}
+ }
+ 
+-static void
++static int
+ op_map(struct nouveau_uvma *uvma)
+ {
+ 	struct nouveau_bo *nvbo = nouveau_gem_object(uvma->va.gem.obj);
+ 
+ 	if (drm_gpuva_invalidated(&uvma->va))
+-		return;
++		return 0;
+ 
+-	nouveau_uvma_map(uvma, nouveau_mem(nvbo->bo.resource));
++	return nouveau_uvma_map(uvma, nouveau_mem(nvbo->bo.resource));
+ }
+ 
+-static void
++static int
+ op_unmap(struct drm_gpuva_op_unmap *u)
+ {
+ 	struct drm_gpuva *va = u->va;
+ 	struct nouveau_uvma *uvma = uvma_from_va(va);
+ 
+ 	/* nouveau_uvma_unmap() does not unmap if backing BO is evicted. */
+ 	if (!u->keep)
+-		nouveau_uvma_unmap(uvma);
++		return nouveau_uvma_unmap(uvma);
++
++	return 0;
+ }
+ 
+-static void
++static int
+ op_unmap_range(struct drm_gpuva_op_unmap *u,
+ 	       u64 addr, u64 range)
+ {
+ 	struct nouveau_uvma *uvma = uvma_from_va(u->va);
+ 	u8 page_shift = uvma->page_shift;
+ 	bool sparse = !!uvma->region;
+ 
+ 	if (!drm_gpuva_invalidated(u->va))
+-		nouveau_uvmm_vmm_unmap(to_uvmm(uvma), addr, range, page_shift, sparse);
++		return nouveau_uvmm_vmm_unmap(to_uvmm(uvma), addr, range, page_shift, sparse);
++
++	return 0;
+ }
+ 
+-static void
++static int
+ op_remap(struct drm_gpuva_op_remap *r,
+ 	 struct nouveau_uvma_prealloc *new)
+ {
+ 	struct drm_gpuva_op_unmap *u = r->unmap;
+ 	struct nouveau_uvma *uvma = uvma_from_va(u->va);
+ 	u64 addr = uvma->va.va.addr;
+ 	u64 end = uvma->va.va.addr + uvma->va.va.range;
+ 
+ 	if (r->prev)
+ 		addr = r->prev->va.addr + r->prev->va.range;
+ 
+ 	if (r->next)
+ 		end = r->next->va.addr;
+ 
+-	op_unmap_range(u, addr, end - addr);
++	return op_unmap_range(u, addr, end - addr);
+ }
+ 
+ static int
+ nouveau_uvmm_sm(struct nouveau_uvmm *uvmm,
+ 		struct nouveau_uvma_prealloc *new,
+ 		struct drm_gpuva_ops *ops)
+ {
+ 	struct drm_gpuva_op *op;
++	int ret = 0;
+ 
+ 	drm_gpuva_for_each_op(op, ops) {
++		int err = 0;
++
+ 		switch (op->op) {
+ 		case DRM_GPUVA_OP_MAP:
+-			op_map(new->map);
++			err = op_map(new->map);
+ 			break;
+ 		case DRM_GPUVA_OP_REMAP:
+-			op_remap(&op->remap, new);
++			err = op_remap(&op->remap, new);
+ 			break;
+ 		case DRM_GPUVA_OP_UNMAP:
+-			op_unmap(&op->unmap);
++			err = op_unmap(&op->unmap);
+ 			break;
+ 		default:
+ 			break;
+ 		}
++
++		ret = ret ?: err;
+ 	}
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int
+@@ -1529,27 +1538,30 @@ nouveau_uvmm_bind_job_run(struct nouveau
+ 	struct bind_job_op *op;
+ 	int ret = 0;
+ 
++	/* Go on after an error. The VA space already says that all operations
++	 * happened, and cleanup drops the memory behind every unmap, whether or
++	 * not its PTEs are gone.
++	 */
+ 	list_for_each_op(op, &bind_job->ops) {
++		int err = 0;
++
+ 		switch (op->op) {
+ 		case OP_MAP_SPARSE:
+ 			/* noop */
+ 			break;
+ 		case OP_MAP:
+-			ret = nouveau_uvmm_sm_map(uvmm, &op->new, op->ops);
+-			if (ret)
+-				goto out;
++			err = nouveau_uvmm_sm_map(uvmm, &op->new, op->ops);
+ 			break;
+ 		case OP_UNMAP_SPARSE:
+ 			fallthrough;
+ 		case OP_UNMAP:
+-			ret = nouveau_uvmm_sm_unmap(uvmm, &op->new, op->ops);
+-			if (ret)
+-				goto out;
++			err = nouveau_uvmm_sm_unmap(uvmm, &op->new, op->ops);
+ 			break;
+ 		}
++
++		ret = ret ?: err;
+ 	}
+ 
+-out:
+ 	if (ret)
+ 		NV_PRINTK(err, job->cli, "bind job failed: %d\n", ret);
+ 	return ERR_PTR(ret);
+@@ -1728,17 +1740,21 @@ static int
+ nouveau_uvmm_vm_bind(struct nouveau_uvmm_bind_job_args *args)
+ {
+ 	struct nouveau_uvmm_bind_job *job;
++	int result = 0;
+ 	int ret;
+ 
+ 	ret = nouveau_uvmm_bind_job_init(&job, args);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = nouveau_job_submit(&job->base);
++	ret = nouveau_job_submit(&job->base, &result);
+ 	if (ret)
+ 		goto err_job_fini;
+ 
+-	return 0;
++	/* The job ran and is no longer ours. After an error the range stays
++	 * taken until it is unmapped, but may lead nowhere.
++	 */
++	return result;
+ 
+ err_job_fini:
+ 	nouveau_job_fini(&job->base);
+
+----- 4 of 4: fences of a killed channel signal when the card has let go of it
+
+nvkm_chan_error() stops a channel and asks for a preemption, but does not wait
+for it. It runs in an interrupt. nouveau then signaled all fences of the channel
+on the spot, while other threads of the same launch were still writing. A fence
+is what TTM and GEM_CPU_PREP go by, so memory could be moved, freed and given to
+somebody else under a running shader. The same happened on a job timeout, where
+the scheduler finishes all jobs by itself and nobody even stopped the channel,
+and on closing a channel whose preemption had failed.
+
+With this, killing a channel only marks it. EXEC says ENODEV from then on, as
+before, and nothing more is sent. A work item then has nvkm take the channel off
+the card (NVIF_CHAN_V0_QUIESCE):
+
+ - it stops the channel and carries out a recovery that is due, which after a
+   page fault resets the engine;
+ - it preempts the channel and waits for that to complete;
+ - it checks that every engine has let go of the channel and its group. There is
+   one preempt register for all, and interrupt handlers write it too. From GK104
+   to GP10x that takes one look at the engine's status. All ones or 0xbad..... is
+   no status, a switch under way is waited for, and an engine that is busy,
+   faulted or has a context may not name the channel.
+
+Only if all of that holds do the fences signal, with ENODEV and in order. If not,
+they stay open, the memory stays where it is, the log says so, and it is tried
+again a second later, for as long as it takes.
+
+Four things follow from that:
+
+ - The number that the card writes does not count once the channel was killed. It
+   is read before the mark is, and gf100_gr_intr() sets the mark before PGRAPH
+   may go on.
+ - A timeout of an EXEC job kills the channel and leaves the jobs in place. The
+   scheduler asks again after ten seconds.
+ - A job that cannot be sent kills the channel, and its fence waits with the
+   others. A buffer keeps only the last fence of a channel. If that one failed at
+   once, the buffer would look idle under an earlier job.
+ - Closing a channel waits for the same proof before it takes anything away. If
+   the card never lets go, close, exit and rmmod never return. That is meant:
+   the way out is the power switch.
+
+This is for every chip whose channels nvkm can preempt, with or without
+NvGrTrapKill. For the others it is as before: they are taken at their word.
+
+What it trusts and cannot prove: that GK210's preempt and engine status registers
+mean what they mean on GK110, and that a completed preemption leaves no write of
+the channel under way. nvkm relies on the second when it removes a channel.
+
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/runl.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/runl.h
+@@ -14,6 +14,11 @@ struct nvkm_engn {
+ 		int (*nonstall)(struct nvkm_engn *);
+ 		bool (*chsw)(struct nvkm_engn *);
+ 		int (*cxid)(struct nvkm_engn *, bool *cgid);
++		/* Whether the engine has nothing of the channel: 0, or -EBUSY if it
++		 * has, -EAGAIN during a switch, -EIO if the status is no status.
++		 * Optional. Without it .chsw and .cxid are asked.
++		 */
++		int (*left)(struct nvkm_engn *, struct nvkm_chan *);
+ 		void (*mmu_fault_trigger)(struct nvkm_engn *);
+ 		bool (*mmu_fault_triggered)(struct nvkm_engn *);
+ 		int (*ctor)(struct nvkm_engn *, struct nvkm_vctx *);
+@@ -109,6 +114,7 @@ void nvkm_runl_allow(struct nvkm_runl *)
+ void nvkm_runl_update_locked(struct nvkm_runl *, bool wait);
+ bool nvkm_runl_update_pending(struct nvkm_runl *);
+ int nvkm_runl_preempt_wait(struct nvkm_runl *);
++int nvkm_runl_evict_chan(struct nvkm_runl *, struct nvkm_chan *);
+ 
+ void nvkm_runl_rc_engn(struct nvkm_runl *, struct nvkm_engn *);
+ void nvkm_runl_rc_cgrp(struct nvkm_cgrp *);
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/runl.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/runl.c
+@@ -257,6 +257,61 @@ nvkm_runl_preempt_wait(struct nvkm_runl
+ 	) < 0 ? -ETIMEDOUT : 0;
+ }
+ 
++static int
++nvkm_engn_left(struct nvkm_engn *engn, struct nvkm_chan *chan)
++{
++	bool cgid;
++	int id;
++
++	if (engn->func->left)
++		return engn->func->left(engn, chan);
++
++	if (engn->func->chsw && engn->func->chsw(engn))
++		return -EAGAIN;
++
++	id = engn->func->cxid(engn, &cgid);
++	return id >= 0 && id == (cgid ? chan->cgrp->id : chan->id) ? -EBUSY : 0;
++}
++
++/* Take a channel that has been stopped off the card, and see that it is off:
++ * no recovery outstanding, the preempt completed, and every engine has let go
++ * of the channel and its group. The caller holds runl->mutex.
++ */
++int
++nvkm_runl_evict_chan(struct nvkm_runl *runl, struct nvkm_chan *chan)
++{
++	struct nvkm_fifo *fifo = runl->fifo;
++	struct nvkm_engn *engn;
++	int ret;
++
++	/* After a page fault this resets the engine. */
++	nvkm_runl_rc(runl);
++
++	ret = nvkm_chan_preempt_locked(chan, true);
++	if (ret)
++		return ret;
++
++	if (atomic_read(&chan->cgrp->rc) == NVKM_CGRP_RC_PENDING)
++		return -EBUSY;
++
++	/* There is one preempt register, and interrupt handlers write it without
++	 * the mutex. So what completed may have been the preempt of another.
++	 */
++	nvkm_runl_foreach_engn_cond(engn, runl, engn->func->cxid) {
++		/* Others may be switching there, which is over soon. */
++		nvkm_msec(fifo->engine.subdev.device, fifo->timeout.chan_msec,
++			ret = nvkm_engn_left(engn, chan);
++			if (ret != -EAGAIN)
++				break;
++			usleep_range(1, 2);
++		);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
+ bool
+ nvkm_runl_update_pending(struct nvkm_runl *runl)
+ {
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/priv.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/priv.h
+@@ -151,6 +151,7 @@ bool gk104_runq_idle(struct nvkm_runq *)
+ extern const struct nvkm_engn_func gk104_engn;
+ bool gk104_engn_chsw(struct nvkm_engn *);
+ int gk104_engn_cxid(struct nvkm_engn *, bool *cgid);
++int gk104_engn_left(struct nvkm_engn *, struct nvkm_chan *);
+ int gk104_ectx_ctor(struct nvkm_engn *, struct nvkm_vctx *);
+ extern const struct nvkm_engn_func gk104_engn_ce;
+ extern const struct nvkm_chan_func_userd gk104_chan_userd;
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/gk104.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/gk104.c
+@@ -280,10 +280,37 @@ gk104_engn_chsw(struct nvkm_engn *engn)
+ 	return false;
+ }
+ 
++/* Stricter than gk104_engn_cxid(), and from a single look: memory is given away
++ * on the strength of this.
++ */
++int
++gk104_engn_left(struct nvkm_engn *engn, struct nvkm_chan *chan)
++{
++	u32 stat = nvkm_rd32(engn->runl->fifo->engine.subdev.device, 0x002640 + (engn->id * 0x08));
++
++	/* The card is gone, or does not let anybody read this. */
++	if (stat == 0xffffffff || (stat & 0xfff00000) == 0xbad00000)
++		return -EIO;
++
++	/* It names two channels now, and the engine may hold either. */
++	if (stat & 0x00008000)
++		return -EAGAIN;
++
++	/* Not busy, not faulted, no context: the number is a leftover. */
++	if (!(stat & 0xc0006000))
++		return 0;
++
++	if ((stat & 0x00000fff) == (stat & 0x00001000 ? chan->cgrp->id : chan->id))
++		return -EBUSY;
++
++	return 0;
++}
++
+ const struct nvkm_engn_func
+ gk104_engn = {
+ 	.chsw = gk104_engn_chsw,
+ 	.cxid = gk104_engn_cxid,
++	.left = gk104_engn_left,
+ 	.mmu_fault_trigger = gf100_engn_mmu_fault_trigger,
+ 	.mmu_fault_triggered = gf100_engn_mmu_fault_triggered,
+ 	.ctor = gk104_ectx_ctor,
+@@ -294,6 +321,7 @@ const struct nvkm_engn_func
+ gk104_engn_ce = {
+ 	.chsw = gk104_engn_chsw,
+ 	.cxid = gk104_engn_cxid,
++	.left = gk104_engn_left,
+ 	.mmu_fault_trigger = gf100_engn_mmu_fault_trigger,
+ 	.mmu_fault_triggered = gf100_engn_mmu_fault_triggered,
+ };
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/chan.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/chan.h
+@@ -61,6 +61,7 @@ void nvkm_chan_del(struct nvkm_chan **);
+ void nvkm_chan_allow(struct nvkm_chan *);
+ void nvkm_chan_block(struct nvkm_chan *);
+ void nvkm_chan_error(struct nvkm_chan *, bool preempt);
++int nvkm_chan_quiesce(struct nvkm_chan *);
+ void nvkm_chan_insert(struct nvkm_chan *);
+ void nvkm_chan_remove(struct nvkm_chan *, bool preempt);
+ void nvkm_chan_remove_locked(struct nvkm_chan *);
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/chan.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/chan.c
+@@ -239,6 +239,33 @@ nvkm_chan_error(struct nvkm_chan *chan,
+ 	spin_unlock_irqrestore(&chan->lock, flags);
+ }
+ 
++/* End the channel for good, and see whether the card has let go of it. Only
++ * after a zero may its memory be given away. After an error, ask again.
++ */
++int
++nvkm_chan_quiesce(struct nvkm_chan *chan)
++{
++	struct nvkm_runl *runl = chan->cgrp->runl;
++	int ret;
++
++	/* As in nvkm_chan_preempt(): on these chips nobody here can tell. */
++	if (!chan->func->preempt)
++		return 0;
++
++	/* As in nvkm_chan_error(), whose block is never undone either. But this
++	 * is no error to report: healthy channels are closed this way, too.
++	 */
++	spin_lock_irq(&chan->lock);
++	if (atomic_inc_return(&chan->errored) == 1)
++		nvkm_chan_block_locked(chan);
++	spin_unlock_irq(&chan->lock);
++
++	mutex_lock(&runl->mutex);
++	ret = nvkm_runl_evict_chan(runl, chan);
++	mutex_unlock(&runl->mutex);
++	return ret;
++}
++
+ void
+ nvkm_chan_block(struct nvkm_chan *chan)
+ {
+--- a/drivers/gpu/drm/nouveau/include/nvif/if0020.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/if0020.h
+@@ -34,6 +34,11 @@ union nvif_chan_args {
+ 	} v0;
+ };
+ 
++/* Without arguments. Ends the channel for good. Zero once the card has let go
++ * of it, an error while it may still be running there.
++ */
++#define NVIF_CHAN_V0_QUIESCE 0x00
++
+ union nvif_chan_event_args {
+ 	struct nvif_chan_event_v0 {
+ 		__u8 version;
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/fifo/uchan.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/fifo/uchan.c
+@@ -253,6 +253,15 @@ nvkm_uchan_sclass(struct nvkm_object *ob
+ }
+ 
+ static int
++nvkm_uchan_mthd(struct nvkm_object *object, u32 mthd, void *argv, u32 argc)
++{
++	if (mthd != NVIF_CHAN_V0_QUIESCE || argc)
++		return -ENOSYS;
++
++	return nvkm_chan_quiesce(nvkm_uchan(object)->chan);
++}
++
++static int
+ nvkm_uchan_map(struct nvkm_object *object, void *argv, u32 argc,
+ 	       enum nvkm_object_map *type, u64 *addr, u64 *size)
+ {
+@@ -313,6 +322,7 @@ nvkm_uchan = {
+ 	.dtor = nvkm_uchan_dtor,
+ 	.init = nvkm_uchan_init,
+ 	.fini = nvkm_uchan_fini,
++	.mthd = nvkm_uchan_mthd,
+ 	.map = nvkm_uchan_map,
+ 	.sclass = nvkm_uchan_sclass,
+ 	.uevent = nvkm_uchan_uevent,
+--- a/drivers/gpu/drm/nouveau/nouveau_chan.h
++++ b/drivers/gpu/drm/nouveau/nouveau_chan.h
+@@ -51,6 +51,7 @@ struct nouveau_channel {
+ 
+ 	struct nvif_event kill;
+ 	atomic_t killed;
++	struct delayed_work retire;
+ };
+ 
+ int nouveau_channels_init(struct nouveau_drm *);
+--- a/drivers/gpu/drm/nouveau/nouveau_chan.c
++++ b/drivers/gpu/drm/nouveau/nouveau_chan.c
+@@ -40,12 +40,43 @@ MODULE_PARM_DESC(vram_pushbuf, "Create D
+ int nouveau_vram_pushbuf;
+ module_param_named(vram_pushbuf, nouveau_vram_pushbuf, int, 0400);
+ 
+-void
+-nouveau_channel_kill(struct nouveau_channel *chan)
++/* End the channel on the card as well, and signal its fences once that is
++ * certain. Until then they stay open, and with that nobody moves or frees the
++ * memory of their jobs. This sleeps, for ten seconds if the card is stuck.
++ */
++static int
++nouveau_channel_retire(struct nouveau_channel *chan)
+ {
+-	atomic_set(&chan->killed, 1);
++	int ret = nvif_object_mthd(&chan->user, NVIF_CHAN_V0_QUIESCE, NULL, 0);
++
++	if (ret) {
++		NV_PRINTK(err, chan->cli, "channel %d may still be running (%d), "
++			  "its memory stays busy\n", chan->chid, ret);
++		return ret;
++	}
++
+ 	if (chan->fence)
+ 		nouveau_fence_context_kill(chan->fence, -ENODEV);
++	return 0;
++}
++
++static void
++nouveau_channel_retire_work(struct work_struct *work)
++{
++	struct nouveau_channel *chan = container_of(work, typeof(*chan), retire.work);
++
++	if (nouveau_channel_retire(chan))
++		queue_delayed_work(system_dfl_long_wq, &chan->retire, HZ);
++}
++
++/* Nothing is sent to the channel from here on, and EXEC says ENODEV. Called from
++ * interrupts, where nobody can wait for the card. So the fences come later.
++ */
++void
++nouveau_channel_kill(struct nouveau_channel *chan)
++{
++	if (!atomic_xchg(&chan->killed, 1))
++		queue_delayed_work(system_dfl_long_wq, &chan->retire, 0);
+ }
+ 
+ static int
+@@ -97,6 +128,15 @@ nouveau_channel_del(struct nouveau_chann
+ 		 * a window for a use-after-free.
+ 		 */
+ 		nvif_event_dtor(&chan->kill);
++		disable_delayed_work_sync(&chan->retire);
++
++		/*
++		 * What follows signals the last fences and takes memory away.
++		 * If the card does not let go of the channel, neither does this.
++		 */
++		while (nvif_object_constructed(&chan->user) &&
++		       nouveau_channel_retire(chan))
++			msleep(1000);
+ 
+ 		if (chan->fence)
+ 			nouveau_fence(chan->cli->drm)->context_del(chan);
+@@ -163,6 +203,7 @@ nouveau_channel_prep(struct nouveau_cli
+ 	chan->cli = cli;
+ 	chan->vmm = nouveau_cli_vmm(cli);
+ 	atomic_set(&chan->killed, 0);
++	INIT_DELAYED_WORK(&chan->retire, nouveau_channel_retire_work);
+ 
+ 	/* allocate memory for dma push buffer */
+ 	target = NOUVEAU_GEM_DOMAIN_GART | NOUVEAU_GEM_DOMAIN_COHERENT;
+--- a/drivers/gpu/drm/nouveau/nouveau_fence.h
++++ b/drivers/gpu/drm/nouveau/nouveau_fence.h
+@@ -28,6 +28,7 @@ int  nouveau_fence_new(struct nouveau_fe
+ void nouveau_fence_unref(struct nouveau_fence **);
+ 
+ int  nouveau_fence_emit(struct nouveau_fence *);
++int  nouveau_fence_emit_job(struct nouveau_fence *, bool sent);
+ bool nouveau_fence_done(struct nouveau_fence *);
+ int  nouveau_fence_wait(struct nouveau_fence *, bool lazy, bool intr);
+ int  nouveau_fence_sync(struct nouveau_bo *, struct nouveau_channel *, bool exclusive, bool intr);
+--- a/drivers/gpu/drm/nouveau/nouveau_fence.c
++++ b/drivers/gpu/drm/nouveau/nouveau_fence.c
+@@ -120,6 +120,18 @@ nouveau_fence_context_free(struct nouvea
+ 	kref_put(&fctx->fence_ref, nouveau_fence_context_put);
+ }
+ 
++/* Once a channel was killed, the number that the card writes says nothing: work
++ * that trapped is over, but not done. To be asked after reading that number.
++ * The card goes on after a trap only when the channel is marked as killed, see
++ * gf100_gr_intr(), so whoever read a number from after that finds the mark.
++ */
++static bool
++nouveau_fence_killed(struct nouveau_channel *chan)
++{
++	rmb();
++	return atomic_read(&chan->killed);
++}
++
+ static void
+ nouveau_fence_update(struct nouveau_channel *chan, struct nouveau_fence_chan *fctx)
+ {
+@@ -127,6 +139,9 @@ nouveau_fence_update(struct nouveau_chan
+ 	bool drop = false;
+ 	u32 seq = fctx->read(chan);
+ 
++	if (nouveau_fence_killed(chan))
++		return;
++
+ 	list_for_each_entry_safe(fence, tmp, &fctx->pending, head) {
+ 		if ((int)(seq - fence->base.seqno) < 0)
+ 			break;
+@@ -204,8 +219,8 @@ nouveau_fence_context_new(struct nouveau
+ 	WARN_ON(ret);
+ }
+ 
+-int
+-nouveau_fence_emit(struct nouveau_fence *fence)
++static int
++nouveau_fence_emit_(struct nouveau_fence *fence, bool job, bool sent)
+ {
+ 	struct nouveau_channel *chan = unrcu_pointer(fence->channel);
+ 	struct nouveau_fence_chan *fctx = chan->fence;
+@@ -222,12 +237,17 @@ nouveau_fence_emit(struct nouveau_fence
+ 			       &fctx->lock, fctx->context, ++fctx->sequence);
+ 	kref_get(&fctx->fence_ref);
+ 
+-	ret = fctx->emit(fence);
++	ret = sent ? fctx->emit(fence) : -ENODEV;
++	if (ret && job) {
++		nouveau_channel_kill(chan);
++		ret = 0;
++	}
++
+ 	if (!ret) {
+ 		dma_fence_get(&fence->base);
+ 		spin_lock_irq(&fctx->lock);
+ 
+-		if (unlikely(fctx->killed)) {
++		if (unlikely(fctx->killed || (!job && atomic_read(&chan->killed)))) {
+ 			spin_unlock_irq(&fctx->lock);
+ 			dma_fence_put(&fence->base);
+ 			return -ENODEV;
+@@ -241,6 +261,24 @@ nouveau_fence_emit(struct nouveau_fence
+ 	return ret;
+ }
+ 
++int
++nouveau_fence_emit(struct nouveau_fence *fence)
++{
++	return nouveau_fence_emit_(fence, false, true);
++}
++
++/* The fence of an EXEC job, whether or not the job was @sent. A buffer remembers
++ * only the last job that uses it. If that one failed at once, the buffer would
++ * count as idle under an earlier job that still runs. So a job that cannot be
++ * sent kills the channel, and its fence waits in line with the others. An error
++ * from here means that all of them have signaled.
++ */
++int
++nouveau_fence_emit_job(struct nouveau_fence *fence, bool sent)
++{
++	return nouveau_fence_emit_(fence, true, sent);
++}
++
+ bool
+ nouveau_fence_done(struct nouveau_fence *fence)
+ {
+@@ -374,7 +412,9 @@ nouveau_fence_sync(struct nouveau_bo *nv
+ 
+ 				rcu_read_lock();
+ 				prev = rcu_dereference(f->channel);
+-				local = prev && prev->cli->drm == chan->cli->drm;
++				/* A killed channel never writes the number. */
++				local = prev && prev->cli->drm == chan->cli->drm &&
++					!atomic_read(&prev->killed);
+ 				if (local && (prev == chan ||
+ 					      fctx->sync(f, prev, chan) == 0))
+ 					must_wait = false;
+@@ -465,7 +505,8 @@ static bool nouveau_fence_is_signaled(st
+ 	rcu_read_lock();
+ 	chan = rcu_dereference(fence->channel);
+ 	if (chan)
+-		ret = (int)(fctx->read(chan) - fence->base.seqno) >= 0;
++		ret = (int)(fctx->read(chan) - fence->base.seqno) >= 0 &&
++		      !nouveau_fence_killed(chan);
+ 	rcu_read_unlock();
+ 
+ 	return ret;
+--- a/drivers/gpu/drm/nouveau/nouveau_exec.c
++++ b/drivers/gpu/drm/nouveau/nouveau_exec.c
+@@ -133,10 +133,11 @@ nouveau_exec_job_run(struct nouveau_job
+ 	struct nouveau_fence *fence = exec_job->fence;
+ 	int i, ret;
+ 
+-	ret = nvif_chan_gpfifo_wait(&chan->chan, exec_job->push.count + 1, 16);
++	ret = atomic_read(&chan->killed) ? -ENODEV :
++	      nvif_chan_gpfifo_wait(&chan->chan, exec_job->push.count + 1, 16);
+ 	if (ret) {
+ 		NV_PRINTK(err, job->cli, "nv50cal_space: %d\n", ret);
+-		return ERR_PTR(ret);
++		goto emit;
+ 	}
+ 
+ 	for (i = 0; i < exec_job->push.count; i++) {
+@@ -148,15 +149,15 @@ nouveau_exec_job_run(struct nouveau_job
+ 
+ 	nvif_chan_gpfifo_post(&chan->chan);
+ 
+-	ret = nouveau_fence_emit(fence);
++emit:
++	ret = nouveau_fence_emit_job(fence, !ret);
+ 	if (ret) {
+ 		nouveau_fence_unref(&exec_job->fence);
+ 		NV_PRINTK(err, job->cli, "error fencing pushbuf: %d\n", ret);
+-		WIND_RING(chan);
+ 		return ERR_PTR(ret);
+ 	}
+ 
+-	/* The fence was emitted successfully, set the job's fence pointer to
++	/* The fence is on its way or in line, set the job's fence pointer to
+ 	 * NULL in order to avoid freeing it up when the job is cleaned up.
+ 	 */
+ 	exec_job->fence = NULL;
+@@ -189,7 +190,8 @@ nouveau_exec_job_timeout(struct nouveau_
+ 	NV_PRINTK(warn, job->cli, "job timeout, channel %d killed!\n",
+ 		  chan->chid);
+ 
+-	return DRM_GPU_SCHED_STAT_RESET;
++	/* It may well hang. But the job is over only when its fence says so. */
++	return DRM_GPU_SCHED_STAT_NO_HANG;
+ }
+ 
+ static const struct nouveau_job_ops nouveau_exec_job_ops = {
+--- a/drivers/gpu/drm/nouveau/nouveau_sched.c
++++ b/drivers/gpu/drm/nouveau/nouveau_sched.c
+@@ -382,18 +382,19 @@ nouveau_sched_timedout_job(struct drm_sc
+ {
+ 	struct drm_gpu_scheduler *sched = sched_job->sched;
+ 	struct nouveau_job *job = to_nouveau_job(sched_job);
+-	enum drm_gpu_sched_stat stat = DRM_GPU_SCHED_STAT_RESET;
+-
+-	drm_sched_stop(sched, sched_job);
+ 
++	/* Not between drm_sched_stop() and drm_sched_start(). They forget the
++	 * fences of the card and finish every job on the spot, and buffers go
++	 * by that.
++	 */
+ 	if (job->ops->timeout)
+-		stat = job->ops->timeout(job);
+-	else
+-		NV_PRINTK(warn, job->cli, "Generic job timeout.\n");
++		return job->ops->timeout(job);
+ 
++	drm_sched_stop(sched, sched_job);
++	NV_PRINTK(warn, job->cli, "Generic job timeout.\n");
+ 	drm_sched_start(sched, 0);
+ 
+-	return stat;
++	return DRM_GPU_SCHED_STAT_RESET;
+ }
+ 
+ static void

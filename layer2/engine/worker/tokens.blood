@@ -1,0 +1,154 @@
+namespace drm_ffi
+
+// The board retains weights, compiled programs and launch space across
+// stages. Token state lives in decode.Session. These one-shot commands
+// hold the result until both closes. See serve.blood for persistent use.
+priv fn native_error() -> u8 needs { DrmWorker } { if DrmWorker.quarantined() != 0 { 3 } else { 1 } }
+
+priv fn refused(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("fitq: $what")
+    2
+}
+
+priv fn start_model(w: decode.Weights, c: decode.Config, options: ModelOptions)
+    -> std.sync.Mutex<Native> needs { queue.Kernel } fails { Stop } {
+    let order: fitq37.Order = if options.exact { .Compat } else { .Card }
+    let n = if options.video_weights || options.video_kv {
+        let kv = if options.video_kv { kept_bytes(c, c.context) } else { 0u64 }
+        Native.open(w, true, Video { weights: options.video_weights, kv, copies: options.copy_engine }, order)?
+    } else {
+        Native.new(w, true, order)?
+    }
+    if options.fuse_pairs { n.fuse_pairs(w)? }
+    if options.video_kv { keep_rows(mut n, c, c.context, .Visible)? }
+    std.sync.Mutex.new(move n)
+}
+
+priv fn publish(move state: std.sync.Mutex<Native>, result: Option<std.bytes.Bytes>) -> u8
+    needs { queue.Kernel, DrmWorker, std.sys.Stdio } {
+    let n = std.sync.Mutex.into_inner(move state)
+    if result.is_none() { n.board.poison() }
+    if n.why is .Some(problem) { std.sys.Stdio.eprintln("fitq: stopped $problem") }
+    let ended = try n.board.finish()
+    if ended is .Err(problem) {
+        std.sys.Stdio.eprintln("fitq: no output, $problem")
+        return native_error()
+    }
+    let .Some(output) = result else { return 1 }
+    std.sys.Stdio.write_out(output.view_of()) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn matrix(index: str, root: str, tensor: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, queue.Kernel, DrmWorker } {
+    let text = std.sys.Fs.read_text(index) catch { std.sys.IoError { .. } | std.Malformed { .. } => return refused("cannot read $index") }
+    let parsed = decode.Index.parse(text) catch { decode.Unusable { what } => return refused(what) }
+    let id = parsed.find(tensor) catch { decode.Unusable { what } => return refused(what) }
+    let t = parsed.tensors[id]
+    if !(t.kind is .Packed(_)) { return refused("$tensor is not a packed matrix") }
+    let data = std.sys.Stdio.read_all_bytes(4 * t.inputs + 1) catch { std.sys.IoError { .. } => return refused("cannot read inputs") }
+    if data.len() != 4 * t.inputs || !finite(data.view_of()) { return refused("expected ${t.inputs} finite FP32 inputs") }
+    let w = decode.Weights.open(move parsed, root) catch { decode.Unusable { what } => return refused(what) }
+    defer decode.Weights.close(move w)
+    let stage = decode.Stage {
+        inputs: [[f32.from_bits(v) for v in words(data.view_of())]]
+        calls: [decode.Call { matrix: id, input: 0 }]
+    }
+    let n = Native.new(w, true) catch { why => {
+        std.sys.Stdio.eprintln("fitq: opening $why")
+        return native_error()
+    } }
+    let state = std.sync.Mutex.new(move n)
+    let result = provide { OnCard(w, state) } { try decode.Projector.run(stage) }
+    let .Ok(y) = result else { return publish(move state, .None) }
+    let out = std.bytes.Bytes.with_capacity(4*t.rows)
+    if y.len() != 1 || y[0].len() != t.rows { return publish(move state, .None) }
+    for i in 0..t.rows {
+        out.push_u32_le(y[0][i].to_bits())
+    }
+    publish(move state, .Some(move out))
+}
+
+priv struct Generate {
+    ids: Vec<u32>
+    count: u64
+    seed: u32
+    how: decode.Choice
+}
+
+priv fn generation(args: [str], c: decode.Config) -> Option<Generate> {
+    let count = std.num.parse_u64(args[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let seed = std.num.parse_u32(args[2]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let temperature = std.num.parse_f64(args[3]) catch { std.Malformed { .. } => return .None }
+    let top_p = std.num.parse_f64(args[4]) catch { std.Malformed { .. } => return .None }
+    let how = decode.Choice { temperature, top_p }
+    if count == 0 || count >= c.context || !how.right() { return .None }
+    let ids: Vec<u32> = []
+    for text in args[0].split(",") {
+        let t = std.num.parse_u32(text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if t.to_u64() >= c.vocabulary || ids.len() >= c.context - count { return .None }
+        ids.push(t)
+    }
+    if ids.is_empty() { return .None }
+    .Some(Generate { ids, count, seed, how })
+}
+
+priv fn generate(m: decode.Model, w: decode.Weights, g: Generate) -> std.bytes.Bytes
+    needs { decode.Projector } fails { decode.Error } {
+    let s = decode.Session.new(m, g.seed)
+    s.feed(m, w, g.ids.view_of(), true)?
+    let out = std.bytes.Bytes.new()
+    for _ in 0..g.count {
+        let .Some(id) = s.next(m, w, g.how)? else { break }
+        out.push_u32_le(id)
+    }
+    out
+}
+
+priv fn tokens(args: [str], options: ModelOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, queue.Kernel, DrmWorker } {
+    run_tokens(args, options) catch { decode.Unusable { what } => {
+        std.sys.Stdio.eprintln("fitq: $what")
+        return 2
+    } }
+}
+
+priv fn run_tokens(args: [str], options: ModelOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, queue.Kernel, DrmWorker } fails { decode.Unusable } {
+    let (w, m) = decode.load(args[3], args[4], args[5])?
+    defer decode.Weights.close(move w)
+    if options.parity && options.exact { return refused("--exact and --parity cannot be combined") }
+    if options.parity { m.enter_parity() }
+    if options.exact { m.enter_compat() }
+    let runs = args[6..args.len()-1]
+    let how: Option<Generate> = if args[0] == "generate" {
+        let .Some(g) = generation(runs, m.plan.config) else { return refused("invalid prompt, token count or sampling parameters") }
+        .Some(move g)
+    } else {
+        let length: u64 = 0
+        for run in runs {
+            for word in run.split(",") {
+                let t = std.num.parse_u32(word) catch { std.Malformed { .. } | std.Overflow { .. } => return refused("expected a token ID") }
+                length += 1
+                if t.to_u64() >= m.plan.config.vocabulary || length > m.plan.config.context { return refused("token outside vocabulary or context full") }
+            }
+        }
+        if runs.len() * m.plan.config.vocabulary * 4 > MAX_RESULT { return refused("too many scores") }
+        .None
+    }
+    let state = start_model(w, m.plan.config, options) catch { why => {
+        std.sys.Stdio.eprintln("fitq: opening $why")
+        return native_error()
+    } }
+    let got = provide { OnCard(w, state) } {
+        match how {
+            .Some(g) => try generate(m, w, g)
+            .None => try decode.trace(m, w, runs)
+        }
+    }
+    match move got {
+        .Ok(data) => publish(move state, .Some(move data))
+        .Err(e) => {
+            std.sys.Stdio.eprintln("fitq: ${decode.reason(e)}")
+            publish(move state, .None)
+        }
+    }
+}

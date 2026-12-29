@@ -1,0 +1,33 @@
+namespace drm_ffi
+
+// Copied only to the offline build. The actual worker performs the launches
+// and checks the joined words against math_ref. The test also checks them
+// independently on the other side of the pipe.
+priv fn tile_probe() -> u8 needs { queue.Kernel, DrmWorker, std.sys.Stdio } {
+    let board = Board.open(Room { dies: 1, workspaces: 1, rows: 128, inputs: 128 }) catch { _ => return 1 }
+    let n = Native { board: move board, slabs: [], math_work: MathWork.new(), why: .None }
+    let state = std.sync.Mutex.new(move n)
+    let data = try probe_words(state)
+    match move data {
+        .Ok(out) => publish(move state, .Some(move out))
+        .Err(_) => publish(move state, .None)
+    }
+}
+
+priv fn probe_words(state: std.sync.Mutex<Native>) -> std.bytes.Bytes needs { queue.Kernel } fails { decode.Fault } {
+    let rows: u64 = 2048
+    let width: u64 = 256
+    let a = [((i % 31).to_f32() - 15.0).to_bits() for i in 0..(rows * width)]
+    let b = [((i % 13).to_f32() - 6.0).to_bits() for i in 0..rows]
+    let out = std.bytes.Bytes.new()
+    for op in [fitq37.MathOp.Dot, .Mix, .Gather] {
+        let right: Vec<u32> = match op {
+            .Dot => b.view_of()[..width].to_vec(),
+            .Mix => b.clone(),
+            _ => [0, 1023, 1024, 2047, 1024, 5],
+        }
+        let y = offload(state, op, rows, width, a.view_of(), right.view_of(), 0)?
+        for word in y { out.push_u32_le(word) }
+    }
+    out
+}

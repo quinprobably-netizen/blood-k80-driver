@@ -1,0 +1,9 @@
+/// Historical baseline for the reviewed Python telemetry replay. The Camp 2
+/// release selects its own stricter profile in the isolated build tree.
+namespace supervisor
+
+const DIE1_SAMPLE_SBE: u64 = 1
+const DIE1_MAX_SBE: u64 = 8
+const DIE1_DRAM_MIN: u64 = 1280
+const DIE1_DRAM_MAX: u64 = 1288
+const VERIFY_BEFORE_SAMPLING: bool = false

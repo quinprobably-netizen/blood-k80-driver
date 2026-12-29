@@ -1,0 +1,197 @@
+namespace fitq37
+
+/// A tile with one byte of its ring set, byte 0 being the first eight bits of the stream.
+fn tile(code: Code, at: u64, byte: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(shape(code).tile / 4, 0)
+    out[at / 4] = byte << (24 - 8 * (at % 4)).to_u32()
+    out
+}
+
+fn four(code: Code, t: Vec<u32>, row: u64, input: u64) -> Vec<u32> {
+    [level(shape(code), t.view_of(), row, input + i) for i in 0..4]
+}
+
+// By hand. A state of 1 leaves the multipliers a4b0a0d3 and ca260199 as they are, and the lowest byte gives 3 + 13 + 9.
+test "levels of a state of one" {
+    let t = tile(.Fq2, 0, 1)
+    assert four(.Fq2, t, 0, 0) == [25u32, 11, 17, 24]
+    // The next step has it eight bits higher and the multipliers 56a38bfb and e0a3bae7.
+    assert four(.Fq2, t, 0, 4) == [0u32, 11 + 15 + 7, 11 + 8 + 10, 3 + 10 + 3]
+    assert four(.Fq2, t, 1, 0) == [0u32, 0, 0, 0]
+    // The ring closes: the last byte of the tile is the one before the first.
+    assert four(.Fq2, tile(.Fq2, 63, 1), 0, 0) == [0u32, 25, 11, 17]
+    assert four(.Fq2, tile(.Fq2, 63, 1), 15, 12)[0] == 3 + 2 + 7
+}
+
+test "extra bits of fq4 and fq6" {
+    let t: Vec<u32> = Vec.filled(32, 0)
+    t[16] = 0x00000300 // row 0, step 0, second weight
+    t[17] = 0x00000008 // row 1, step 1, first weight
+    t[31] = 0xc0000000 // row 15, the last weight
+    assert four(.Fq4, t, 0, 0) == [0u32, 12, 0, 0]
+    assert four(.Fq4, t, 1, 4) == [8u32, 0, 0, 0]
+    assert four(.Fq4, t, 15, 12) == [0u32, 0, 0, 12]
+    let u: Vec<u32> = Vec.filled(48, 0)
+    u[16] = 0x000f00f0 // step 0, third weight, and step 1, first weight
+    u[47] = 0xf0000000
+    assert four(.Fq6, u, 0, 0) == [0u32, 0, 60, 0]
+    assert four(.Fq6, u, 0, 4) == [60u32, 0, 0, 0]
+    assert four(.Fq6, u, 15, 12) == [0u32, 0, 0, 60]
+    // Four nibbles, times three: 3 + 13 + 9 + 9.
+    u[0] = 0x01000000
+    assert four(.Fq6, u, 0, 0)[0] == 3 * 34
+}
+
+// A state of one again, now that a step does not end with a byte: the only bit set is the last one of step 0.
+test "levels where steps have 6, 7, 10 and 12 bits" {
+    // Two nibbles: 3 + 13, 0 + 10, 0 + 11 and 4 + 10. Eight weights a step: the others come from ca260199.
+    let a = tile(.Fq1p5, 1, 0x10)
+    assert four(.Fq1p5, a, 0, 0) == [16u32, 10, 11, 14]
+    assert four(.Fq1p5, a, 0, 4) == [18u32, 1, 8, 22]
+    // Step 2, twelve bits a step: the state is 1 << 24 and the multiplier starts with 2d.
+    assert four(.Fq1p5, a, 1, 0) == [0u32, 0, 0, 2 + 13]
+    // Its last bit is bit 383 of the ring, which goes before the first one.
+    assert four(.Fq1p5, tile(.Fq1p5, 47, 1), 0, 0)[1] == ((0xa4b0a0d3u64 << 12) >> 8 & 15).to_u32() + ((0xa4b0a0d3u64 << 12) >> 12 & 15).to_u32()
+    assert four(.Fq1p75, tile(.Fq1p75, 0, 2), 0, 0) == [16u32, 10, 11, 14]
+    assert four(.Fq2p5, tile(.Fq2p5, 1, 0x40), 0, 0) == [25u32, 11, 17, 24]
+    assert four(.Fq5, tile(.Fq5, 0, 1), 0, 0) == [100u32, 44, 68, 96]
+    let e = tile(.Fq5p5, 0, 4)
+    assert four(.Fq5p5, e, 0, 0) == [75u32, 33, 51, 72]
+    // 24 bits: three steps later the bit is still there, and four steps later it is not.
+    assert four(.Fq5p5, e, 0, 12) != [0u32, 0, 0, 0]
+    assert four(.Fq5p5, e, 1, 0) == [0u32, 0, 0, 0]
+}
+
+test "three extra bits of fq5" {
+    // Steps 0 and 1 are in the low six bits of each byte of word 16, and steps 6 and 7 in what is left at the top.
+    let t: Vec<u32> = Vec.filled(40, 0)
+    t[16] = 0x00000007
+    assert four(.Fq5, t, 0, 0) == [49u32, 0, 0, 0]
+    assert four(.Fq5, t, 0, 4) == [0u32, 0, 0, 0]
+    t[16] = 0x00002800
+    assert four(.Fq5, t, 0, 4) == [0u32, 35, 0, 0]
+    t[16] = 0x40000080
+    t[17] = 0x00400000
+    assert four(.Fq5, t, 1, 8) == [14u32, 0, 28, 7]
+    t[16] = 0
+    t[17] = 0x00800080
+    t[18] = 0x40000080
+    assert four(.Fq5, t, 1, 12) == [35u32, 0, 7, 14]
+    // The last weight of the tile, in the last of its 24 words.
+    t[39] = 0xc0000000
+    assert four(.Fq5, t, 15, 12) == [0u32, 0, 0, 42]
+    // And the sum counts four times.
+    t[0] = 0x01000000
+    t[16] = 0x00000001
+    assert four(.Fq5, t, 0, 0)[0] == 4 * 25 + 7
+}
+
+/// Places in the memory of the card that hold word 0, 1 and so on of the eight tiles as they are stored.
+fn places(code: Code) -> Vec<u32> {
+    let k = shape(code)
+    let block: Vec<u32> = [i.to_u32() for i in 0..(2 * k.tile)]
+    let out: Vec<u32> = []
+    for t in 0..8 { for w in 0..(k.tile / 4) { out.push(stored(k, block.view_of(), t, w)) } }
+    out
+}
+
+// The numbers are those of k80/reorder_tests.blood, read the other way.
+test "the order of version 4" {
+    for code in [Code.Fq2, .Fq4, .Fq6] {
+        let p = places(code)
+        for i in 0..p.len() { assert p[i] == i.to_u32() }
+    }
+    for code in [Code.Fq1p5, .Fq2p5, .Fq4p5, .Fq5, .Fq5p5] {
+        let p = places(code)
+        let seen: Set<u32> = Set.new()
+        for w in p { assert seen.insert(w) }
+        assert seen.len() == p.len()
+    }
+    let a = places(.Fq1p5)
+    assert a[3] == 4 && a[72] == 3 && a[73] == 35 && a[74] == 67 && a[95] == 95
+    let b = places(.Fq2p5)
+    assert b[4] == 16 && b[5] == 4 && b[19] == 19 && b[24] == 36
+    let c = places(.Fq4p5)
+    assert c[4] == 32 && c[5] == 4 && c[20] == 16 && c[35] == 31 && c[19] == 35
+    let e = places(.Fq5)
+    assert e[15] == 15 && e[20] == 32 && e[22] == 20 && e[39] == 39
+    let f = places(.Fq5p5)
+    assert f[12] == 96 && f[44] == 16 && f[56] == 128 && f[264] == 3 && f[265] == 35 && f[266] == 67
+}
+
+// fq1p75 moves half words, so each one gets a number of its own.
+test "the half words of fq1p75" {
+    let k = shape(.Fq1p75)
+    let block: Vec<u32> = [((2 * i) << 16 | (2 * i + 1)).to_u32() for i in 0..112]
+    let seen: Set<u32> = Set.new()
+    for t in 0..8 { for w in 0..14 {
+        let v = stored(k, block.view_of(), t, w)
+        assert seen.insert(v >> 16) && seen.insert(v & 0xffff)
+    } }
+    assert seen.len() == 224
+    // Word 3 of tile 0 is the half word of its first four rows and the first one of the next four.
+    assert stored(k, block.view_of(), 0, 2) == (4 << 16) | 5
+    assert stored(k, block.view_of(), 0, 3) == (6 << 16) | 8
+    assert stored(k, block.view_of(), 0, 6) == (13 << 16) | 7
+    // The last four lanes, whose words are the fourth ones of others.
+    assert stored(k, block.view_of(), 7, 0) == ((2 * 99) << 16) | (2 * 99 + 1)
+    assert stored(k, block.view_of(), 7, 13) == ((2 * 79 + 1) << 16) | (2 * 63 + 1)
+}
+
+test "one input alone spreads over its 128" {
+    let x: Vec<u32> = Vec.filled(256, 0)
+    x[128] = 0x3f800000
+    let signs: Vec<u32> = Vec.filled(8, 0)
+    signs[4] = 1
+    let s = rotate(signs, x)?
+    assert s.len() == 384
+    // -1 / sqrt(128), times 2^64, 2^56 and 2^48, and the sum of 128 of them.
+    assert s[128] == 0xbdb504f3 + (64 << 23)
+    assert s[129] == 0xbdb504f3 + (56 << 23)
+    assert s[130] == 0xbdb504f3 + (48 << 23)
+    assert s[131] == s[128]
+    assert s[257] == 0xbdb504f3 + (7 << 23)
+    assert s[258] == 0
+    assert s[0] & 0x7fffffff == 0
+}
+
+fn job(rows: u64, inputs: u64) -> Job {
+    Job {
+        code: .Fq2, rows, inputs, streams: Vec.filled(rows * inputs / 256 * 16, 0), row_scales: Vec.filled(rows, 0x3f800000)
+        output_signs: Vec.filled(rows / 32, 0), mask: [], scratch: Vec.filled(inputs + 128, 0)
+    }
+}
+
+fn wrong_shape(j: Job) -> bool { (try project(j)) is .Err(Refused.Input) }
+
+test "jobs of a wrong shape are refused" {
+    assert (try project(job(256, 128))) is .Ok(_)
+    assert wrong_shape(job(0, 128))
+    assert wrong_shape(job(64, 128))
+    assert wrong_shape(job(128, 0))
+    assert wrong_shape(job(128, 16512))
+    let short = job(128, 128)
+    let _ = short.streams.pop()?
+    assert wrong_shape(short)
+    let half = job(128, 128)
+    half.mask = Vec.filled(64, 1)
+    assert wrong_shape(half)
+    assert (try rotate([0, 0, 0], Vec.filled(128, 0))) is .Err(Refused.Input)
+    assert (try rotate([], [])) is .Err(Refused.Input)
+}
+
+// All weights are 0 here, so y is the transform of minus the centre: 22.5 times the sum of the inputs, times the unit.
+test "the centre comes from the sums and the mask cuts last" {
+    let j = job(128, 128)
+    j.scratch[128] = 0x3f800000
+    j.mask = Vec.filled(128, 1)
+    j.output_signs[0] = 2
+    let y = project(j)?
+    assert y.len() == 128
+    // -22.5 * 0.12524486 * sqrt(128)
+    assert std.f32.abs(real(y[0]) + 31.8822) < 0.001
+    // Not 0: the first step takes one of the two products before it is rounded.
+    assert std.f32.abs(real(y[1])) < 0.00001
+    j.mask[0] = 0
+    assert project(j)?[0] == 0
+}

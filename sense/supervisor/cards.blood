@@ -1,0 +1,279 @@
+/// One slow look at both dies: before Qwen is stopped (`admission`) and while the dies must be empty
+/// (`vacancy`). It asks NVML for what fitq-restore-v1/switch.py reads from `nvidia-smi`, so a hung
+/// driver can only take this process with it, and nothing is forked.
+///
+/// The service itself (hostpolicyctl, the router's HTTP replies, port 8091) stays the caller's to check.
+namespace supervisor
+
+const NAME: str = "Tesla K80"
+const DRIVER: str = "470.256.02"
+const BUSES: [str; 2] = ["00000000:03:00.0", "00000000:04:00.0"]
+const UUIDS: [str; 2] = ["GPU-00000000-0000-0000-0000-000000000000", "GPU-00000000-0000-0000-0000-000000000001"]
+const LINK_WIDTH: u32 = 16
+const LINK_GENERATION: u32 = 3
+const ENABLED: u32 = 1
+const MIB: u64 = 1024 * 1024
+
+/// Warmest a quiet die may be, and the most memory an empty one may hold.
+const QUIET_CELSIUS: u32 = 60
+const EMPTY_MIB: u64 = 200
+const SLOWED: u64 = nvml.SW_POWER_CAP | nvml.HW_SLOWDOWN | nvml.SW_THERMAL_SLOWDOWN
+
+/// Die 1 has historical errors. The build profile specifies its exact
+/// counters or the historical replay range.
+@derive(Copy)
+struct Baseline {
+    /// Corrected errors since the driver loaded, at most.
+    corrected: u64
+    /// Corrected DRAM errors over the board's life, lowest and highest.
+    lifetime_from: u64
+    lifetime_to: u64
+    /// Uncorrected DRAM errors, and pages retired for single-bit and for double-bit errors.
+    uncorrected: u64
+    single_bit: u32
+    double_bit: u32
+    /// Milliwatts a quiet die stays below, with a model loaded and with none.
+    loaded: u32
+    empty: u32
+}
+
+const BASELINES: [Baseline; 2] = [
+    Baseline {
+        corrected: 0, lifetime_from: 0, lifetime_to: 0, uncorrected: 0, single_bit: 0, double_bit: 0,
+        loaded: 92000, empty: 70000
+    },
+    Baseline {
+        corrected: DIE1_MAX_SBE, lifetime_from: DIE1_DRAM_MIN, lifetime_to: DIE1_DRAM_MAX,
+        uncorrected: 161, single_bit: 1, double_bit: 7,
+        loaded: 106000, empty: 85000
+    }
+]
+
+/// The parts of a look that change from one to the next.
+@derive(Copy, Eq, Show)
+pub struct Card {
+    pub celsius: u32
+    pub milliwatts: u32
+    pub utilization: u32
+    pub used_mib: u64
+    pub state: u32
+    pub graphics_mhz: u32
+    pub memory_mhz: u32
+    pub link_generation: u32
+    pub slowdowns: u64
+    /// Corrected ECC errors since the driver loaded, and of the DRAM over the board's life.
+    pub corrected: u64
+    pub lifetime: u64
+}
+
+priv fn wait_need(ok: bool, why: str) fails { NotYet } {
+    if !ok { fail NotYet { why: why.clone() } }
+}
+
+/// Both dies in PCI order. NVML's index and PCI address must name the same die.
+pub fn open_dies() -> (nvml.Device, nvml.Device) needs { nvml.Api } fails { nvml.Refused } {
+    (nvml.Device.at(0, BUSES[0])?, nvml.Device.at(1, BUSES[1])?)
+}
+
+/// Fails for a different card or driver, a changed cap or clock setting, or a memory fault.
+priv fn verify_die(i: u64, d: nvml.Device, page: nvml.Page) -> (u64, u64) needs { nvml.Api } fails { Breach, nvml.Refused } {
+    let want = BASELINES[i]
+    page.phase("$i-identity")
+    let name = d.name()?
+    let uuid = d.uuid()?
+    need(name == NAME && uuid == UUIDS[i], "die $i is $name $uuid")?
+    page.phase("$i-settings")
+    let cap = d.power_limit()?
+    need(cap == LIMITS[i].cap, "die $i power cap $cap mW")?
+    let graphics = d.application_clock(nvml.CLOCK_GRAPHICS)?
+    let memory = d.application_clock(nvml.CLOCK_MEMORY)?
+    need(graphics == GRAPHICS_MHZ && memory == MEMORY_MHZ, "die $i application clocks $graphics and $memory MHz")?
+    let width = d.link_width()?
+    need(width == LINK_WIDTH, "die $i PCIe width $width")?
+    page.phase("$i-memory-errors")
+    let ecc = d.ecc_mode()?
+    need(ecc.current == ENABLED && ecc.pending == ENABLED, "die $i ECC is off now or after a reboot")?
+    let pending = d.retired_pending()?
+    need(pending == 0, "die $i has a page waiting to be retired")?
+    let fresh = d.volatile_ecc(nvml.UNCORRECTED)?
+    need(fresh == 0, "die $i uncorrected ECC $fresh")?
+    let corrected = d.volatile_ecc(nvml.CORRECTED)?
+    need(corrected <= want.corrected, "die $i corrected ECC $corrected")?
+    let lifetime = d.lifetime_dram_ecc(nvml.CORRECTED)?
+    need(want.lifetime_from <= lifetime && lifetime <= want.lifetime_to, "die $i lifetime corrected DRAM ECC $lifetime")?
+    let lost = d.lifetime_dram_ecc(nvml.UNCORRECTED)?
+    need(lost == want.uncorrected, "die $i lifetime uncorrected DRAM ECC $lost")?
+    let single = d.retired_pages(nvml.RETIRED_SINGLE_BIT)?
+    let double = d.retired_pages(nvml.RETIRED_DOUBLE_BIT)?
+    need(single == want.single_bit && double == want.double_bit, "die $i retired pages $single and $double")?
+    (corrected, lifetime)
+}
+
+priv fn look(i: u64, d: nvml.Device, page: nvml.Page) -> Card needs { nvml.Api } fails { Breach, nvml.Refused } {
+    let (corrected, lifetime) = verify_die(i, d, page)?
+    page.phase("$i-activity")
+    let used = d.memory()?.used
+    let c = Card {
+        celsius: d.temperature()?
+        milliwatts: d.power()?
+        utilization: d.utilization()?
+        used_mib: used / MIB
+        state: d.performance_state()?
+        graphics_mhz: d.clock(nvml.CLOCK_GRAPHICS)?
+        memory_mhz: d.clock(nvml.CLOCK_MEMORY)?
+        link_generation: d.link_generation()?
+        slowdowns: d.throttle_reasons()? & SLOWED
+        corrected
+        lifetime
+    }
+    // An empty die is not held to these, so a call that wrote nothing has to be noticed here.
+    need(used != nvml.HOLLOW_COUNT && c.state != nvml.HOLLOW && c.graphics_mhz > 0 && c.memory_mhz > 0
+        && c.link_generation > 0, "die $i answered without a value")?
+    c
+}
+
+priv fn verify_driver(page: nvml.Page) needs { nvml.Api } fails { Breach, nvml.Refused } {
+    page.phase("driver-version")
+    let driver = nvml.driver_version()?
+    need(driver == DRIVER, "driver $driver")?
+}
+
+/// Capture this boot's volatile counts only after checking both identities,
+/// the profile ceilings and the historical counters. Never discard a thermal sample.
+fn boot_baseline(dies: (nvml.Device, nvml.Device), page: nvml.Page) -> [u64; 2]
+needs { nvml.Api } fails { Breach, nvml.Refused } {
+    verify_driver(page)?
+    let left = verify_die(0, dies.0, page)?
+    let right = verify_die(1, dies.1, page)?
+    [left.0, right.0]
+}
+
+pub fn look_both(dies: (nvml.Device, nvml.Device), page: nvml.Page) -> (Card, Card)
+needs { nvml.Api } fails { Breach, nvml.Refused } {
+    verify_driver(page)?
+    (look(0, dies.0, page)?, look(1, dies.1, page)?)
+}
+
+/// Cool, idle and not slowed down. With `loaded` also at full clocks, else with nothing in memory.
+pub fn check_quiet(cards: (Card, Card), loaded: bool) fails { NotYet } {
+    check_quiet_die(0, cards.0, loaded)?
+    check_quiet_die(1, cards.1, loaded)?
+}
+
+priv fn check_quiet_die(i: u64, c: Card, loaded: bool) fails { NotYet } {
+    let want = BASELINES[i]
+    wait_need(0 < c.celsius && c.celsius <= QUIET_CELSIUS, "die $i is at ${c.celsius} C")?
+    wait_need(c.utilization == 0, "die $i is ${c.utilization}% busy")?
+    let below = if loaded { want.loaded } else { want.empty }
+    wait_need(0 < c.milliwatts && c.milliwatts < below, "die $i draws ${c.milliwatts} mW")?
+    wait_need(c.slowdowns == 0, "die $i is slowed down, reasons ${c.slowdowns}")?
+    if loaded {
+        wait_need(c.state == 0 && c.graphics_mhz == GRAPHICS_MHZ && c.memory_mhz == MEMORY_MHZ,
+            "die $i is in P${c.state} at ${c.graphics_mhz} and ${c.memory_mhz} MHz")?
+        wait_need(c.link_generation == LINK_GENERATION, "die $i PCIe generation ${c.link_generation}")?
+    } else {
+        wait_need(c.used_mib <= EMPTY_MIB, "die $i still holds ${c.used_mib} MiB")?
+    }
+}
+
+/// Corrected-error counts of both dies: volatile and lifetime of die 0, then of die 1.
+pub fn corrected(cards: (Card, Card)) -> [u64; 4] {
+    [cards.0.corrected, cards.0.lifetime, cards.1.corrected, cards.1.lifetime]
+}
+
+/// Fails if a corrected-error count moved between two looks.
+pub fn check_unmoved(before: [u64; 4], now: [u64; 4]) fails { Breach } {
+    need(before == now, "corrected memory errors moved: ${numbers(before)} -> ${numbers(now)}")?
+}
+
+priv fn numbers(xs: [u64]) -> str {
+    let out = ""
+    for i in 0..xs.len() {
+        if i > 0 { out.push(",") }
+        out.push_u64(xs[i])
+    }
+    out
+}
+
+/// No process has a context on either die.
+pub fn check_no_owners(dies: (nvml.Device, nvml.Device), page: nvml.Page)
+needs { nvml.Api } fails { NotYet, nvml.Refused } {
+    page.phase("processes")
+    for d in [dies.0, dies.1] {
+        let pids = d.compute_processes()?
+        wait_need(pids.len() == 0, "${pids.len()} processes on a die, first PID ${if pids.len() > 0 { pids[0] } else { 0 }}")?
+    }
+}
+
+/// The router and its one model process, both on both dies and both running `engine`. A process of any
+/// other program on a die is a breach. A missing `/proc/<pid>/exe` is only treated as `NotYet` if a
+/// fresh NVML enumeration proves every missing PID is gone on both dies and all remaining PIDs run `engine`.
+pub fn check_owners(dies: (nvml.Device, nvml.Device), engine: str, proc: str, page: nvml.Page) -> (u32, u32)
+needs { nvml.Api, std.sys.Fs } fails { Breach, NotYet, nvml.Refused, std.sys.IoError } {
+    page.phase("processes")
+    let first = d_sorted(dies.0)?
+    let second = d_sorted(dies.1)?
+    let missing: Vec<u32> = []
+    inspect_owners(first, engine, proc, mut missing)?
+    inspect_owners(second, engine, proc, mut missing)?
+    if missing.len() > 0 {
+        let root = std.sys.Fs.resolve(proc)?
+        need(std.sys.Fs.stat(root)?.kind == .Dir, "proc path $proc is not a directory")?
+        page.phase("processes")
+        let again0 = d_sorted(dies.0)?
+        let again1 = d_sorted(dies.1)?
+        if still_present(missing, again0, again1) is .Some(pid) {
+            fail Breach { why: "PID $pid on a die has missing $proc/$pid/exe" }
+        }
+        for pid in again0 { verify_program(pid, engine, proc)? }
+        for pid in again1 { verify_program(pid, engine, proc)? }
+        fail NotYet { why: "PID ${missing[0]} exited during process check" }
+    }
+    wait_need(first.len() == 2 && first == second && first[0] != first[1],
+        "${first.len()} processes on die 0 and ${second.len()} on die 1")?
+    (first[0], first[1])
+}
+
+priv fn d_sorted(d: nvml.Device) -> Vec<u32> needs { nvml.Api } fails { nvml.Refused } {
+    let pids = d.compute_processes()?
+    pids.sort()
+    pids
+}
+
+priv fn has_pid(pids: [u32], target: u32) -> bool {
+    for pid in pids {
+        if pid == target { return true }
+    }
+    false
+}
+
+fn still_present(missing: [u32], die0: [u32], die1: [u32]) -> Option<u32> {
+    for pid in missing {
+        if has_pid(die0, pid) || has_pid(die1, pid) { return .Some(pid) }
+    }
+    .None
+}
+
+priv fn inspect_owners(pids: Vec<u32>, engine: str, proc: str, mut missing: Vec<u32>)
+needs { std.sys.Fs } fails { Breach, std.sys.IoError } {
+    for pid in pids {
+        need(pid > 0, "invalid PID 0 on a die")?
+        let res: Result<str, std.sys.IoError> = try std.sys.Fs.read_link("$proc/$pid/exe")
+        match res {
+            .Ok(program) => need(program == engine, "PID $pid on a die runs $program")?
+            .Err(err) => {
+                if err.kind == .NotFound {
+                    if !missing.contains(pid) { missing.push(pid) }
+                } else {
+                    fail err
+                }
+            }
+        }
+    }
+}
+
+priv fn verify_program(pid: u32, engine: str, proc: str) needs { std.sys.Fs } fails { Breach, std.sys.IoError } {
+    need(pid > 0, "invalid PID 0 on a die")?
+    let program = std.sys.Fs.read_link("$proc/$pid/exe")?
+    need(program == engine, "PID $pid on a die runs $program")?
+}

@@ -1,0 +1,16 @@
+sandbox: 133 NVIDIA library names masked
+ok       nothing: nothing noticed
+ok       v4c's warps: Qepler projection, Qepler launches, Qepler streams on the card, Qepler rows, bit for bit, nine codes under one owner, lease ends in a switch, rest by time
+ok       shared memory: Qepler launches, nine codes under one owner
+ok       no digest: other images
+ok       any split: Qepler projection, Qepler launches, Qepler streams on the card, Qepler rows, bit for bit
+ok       space for a refused part: Qepler projection, Qepler launches, Qepler streams on the card, Qepler rows, bit for bit
+ok       opened as v4c: Qepler projection, Qepler launches, Qepler streams on the card, Qepler rows, bit for bit, nine codes under one owner, lease ends in a switch, rest by time
+ok       no lease after a switch: lease ends in a switch
+ok       v4c's energy: rest by time
+ok       streams as stored: Qepler streams on the card, Qepler rows, bit for bit, Qepler and the reviewed vectors
+ok       y and scratch the other way round: Qepler projection, Qepler launches, Qepler streams on the card, Qepler rows, bit for bit, nine codes under one owner, Qepler image in K80.open, lease ends in a switch, rest by time
+ok       inputs before rows: Qepler projection, Qepler launches, Qepler streams on the card, Qepler rows, bit for bit, nine codes under one owner
+ok       a block too few: Qepler projection, Qepler launches, Qepler streams on the card, Qepler rows, bit for bit, nine codes under one owner
+PASS 12 planted mistakes, 0 unexpected
+PASSED

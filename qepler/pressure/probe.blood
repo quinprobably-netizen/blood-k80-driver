@@ -1,0 +1,118 @@
+namespace qmodel
+
+// Lets pressure.py be compared with the real package. In a private copy of qmodel check.sh puts this in the place of its main,
+// so it calls the same sizes, ring, decoder and row check as the program. It never opens a card.
+
+priv const PROBE_USAGE: str = """
+usage: probe halves INDEX                      bytes of both halves of each packed matrix
+       probe ring BYTES                        standard input has a size a line. Prints the place and the sizes that had to go
+       probe routes CONFIG INDEX ROOT RUN...   what the decoder asks for: a line for each stage, with nanoseconds
+"""
+
+priv fn probe_halves(path: str) -> str needs { std.sys.Fs } fails { decode.Unusable } {
+    let text = read(path)?
+    let x = decode.Index.parse(text)?
+    let masked = listed_masks(text)
+    let out = ""
+    for id in 0..x.tensors.len() {
+        let t = x.tensors[id]
+        if !(t.kind is .Packed(_)) { continue }
+        out.push("$id")
+        for half in split(t.rows) {
+            let bytes = half_bytes(t, half.1, masked[id]) catch { why => fail decode.Unusable { what: "$why" } }
+            out.push(" $bytes")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// The serial number of a stay is its line, so that the caller can tell which ones went.
+priv fn probe_ring(room: u64, sizes: str) -> str fails { std.Malformed, std.Overflow } {
+    let r = Ring.new(START, room)
+    let out = ""
+    let serial: u64 = 0
+    for line in sizes.lines() {
+        let gone: Vec<Stay> = []
+        let at = r.take(serial, serial, std.num.parse_u64(line)?, mut gone)
+        if at is .Some(place) { out.push("$place") } else { out.push("-") }
+        for g in gone { out.push(" ${g.serial}") }
+        out.push("\n")
+        serial += 1
+    }
+    out
+}
+
+/// The decoder on its own thread and the projections on this one, as in `Card.decode`, but with the CPU reference in place of
+/// the card. The first number of a line is what the decoder took to ask, the second what the reference took to answer.
+priv fn probe_routes(config: str, index: str, root: str, runs: [str]) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { decode.Unusable } {
+    let (w, m) = decode.load(config, index, root)?
+    defer decode.Weights.close(move w)
+    let same = decode.Weights.open(w.index.clone(), root)?
+    let weights = std.sync.Channel.new<decode.Weights>(1)
+    let stages = std.sync.Channel.new<decode.Stage>(1)
+    let answers = std.sync.Channel.new<Option<Vec<Vec<f32>>>>(1)
+    match weights.send(move same) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => decode.Weights.close(move item)
+    }
+    let out = ""
+    let result = scope {
+        let thinking = fork { decoder(m, weights, .Trace(runs.to_vec()), stages, answers) }
+        let from = std.sys.Clock.now()
+        loop {
+            let stage = stages.recv() catch { std.sync.ChannelClosed { .. } => break }
+            let asked = std.sys.Clock.now()
+            let answer = try decode.scalar(w, stage)
+            let answered = std.sys.Clock.now()
+            out.push("${asked - from} ${answered - asked}")
+            for c in stage.calls { out.push(" ${c.matrix}") }
+            out.push("\n")
+            if answers.send(match move answer { .Ok(y) => .Some(y), .Err(_) => .None }).is_err() { break }
+            from = std.sys.Clock.now()
+        }
+        std.tasks.Task.join_ok(move thinking)
+    }
+    std.sync.Channel.close_drain(move weights) { move left => decode.Weights.close(move left) }
+    std.sync.Channel.release(move stages)
+    std.sync.Channel.release(move answers)
+    let trace = match move result { .Ok(data) => data, .Err(e) => fail decode.Unusable { what: decode.reason(e) } }
+    let digest = std.crypto.Sha256.new()
+    digest.update(trace.view_of())
+    let sum: [u8; 32] = [0; 32]
+    digest.finish_into(mut sum)
+    out.push("trace ${trace.len()} ${std.enc.hex_str(sum)}\n")
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let out = try {
+            if args.len() == 2 && args[0] == "halves" {
+                probe_halves(args[1])?
+            } else if args.len() == 2 && args[0] == "ring" {
+                let sizes = std.bytes.Bytes.new()
+                while std.sys.Stdio.read_in(mut sizes)? > 0 {}
+                probe_ring(std.num.parse_u64(args[1])?, sizes.to_str()?)?
+            } else if args.len() > 4 && args[0] == "routes" {
+                probe_routes(args[1], args[2], args[3], args.view_of()[4..])?
+            } else {
+                std.sys.Stdio.eprintln(PROBE_USAGE)
+                return 2
+            }
+        } catch {
+            decode.Unusable { what } => {
+                std.sys.Stdio.eprintln("probe: $what")
+                return 1
+            }
+            std.sys.IoError { .. } | std.Malformed { .. } | std.Overflow { .. } => {
+                std.sys.Stdio.eprintln("probe: cannot read the input")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

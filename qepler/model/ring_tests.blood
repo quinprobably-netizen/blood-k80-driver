@@ -1,0 +1,45 @@
+namespace qmodel
+
+/// What is in the ring now, the oldest first.
+priv fn held(r: Ring) -> Vec<Stay> { r.stays.slice(r.head, r.stays.len()) }
+
+/// Halves never overlap, stay inside, and everything that left was reported once.
+test "a ring forgets the oldest halves and nothing else" {
+    let random = decode.Twister.new(7)
+    let r = Ring.new(16, 4096)
+    let alive: Vec<Stay> = []
+    for serial in 0u64..4000 {
+        let bytes = 16 * (1 + (random.next() % 90).to_u64())
+        let gone: Vec<Stay> = []
+        let .Some(at) = r.take(serial % 37, serial, bytes, mut gone) else { assert false; return }
+        assert at % 16 == 0 && at >= 16 && at + bytes <= 16 + 4096
+        for g in gone {
+            // The oldest first, without a gap.
+            assert alive[0] == g
+            alive = alive.slice(1, alive.len())
+        }
+        for a in alive { assert a.end <= at || a.begin >= at + bytes }
+        alive.push(Stay { matrix: serial % 37, serial, begin: at, end: at + bytes })
+        assert held(r) == alive
+    }
+}
+
+test "a ring holds everything that fits" {
+    let r = Ring.new(16, 160)
+    let gone: Vec<Stay> = []
+    for i in 0u64..10 { assert r.take(i, i, 16, mut gone) == Option<u64>.Some(16 + 16 * i) }
+    assert gone.is_empty()
+    assert r.take(10, 10, 32, mut gone) == Option<u64>.Some(16)
+    assert gone.len() == 2 && gone[0].matrix == 0 && gone[1].matrix == 1
+}
+
+test "a half as large as the ring takes all of it, a larger one changes nothing" {
+    let r = Ring.new(16, 160)
+    let gone: Vec<Stay> = []
+    assert r.take(1, 1, 48, mut gone) == Option<u64>.Some(16)
+    assert r.take(2, 2, 176, mut gone).is_none()
+    assert r.take(2, 2, 0, mut gone).is_none()
+    assert gone.is_empty() && held(r).len() == 1
+    assert r.take(3, 3, 160, mut gone) == Option<u64>.Some(16)
+    assert gone.len() == 1 && held(r).len() == 1
+}

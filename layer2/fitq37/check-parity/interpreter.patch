@@ -1,0 +1,146 @@
+diff --git a/fake/sm37_cpu.c b/fake/sm37_cpu.c
+index b237d87..30017fa 100644
+--- a/fake/sm37_cpu.c
++++ b/fake/sm37_cpu.c
+@@ -37,12 +37,14 @@ static int wrong(char why[SM37_WHY], const char *format, ...) {
+ #define GUARD (UINT64_C(15) << 18)
+ 
+ // What the fields of a form are, for the checks that every instruction needs.
+-enum { READS_A = 1, READS_B = 2, READS_C = 4, WRITES_D = 8, READS_D = 16, WRITES_P = 32, ADDRESS = 64, TWO = 128, FOUR = 256 };
++enum { READS_A = 1, READS_B = 2, READS_C = 4, WRITES_D = 8, READS_D = 16, WRITES_P = 32, ADDRESS = 64, TWO = 128, FOUR = 256,
++       // FP64 operands, two registers each.
++       PAIR_A = 512, PAIR_B = 1024, PAIR_D = 2048 };
+ 
+ enum {
+     MOV_BANK, MOV, MOV32I, S2R, IADD32I, IADD32I_CC, IADD, IADD_CC, IADD_X, ISUB, IADD_CC_BANK, IADD_X_BANK, IMUL32I, SHL, SHR,
+-    SHF_R, SHF_R_W, AND32I, OR, XOR, PRMT, FFMA, FFMA_MINUS, FADD, FADD_MINUS, FMUL, FMUL32I, ICMP_NE, ISETP_NE, ISETP_GT,
+-    ISETP_GE, LOAD, LOAD_64, LOAD_128, STORE, STORE_128, SHFL_BFLY, SHFL_QUAD, SHFL_IDX, BRA, EXIT, NOP, FORMS
++    SHF_R, SHF_R_W, AND32I, OR, XOR, PRMT, FFMA, FFMA_MINUS, FADD, FADD_MINUS, FMUL, FMUL32I, F2F_WIDEN, F2F_NARROW, DADD, DADD_MINUS, DMUL, ICMP_NE, ISETP_NE, ISETP_GT,
++    ISETP_GE, LOAD, LOAD_64, LOAD_128, STORE, STORE_128, SHFL_BFLY, SHFL_QUAD, SHFL_IDX, SHFL_LANE, BRA, EXIT, NOP, FORMS
+ };
+ 
+ // The rows of decode.py in its order. qepler/emulate/check.py compares them.
+@@ -74,6 +76,11 @@ const struct sm37_form sm37_forms[] = {
+     [FADD_MINUS] = {"FADD", 0xe2c1000000000002, D | A | B, READS_A | READS_B | WRITES_D},
+     [FMUL] = {"FMUL", 0xe340000000000002, D | A | B, READS_A | READS_B | WRITES_D},
+     [FMUL32I] = {"FMUL32I", 0x2000000000000002, D | A | IMM, READS_A | WRITES_D},
++    [F2F_WIDEN] = {"F2F.F64.F32", 0xe540000000002c02, D | B, READS_B | WRITES_D | PAIR_D},
++    [F2F_NARROW] = {"F2F.F32.F64", 0xe540000000003802, D | B, READS_B | WRITES_D | PAIR_B},
++    [DADD] = {"DADD", 0xe380000000000002, D | A | B, READS_A | READS_B | WRITES_D | PAIR_A | PAIR_B | PAIR_D},
++    [DADD_MINUS] = {"DADD", 0xe381000000000002, D | A | B, READS_A | READS_B | WRITES_D | PAIR_A | PAIR_B | PAIR_D},
++    [DMUL] = {"DMUL", 0xe400000000000002, D | A | B, READS_A | READS_B | WRITES_D | PAIR_A | PAIR_B | PAIR_D},
+     [ICMP_NE] = {"ICMP.NE", 0xda58000000000002, D | A | B | C, READS_A | READS_B | READS_C | WRITES_D},
+     [ISETP_NE] = {"ISETP.NE.AND", 0xdb581c000000001e, A | B | P, READS_A | READS_B | WRITES_P},
+     [ISETP_GT] = {"ISETP.GT.U32.AND", 0xdb401c000000001e, A | B | P, READS_A | READS_B | WRITES_P},
+@@ -87,6 +94,7 @@ const struct sm37_form sm37_forms[] = {
+     [SHFL_BFLY] = {"SHFL.BFLY", 0x78b803e780000002, D | A | FIVE, WRITES_D},
+     [SHFL_QUAD] = {"SHFL.IDX", 0x78bb83e100000002, D | A | B, READS_B | WRITES_D},
+     [SHFL_IDX] = {"SHFL.IDX", 0x78b803e100000002, D | A | B, READS_B | WRITES_D},
++    [SHFL_LANE] = {"SHFL.IDX", 0x78b803e180000002, D | A | FIVE, WRITES_D},
+     [BRA] = {"BRA", 0x120000000000003c, FAR, 0},
+     [EXIT] = {"EXIT", 0x180000000000003c, 0, 0},
+     [NOP] = {"NOP", 0x8580000000003c02, 0, 0},
+@@ -125,7 +133,7 @@ static int decode_word(uint64_t w, unsigned at, size_t bytes, unsigned registers
+     if (uses & WRITES_P && i->p == 7) return wrong(why, "%#x %s: writes PT", at, name);
+ 
+     if (form == MOV_BANK || form == IADD_CC_BANK || form == IADD_X_BANK) i->imm &= 0x3fff;
+-    else if (form == SHL || form == SHR || form == SHF_R_W || form == SHFL_BFLY) i->imm &= 31;
++    else if (form == SHL || form == SHR || form == SHF_R_W || form == SHFL_BFLY || form == SHFL_LANE) i->imm &= 31;
+     else if (form == PRMT) i->imm &= 0x7fff;
+     else if (form == BRA) {
+         // A target is relative to the next word. It can be the control word in front of a group.
+@@ -138,9 +146,11 @@ static int decode_word(uint64_t w, unsigned at, size_t bytes, unsigned registers
+     if (uses & ADDRESS && (i->a == RZ || i->a % 2)) return wrong(why, "%#x %s: address in R%u", at, name, i->a);
+     if (uses & ADDRESS && i->d != RZ && i->d % group) return wrong(why, "%#x %s: R%u doesn't start a group", at, name, i->d);
+     if (uses & ADDRESS && i->d == RZ && (group > 1 || uses & WRITES_D)) return wrong(why, "%#x %s: RZ as data", at, name);
++    if ((uses & PAIR_A && (i->a == RZ || i->a % 2)) || (uses & PAIR_B && (i->b == RZ || i->b % 2)) || (uses & PAIR_D && (i->d == RZ || i->d % 2)))
++        return wrong(why, "%#x %s: a register that doesn't start a pair", at, name);
+     const struct { uint8_t n; unsigned length; int used; } named[] = {
+-        {i->a, uses & ADDRESS ? 2 : 1, (uses & (READS_A | ADDRESS)) || form >= SHFL_BFLY},
+-        {i->b, 1, uses & READS_B}, {i->c, 1, uses & READS_C}, {i->d, group, uses & (WRITES_D | READS_D)},
++        {i->a, uses & (ADDRESS | PAIR_A) ? 2 : 1, (uses & (READS_A | ADDRESS)) || form >= SHFL_BFLY},
++        {i->b, uses & PAIR_B ? 2 : 1, uses & READS_B}, {i->c, 1, uses & READS_C}, {i->d, uses & PAIR_D ? 2 : group, uses & (WRITES_D | READS_D)},
+     };
+     if (form < BRA)
+         for (unsigned k = 0; k < 4; ++k)
+@@ -195,6 +205,19 @@ static uint32_t bits(float v) {
+     return v != v ? 0x7fffffffu : w;
+ }
+ 
++static double real64(uint32_t low, uint32_t high) {
++    uint64_t w = (uint64_t)high << 32 | low;
++    double v;
++    memcpy(&v, &w, 8);
++    return v;
++}
++
++static uint64_t bits64(double v) {
++    uint64_t w;
++    memcpy(&w, &v, 8);
++    return v != v ? UINT64_C(0x7fffffffffffffff) : w;
++}
++
+ static struct sm37_buffer *find(struct run *x, uint64_t at, unsigned bytes, int store) {
+     const char *what = store ? "store" : "load";
+     if (at % bytes) {
+@@ -242,7 +265,7 @@ static int exchange(struct run *x, struct sm37_warp *w, const struct sm37_inst *
+     if (on != w->active) return wrong(x->why, "exchange under a guard");
+     EACH {
+         if (!(on >> k & 1)) continue;
+-        uint32_t from = i->form == SHFL_BFLY ? k ^ i->imm : w->r[i->b][k];
++        uint32_t from = i->form == SHFL_BFLY ? k ^ i->imm : i->form == SHFL_LANE ? i->imm : w->r[i->b][k];
+         if (i->form == SHFL_QUAD) {
+             if (from > 3) return wrong(x->why, "no lane of the four has that number");
+             from |= k & 28;
+@@ -262,12 +285,14 @@ __attribute__((target("avx2,fma")))
+ static int step(struct run *x, struct sm37_warp *w, const struct sm37_inst *i, uint32_t on) {
+     const uint32_t uses = sm37_forms[i->form].uses;
+     const uint32_t *a = w->r[i->a], *b = w->r[i->b], *c = w->r[i->c], imm = i->imm;
+-    uint32_t v[SM37_LANES], wide = 0, set = 0, fixed = 0;
++    uint32_t v[SM37_LANES], upper[SM37_LANES], wide = 0, set = 0, fixed = 0;
+ #define NEEDS(when, n) if ((when) && on & ~w->have[n]) return wrong(x->why, "R%u is read before it is written", (unsigned)(n))
+     NEEDS(uses & (READS_A | ADDRESS), i->a);
+     NEEDS(uses & ADDRESS, i->a + 1);
+     NEEDS(uses & READS_B, i->b);
+     NEEDS(uses & READS_C, i->c);
++    NEEDS(uses & PAIR_A, i->a + 1);
++    NEEDS(uses & PAIR_B, i->b + 1);
+     if (uses & READS_D) for (unsigned j = 0; j < words_of(uses); ++j) NEEDS(1, i->d + j);
+ #undef NEEDS
+     if (uses & ADDRESS) return access(x, w, i, on, uses);
+@@ -313,11 +338,22 @@ static int step(struct run *x, struct sm37_warp *w, const struct sm37_inst *i, u
+     case FADD_MINUS: EACH v[k] = bits(real(a[k]) + real(b[k] ^ 0x80000000u)); break;
+     case FMUL: EACH v[k] = bits(real(a[k]) * real(b[k])); break;
+     case FMUL32I: EACH v[k] = bits(real(a[k]) * real(imm)); break;
++#define A64 real64(a[k], w->r[i->a + 1][k])
++#define B64 real64(b[k], w->r[i->b + 1][k])
++#define PAIR(value) EACH { uint64_t whole = bits64(value); v[k] = (uint32_t)whole; upper[k] = (uint32_t)(whole >> 32); }
++    case F2F_WIDEN: PAIR((double)real(b[k])) break;
++    case F2F_NARROW: EACH v[k] = bits((float)B64); break;
++    case DADD: PAIR(A64 + B64) break;
++    case DADD_MINUS: PAIR(A64 - B64) break;
++    case DMUL: PAIR(A64 * B64) break;
++#undef PAIR
++#undef B64
++#undef A64
+     case ICMP_NE: EACH v[k] = c[k] ? a[k] : b[k]; break;
+     case ISETP_NE: EACH set |= (uint32_t)(a[k] != b[k]) << k; break;
+     case ISETP_GT: EACH set |= (uint32_t)(a[k] > b[k]) << k; break;
+     case ISETP_GE: EACH set |= (uint32_t)(a[k] >= b[k]) << k; break;
+-    case SHFL_BFLY: case SHFL_QUAD: case SHFL_IDX:
++    case SHFL_BFLY: case SHFL_QUAD: case SHFL_IDX: case SHFL_LANE:
+         if (exchange(x, w, i, on, v)) return -1;
+         break;
+     default: return wrong(x->why, "no such form");
+@@ -335,6 +371,11 @@ static int step(struct run *x, struct sm37_warp *w, const struct sm37_inst *i, u
+         if (on == ALL) memcpy(d, v, sizeof v);
+         else EACH d[k] = on >> k & 1 ? v[k] : d[k];
+         w->have[i->d] |= on;
++        if (uses & PAIR_D) {
++            d = w->r[i->d + 1];
++            EACH d[k] = on >> k & 1 ? upper[k] : d[k];
++            w->have[i->d + 1] |= on;
++        }
+     }
+     return 0;
+ }

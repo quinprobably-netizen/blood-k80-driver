@@ -1,0 +1,174 @@
+namespace decode
+
+// `decode compat`: a trace in the arithmetic of the original K80 engine's CPU side, to be compared with that engine.
+//
+// The kernels add up in another order than that engine's CPU code. Over 40 layers the difference in the last bits grows to
+// 0.0002 of the numbers, twice what the comparison with the original allows. In the same arithmetic there is nothing to
+// grow, and the comparison says whether the rest of the decoder is right.
+//
+// This does not stand in for a device. `Projector.Scalar` remains the reference of the kernels. Nothing here is exported,
+// so a worker cannot ask for these projections. How near it gets with its own is in parity.blood.
+
+/// How a packed format writes its levels, as in fitq_core.h of the original. A step of the ring brings `bits` new bits and
+/// has 4 or 8 weights. level = scale * (sum of `nibbles` nibbles) + delta * (`fine` extra bits), and `centre` counts as 0.
+@derive(Copy)
+priv struct Packing { weights: u64 = 4, bits: u64, nibbles: u64 = 3, fine: u64 = 0, scale: u32 = 1, delta: u32 = 0, centre: f64 }
+
+/// By the place of a format in k80.TILE_WORDS.
+priv const PACKINGS: [Packing; 9] = [
+    Packing { weights: 8, bits: 12, nibbles: 2, centre: 15.0 },
+    Packing { bits: 7, nibbles: 2, centre: 15.0 },
+    Packing { bits: 8, centre: 22.5 },
+    Packing { bits: 10, centre: 22.5 },
+    Packing { bits: 8, fine: 2, delta: 4, centre: 28.5 },
+    Packing { bits: 10, fine: 2, delta: 4, centre: 28.5 },
+    Packing { bits: 8, fine: 3, scale: 4, delta: 7, centre: 114.5 },
+    Packing { bits: 6, fine: 4, scale: 3, delta: 4, centre: 97.5 },
+    Packing { bits: 8, nibbles: 4, fine: 4, scale: 3, delta: 4, centre: 120.0 },
+]
+
+/// What turns a state into nibbles, by the step within four.
+priv const FACTORS: [(u32, u32); 4] = [(0xa4b0a0d3, 0xca260199), (0x56a38bfb, 0xe0a3bae7), (0x67bc822d, 0x30541ca5), (0xed744423, 0x6764aa37)]
+
+priv fn word_at(b: [u8], i: u64) -> u32 { std.bytes.load_u32_le(b, 4 * i) }
+
+priv fn nibbles(x: u32) -> u32 { x & 0x0f0f0f0f }
+
+/// The extra bits of four weights, a byte for each. `extra` are the words of a tile behind its ring.
+priv fn extra_bits(fine: u64, extra: [u8], step: u64) -> u32 {
+    if fine == 0 { return 0 }
+    if fine == 2 { return (word_at(extra, step / 4) >> (2 * (step % 4)).to_u32()) & 0x03030303 }
+    if fine == 4 { return (word_at(extra, step / 2) >> (4 * (step % 2)).to_u32()) & 0x0f0f0f0f }
+    // Three words for eight steps. Six of them take the low six bits of each byte, two a word. The rest is for the others.
+    let at = step / 8 * 3
+    match step % 8 {
+        6 => ((word_at(extra, at) >> 6) & 0x03030303) | ((word_at(extra, at + 1) >> 4) & 0x04040404),
+        7 => ((word_at(extra, at + 1) >> 7) & 0x01010101) | ((word_at(extra, at + 2) >> 5) & 0x06060606),
+        j => (word_at(extra, at + j / 2) >> (3 * (j % 2)).to_u32()) & 0x07070707,
+    }
+}
+
+priv fn put_bytes(mut out: [f32], at: u64, x: u32) {
+    for i in 0..4 { out[at + i] = ((x >> (8 * i).to_u32()) & 0xff).to_f32() }
+}
+
+/// The 16 by 16 levels of a tile, row by row.
+priv fn unpack(p: Packing, tile: [u8], mut out: [f32]) requires out.len() == 256 {
+    let ring = 8 * p.bits / p.weights
+    for step in 0..(256 / p.weights) {
+        // The state is the last 32 bits of the ring up to here, 24 in fq5p5. The ring starts with the high bit of word 0.
+        let end = (step + 1) * p.bits
+        let last = (end - 1) / 32
+        let pair = (word_at(tile, (last + ring - 1) % ring).to_u64() << 32) | word_at(tile, last).to_u64()
+        let state = ((pair >> (32 * (last + 1) - end)) & (if p.bits == 6 { 0xffffff } else { 0xffffffff })).to_u32()
+        let (first, second) = FACTORS[step % 4]
+        let a = state.wrapping_mul(first)
+        let b = state.wrapping_mul(second)
+        let sum = nibbles(a) + nibbles(a >> 4)
+        if p.weights == 8 {
+            put_bytes(mut out, 8 * step, sum)
+            put_bytes(mut out, 8 * step + 4, nibbles(b) + nibbles(b >> 4))
+            continue
+        }
+        if p.nibbles > 2 { sum += nibbles(b) }
+        if p.nibbles > 3 { sum += nibbles(b >> 4) }
+        put_bytes(mut out, 4 * step, p.scale * sum + p.delta * extra_bits(p.fine, tile[(4 * ring)..], step))
+    }
+}
+
+/// The Hadamard transform of 128 numbers in place, with its norm.
+priv fn transform(mut v: [f32]) requires v.len() == 128 {
+    let m: u64 = 1
+    while m < 128 {
+        for i in 0..128 { if i & m == 0 {
+            let a = v[i]
+            let b = v[i + m]
+            v[i] = a + b
+            v[i + m] = a - b
+        } }
+        m *= 2
+    }
+    for x in mut v { x *= std.f32.from_bits(0x3db504f3) }
+}
+
+priv fn signed(x: f32, signs: [u8], i: u64) -> f32 { if (signs[i / 8] >> (i % 8).to_u8()) & 1 == 1 { -x } else { x } }
+
+/// y = W x with the roundings of the compiled fitq_cpu.cpp. Of 16 products, the second eight are fused into the first.
+/// These eight sums are added one after the other in FP32, and the result joins an FP64 sum of the row. The centre comes
+/// off in FP64.
+priv fn project_original(w: Weights, matrix: u64, f: Format, x: [f32]) -> Vec<f32> {
+    let t = w.index.tensors[matrix]
+    let p = PACKINGS[f.code]
+    let input_signs = w.input_signs(matrix)
+    let turned = [signed(x[i], input_signs, i) for i in 0..t.inputs]
+    let total: f64 = 0.0
+    for b in 0..(t.inputs / 128) {
+        let part = turned.slice_mut(128 * b, 128 * (b + 1))
+        transform(mut part)
+        let sum: f64 = 0.0
+        for v in part { sum += v.to_f64() }
+        total += sum.to_f32().to_f64()
+    }
+    let centre = total * p.centre
+
+    let sums: Vec<f64> = Vec.filled(t.rows, 0.0)
+    let stream = w.data(matrix)
+    let bytes = 4 * f.words()
+    let level: [f32; 256] = [0.0; 256]
+    for i in 0..(t.inputs / 16) {
+        let low = std.simd.f32x8.load_slice(turned, 16 * i)
+        let high = std.simd.f32x8.load_slice(turned, 16 * i + 8)
+        for tile in 0..(t.rows / 16) {
+            let at = (i * (t.rows / 16) + tile) * bytes
+            unpack(p, stream[at..(at + bytes)], mut level)
+            for r in 0..16 {
+                let eight = std.simd.f32x8.mul(low, std.simd.f32x8.load_slice(level, 16 * r))
+                eight = std.simd.f32x8.fma(high, std.simd.f32x8.load_slice(level, 16 * r + 8), eight)
+                let sum: f32 = 0.0
+                for v in eight.to_array() { sum += v }
+                sums[16 * tile + r] += sum.to_f64()
+            }
+        }
+    }
+
+    let unit = std.f32.from_bits(UNITS[f.code]).to_f64()
+    let row_scales = w.row_scales(matrix)
+    let output_signs = w.output_signs(matrix)
+    let mask = w.mask(matrix)
+    let y = [((sums[r] - centre) * unit * std.f32.from_bits(word_at(row_scales, r)).to_f64()).to_f32() for r in 0..t.rows]
+    for b in 0..(t.rows / 128) { transform(mut y.slice_mut(128 * b, 128 * (b + 1))) }
+    for r in 0..t.rows { y[r] = if !mask.is_empty() && mask[r] == 0 { 0.0 } else { signed(y[r], output_signs, r) } }
+    y
+}
+
+/// The projections of the original engine's CPU side. It takes what `scalar` takes.
+priv fn originals(w: Weights, stage: Stage) -> Vec<Vec<f32>> fails { Fault } {
+    let out: Vec<Vec<f32>> = []
+    for c in stage.calls {
+        if c.matrix >= w.index.tensors.len() || c.input >= stage.inputs.len() { fail .Refused }
+        let t = w.index.tensors[c.matrix]
+        if stage.inputs[c.input].len() != t.inputs { fail .Refused }
+        let .Packed(f) = t.kind else { fail .Refused }
+        out.push(project_original(w, c.matrix, f, stage.inputs[c.input]))
+    }
+    out
+}
+
+/// The math between the stages has the same bits in both engines.
+priv layer Projector.Original(w: view Weights): Projector {
+    fn run(stage: Stage) -> Vec<Vec<f32>> fails { Fault } { originals(w, stage)? }
+    fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { Fault } { math_ref(op, rows, width, a, b, k)? }
+}
+
+/// Uses the host arithmetic of the original engine's CPU side without splitting projections or replacing the device.
+/// There is no way back, so that all numbers that a session keeps are of one kind.
+pub fn Model.enter_compat(mut m: Model) {
+    m.arithmetic = .Original
+}
+
+/// `trace` in the arithmetic of the original engine, the host's part and the projections together. The model is used up,
+/// so nobody goes on with it in this arithmetic.
+priv fn compat(move m: Model, w: Weights, runs: [str]) -> std.bytes.Bytes fails { Error } {
+    m.enter_compat()
+    provide { Projector.Original(w) } { trace(m, w, runs)? }
+}

@@ -1,0 +1,228 @@
+Offline scalar comparison, 2026-12-28. No checkpoint weights and no GPU.
+Published config and shapes, 40 layers, 29,664 tensors, pooled synthetic weights with seed 5.
+Feeds 5,262143 and 1000 in one session. Each trace is 33,812,480 bytes, FP32 little-endian.
+Each relative L2 distance divides by the norm of the named C++ reference array.
+The original engine alone decides acceptance. Top token must match and each distance must be below 0.0001.
+Result FAIL. Both score vectors and 27 of 88 cache arrays exceed the limit. Both top-20 lists match in order.
+First cache failure in zero-based layer 23. The maximum state error occurs at layer 39.
+
+Release run
+./fitq-decode trace config.json large/index large 5,262143 1000 > current.trace
+Compared with the independently saved pre-offload trace and each freshly compiled CPU control.
+The release, saved trace and the control with all arithmetic changes match byte for byte.
+The CLI was also exercised independently with --host, using the saved Blood trace for the trace step.
+It regenerated the fixture and all four C++ traces identically and returned failure against the original engine.
+
+SHA-256
+e058bd5018977fe82e4f08386ff212ea5aaad2ec0313ba5c8c93f22ceb4659d1  fitq-decode
+57f50b581f6effb1c833ead813d96c0d3de614444b5abbc03a3ad108c2efca04  config.json
+8e9a41b70799e1eb3cc11b68ed90f2d1e54d3a087ca1a7c4b187d1721ac20b92  layout.txt
+1bae3c4660dc60851f593628008843f04cf4024caff8d9295bd191e8173ce738  large/index
+5c1bf60585ac50c4991e6891f4dc38db179a906a6eeb21b37724db4bb611db6a  current.trace
+5c1bf60585ac50c4991e6891f4dc38db179a906a6eeb21b37724db4bb611db6a  decode.trace
+4fe7312660d05bcfbf96b0ad6030a9b929770a88c623a008c35eeb8f64b476ea  replay/original.bin
+f963249b02a3351cdb9e44fd4b786418ae16760450f362afa5698218cc273e2c  replay/ordered.bin
+94a897925a2ce094f07af8f8bfbf73229cf5f8e5dd4f5a73aae9a04bed23c8f4  replay/explicit.bin
+5c1bf60585ac50c4991e6891f4dc38db179a906a6eeb21b37724db4bb611db6a  replay/matched.bin
+8b63aa0180619cca9e3a8e69bc119b9716519b50188cb3e22528afd86632e914  published.py
+88e5acb7d5ed5e6e1f62c05bb0bf6e221273a5b839500cfed5f683f0aead0050  reference.py
+649cdf11caf12829758958f2ae76dec3bb25d0aee60b7897334b72423da4c204  host.py
+ccb9d3aa6ca7f92432214415bfd115f5106d39eba41c3175feae0cb397ff3878  hostmath/package.blood
+fbc563ce6f6ab77f34df40b728d70f1a49c6f40ecf3b9e3b83170d415a7a0193  hostmath/functions.blood
+793a3e410989e32afc7f80653af372102ea87f18a75297724a93af71fb2b9aad  order.py
+f7a008b0ab0d90ee920b6ef7ee8df4b0630bf8d551cd2ecc9910e19c342b2795  k80_engine.cc
+
+C++ comparisons from published.py --host, excluding the replay timings
+Blood against the original C++ engine
+  scores after run 1: distance 0.000199637, best token 224719 and 224719, best 20 the same
+  scores after run 2: distance 0.000206094, best token 38729 and 38729, best 20 the same
+  layer 23 state: distance 0.000104075 exceeds the limit
+  layer 24 state: distance 0.000111066 exceeds the limit
+  layer 25 state: distance 0.000117096 exceeds the limit
+  layer 26 state: distance 0.000129262 exceeds the limit
+  layer 28 state: distance 0.000134322 exceeds the limit
+  layer 29 state: distance 0.000148805 exceeds the limit
+  layer 30 state: distance 0.00014859 exceeds the limit
+  layer 30 filter: distance 0.000102356 exceeds the limit
+  layer 31 state: distance 0.000155519 exceeds the limit
+  layer 31 filter: distance 0.000107833 exceeds the limit
+  layer 32 keys: distance 0.000113647 exceeds the limit
+  layer 32 values: distance 0.000112257 exceeds the limit
+  layer 33 state: distance 0.000167411 exceeds the limit
+  layer 33 filter: distance 0.000116835 exceeds the limit
+  layer 34 state: distance 0.000175874 exceeds the limit
+  layer 34 filter: distance 0.000126163 exceeds the limit
+  layer 35 state: distance 0.0002007 exceeds the limit
+  layer 35 filter: distance 0.000139021 exceeds the limit
+  layer 36 keys: distance 0.000152257 exceeds the limit
+  layer 36 values: distance 0.00014562 exceeds the limit
+  layer 36 index: distance 0.000145281 exceeds the limit
+  layer 37 state: distance 0.00020921 exceeds the limit
+  layer 37 filter: distance 0.00014638 exceeds the limit
+  layer 38 state: distance 0.000242001 exceeds the limit
+  layer 38 filter: distance 0.000165532 exceeds the limit
+  layer 39 state: distance 0.000247935 exceeds the limit
+  layer 39 filter: distance 0.00016587 exceeds the limit
+  largest distance in scores: 0.000206094 (scores after run 2)
+  largest distance in state: 0.000247935 (layer 39 state)
+  largest distance in filter: 0.00016587 (layer 39 filter)
+  largest distance in keys: 0.000152257 (layer 36 keys)
+  largest distance in values: 0.00014562 (layer 36 values)
+  largest distance in index: 0.000145281 (layer 36 index)
+Control only, Blood against C++ with sm_37 projection order
+  scores after run 1: distance 0.000226491, best token 224719 and 224719, best 20 the same
+  scores after run 2: distance 0.000206423, best token 38729 and 38729, best 20 the same
+  layer 23 state: distance 0.000107496 exceeds the limit
+  layer 24 state: distance 0.000113608 exceeds the limit
+  layer 25 state: distance 0.000119084 exceeds the limit
+  layer 26 state: distance 0.000135309 exceeds the limit
+  layer 28 state: distance 0.000141506 exceeds the limit
+  layer 29 state: distance 0.000151153 exceeds the limit
+  layer 29 filter: distance 0.000102682 exceeds the limit
+  layer 30 state: distance 0.000153104 exceeds the limit
+  layer 30 filter: distance 0.000105443 exceeds the limit
+  layer 31 state: distance 0.000161277 exceeds the limit
+  layer 31 filter: distance 0.000110147 exceeds the limit
+  layer 32 keys: distance 0.000101329 exceeds the limit
+  layer 32 values: distance 0.000118743 exceeds the limit
+  layer 33 state: distance 0.000166614 exceeds the limit
+  layer 33 filter: distance 0.000117858 exceeds the limit
+  layer 34 state: distance 0.000185159 exceeds the limit
+  layer 34 filter: distance 0.000128164 exceeds the limit
+  layer 35 state: distance 0.000204913 exceeds the limit
+  layer 35 filter: distance 0.000141582 exceeds the limit
+  layer 36 keys: distance 0.000143326 exceeds the limit
+  layer 36 values: distance 0.000144303 exceeds the limit
+  layer 36 index: distance 0.000148038 exceeds the limit
+  layer 37 state: distance 0.000214798 exceeds the limit
+  layer 37 filter: distance 0.000148297 exceeds the limit
+  layer 38 state: distance 0.000249512 exceeds the limit
+  layer 38 filter: distance 0.000168411 exceeds the limit
+  layer 39 state: distance 0.000254858 exceeds the limit
+  layer 39 filter: distance 0.000171675 exceeds the limit
+  largest distance in scores: 0.000226491 (scores after run 1)
+  largest distance in state: 0.000254858 (layer 39 state)
+  largest distance in filter: 0.000171675 (layer 39 filter)
+  largest distance in keys: 0.000143326 (layer 36 keys)
+  largest distance in values: 0.000144303 (layer 36 values)
+  largest distance in index: 0.000148038 (layer 36 index)
+  ordered: outside limit, identical bytes: False
+Control only, Blood against C++ with sm_37 order and explicit host FMAs
+  scores after run 1: distance 0.00022441, best token 224719 and 224719, best 20 the same
+  scores after run 2: distance 0.000229494, best token 38729 and 38729, best 20 the same
+  layer 23 state: distance 0.000113925 exceeds the limit
+  layer 24 state: distance 0.000124474 exceeds the limit
+  layer 25 state: distance 0.00012854 exceeds the limit
+  layer 26 state: distance 0.000147963 exceeds the limit
+  layer 26 filter: distance 0.000100473 exceeds the limit
+  layer 28 state: distance 0.000150011 exceeds the limit
+  layer 28 filter: distance 0.000105682 exceeds the limit
+  layer 29 state: distance 0.000166671 exceeds the limit
+  layer 29 filter: distance 0.000111098 exceeds the limit
+  layer 30 state: distance 0.000168435 exceeds the limit
+  layer 30 filter: distance 0.000115654 exceeds the limit
+  layer 31 state: distance 0.000174552 exceeds the limit
+  layer 31 filter: distance 0.000122045 exceeds the limit
+  layer 32 keys: distance 0.000119107 exceeds the limit
+  layer 32 values: distance 0.000121342 exceeds the limit
+  layer 32 index: distance 0.000110122 exceeds the limit
+  layer 33 state: distance 0.000191101 exceeds the limit
+  layer 33 filter: distance 0.000132584 exceeds the limit
+  layer 34 state: distance 0.000209094 exceeds the limit
+  layer 34 filter: distance 0.000141469 exceeds the limit
+  layer 35 state: distance 0.000238994 exceeds the limit
+  layer 35 filter: distance 0.00015722 exceeds the limit
+  layer 36 keys: distance 0.000153944 exceeds the limit
+  layer 36 values: distance 0.000160036 exceeds the limit
+  layer 36 index: distance 0.000158167 exceeds the limit
+  layer 37 state: distance 0.000226224 exceeds the limit
+  layer 37 filter: distance 0.00016071 exceeds the limit
+  layer 38 state: distance 0.000266974 exceeds the limit
+  layer 38 filter: distance 0.00018417 exceeds the limit
+  layer 39 state: distance 0.000279807 exceeds the limit
+  layer 39 filter: distance 0.000184217 exceeds the limit
+  largest distance in scores: 0.000229494 (scores after run 2)
+  largest distance in state: 0.000279807 (layer 39 state)
+  largest distance in filter: 0.000184217 (layer 39 filter)
+  largest distance in keys: 0.000153944 (layer 36 keys)
+  largest distance in values: 0.000160036 (layer 36 values)
+  largest distance in index: 0.000158167 (layer 36 index)
+  explicit: outside limit, identical bytes: False
+ok: built hostmath -> libhostmath.so
+Control only, Blood against C++ with both changes and Blood exp, log1p, tanh
+  scores after run 1: distance 0, best token 224719 and 224719, best 20 the same
+  scores after run 2: distance 0, best token 38729 and 38729, best 20 the same
+  largest distance in scores: 0 (scores after run 2)
+  largest distance in state: 0 (layer 9 state)
+  largest distance in filter: 0 (layer 9 filter)
+  largest distance in keys: 0 (layer 7 keys)
+  largest distance in values: 0 (layer 7 values)
+  largest distance in index: 0 (layer 7 index)
+  matched: within limit, identical bytes: True
+AssertionError: Blood against original C++: scores after run 2: 0.000206094 >= 0.0001, layer 39 state: 0.000247935 >= 0.0001, layer 39 filter: 0.00016587 >= 0.0001, layer 36 keys: 0.000152257 >= 0.0001, layer 36 values: 0.00014562 >= 0.0001, layer 36 index: 0.000145281 >= 0.0001
+
+Layer 0 only. All three tokens, same projections and explicit fused multiply-adds as explicit.bin.
+For each configuration call Streams.read, Weights.mats(gdp_calls) and Forward.gdp in the C++ engine.
+Count FP32 words unequal to the Blood trace in the resulting 196,608 state and 50,688 filter values.
+1 selects the corresponding Blood function and 0 uses the system math library.
+Blood sigmoid exp=0 decay exp=0 decay log1p=0: 78992 state and 0 filter words differ
+Blood sigmoid exp=1 decay exp=0 decay log1p=0: 44043 state and 0 filter words differ
+Blood sigmoid exp=0 decay exp=1 decay log1p=0: 58630 state and 0 filter words differ
+Blood sigmoid exp=1 decay exp=1 decay log1p=0: 0 state and 0 filter words differ
+Blood sigmoid exp=0 decay exp=0 decay log1p=1: 78992 state and 0 filter words differ
+Blood sigmoid exp=1 decay exp=0 decay log1p=1: 44043 state and 0 filter words differ
+Blood sigmoid exp=0 decay exp=1 decay log1p=1: 58630 state and 0 filter words differ
+Blood sigmoid exp=1 decay exp=1 decay log1p=1: 0 state and 0 filter words differ
+
+Direct release measurement, elapsed time from the shell and independent array-by-array verification
+real	15m29.797s
+user	15m20.682s
+sys	0m1.365s
+Each reference below is compared to current.trace. Only original.bin determines the overall result.
+5c1bf60585ac50c4991e6891f4dc38db179a906a6eeb21b37724db4bb611db6a current.trace
+
+4fe7312660d05bcfbf96b0ad6030a9b929770a88c623a008c35eeb8f64b476ea replay/original.bin
+score 1 relative L2 0.00019963676 ordered top 20 match True winners 224719 224719
+score 2 relative L2 0.000206093613 ordered top 20 match True winners 38729 38729
+first nonidentical cache array state 0 3.085247840923438e-06
+max state relative L2 0.000247934915 at layer 39
+max filter relative L2 0.000165870373 at layer 39
+max keys relative L2 0.000152256673 at layer 36
+max values relative L2 0.000145619734 at layer 36
+max index relative L2 0.000145280955 at layer 36
+29 of 90 arrays outside limit FAIL
+first cache failure state 23 0.00010407547346267452
+
+f963249b02a3351cdb9e44fd4b786418ae16760450f362afa5698218cc273e2c replay/ordered.bin
+score 1 relative L2 0.000226490952 ordered top 20 match True winners 224719 224719
+score 2 relative L2 0.000206423135 ordered top 20 match True winners 38729 38729
+first nonidentical cache array state 0 9.393085094205756e-08
+max state relative L2 0.000254858435 at layer 39
+max filter relative L2 0.000171675329 at layer 39
+max keys relative L2 0.000143326201 at layer 36
+max values relative L2 0.000144302758 at layer 36
+max index relative L2 0.00014803804 at layer 36
+30 of 90 arrays outside limit FAIL
+first cache failure state 23 0.0001074964610384767
+
+94a897925a2ce094f07af8f8bfbf73229cf5f8e5dd4f5a73aae9a04bed23c8f4 replay/explicit.bin
+score 1 relative L2 0.000224410362 ordered top 20 match True winners 224719 224719
+score 2 relative L2 0.0002294944 ordered top 20 match True winners 38729 38729
+first nonidentical cache array state 0 4.948892124363275e-08
+max state relative L2 0.000279807306 at layer 39
+max filter relative L2 0.000184217229 at layer 39
+max keys relative L2 0.000153944458 at layer 36
+max values relative L2 0.000160036274 at layer 36
+max index relative L2 0.000158167247 at layer 36
+33 of 90 arrays outside limit FAIL
+first cache failure state 23 0.0001139247429349697
+
+5c1bf60585ac50c4991e6891f4dc38db179a906a6eeb21b37724db4bb611db6a replay/matched.bin
+score 1 relative L2 0 ordered top 20 match True winners 224719 224719
+score 2 relative L2 0 ordered top 20 match True winners 38729 38729
+max state relative L2 0 at layer 39
+max filter relative L2 0 at layer 39
+max keys relative L2 0 at layer 36
+max values relative L2 0 at layer 36
+max index relative L2 0 at layer 36
+0 of 90 arrays outside limit PASS

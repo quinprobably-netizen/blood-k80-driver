@@ -1,0 +1,5 @@
+Package {
+    name: "camp2_launch"
+    entry: "camp2_launch.main"
+    deps: [Dep { name: "dispatch", caps: [] }, Dep { name: "submission", caps: [] }]
+}

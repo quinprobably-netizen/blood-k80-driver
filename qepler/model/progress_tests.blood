@@ -1,0 +1,76 @@
+namespace qmodel
+
+// What the command line cannot show. verify_progress.py checks the records of real runs.
+
+priv fn one(matrix: u64) -> decode.Stage { decode.Stage { inputs: [], calls: [decode.Call { matrix, input: 0 }] } }
+
+priv fn done(projections: u64) -> Work { Work { projections, placed: 0, evicted: 0, checked_rows: 0, sent: 100 * projections } }
+
+test "layers behind the last row share it, and the output head has its own" {
+    provide { std.sys.Host, Recorder } {
+        let dir = std.r#test.TempDir.with_prefix("qmodel-progress-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("progress")?
+        let .Some(m) = Meter.open(path) else { assert false; return }
+        // 70 layers with one matrix each, then the head.
+        m.layers = 70
+        m.uses = [Use { layer: l + 1, stage: 1, routed: false } for l in 0..71]
+        for id in 0..71 {
+            m.stage(one(id))
+            assert m.at.layer == id + 1 && m.at.stage == 1 && m.at.calls == 1
+            m.count(done(id + 1), 50)
+            m.staged()
+            m.host()
+        }
+        for row in 0..65 { assert m.rows[row].projections == (if row == 63 { 7u64 } else { 1 }) }
+        assert m.stages == 71 && m.sent == 7100 && m.pace == 50
+        m.end(0)
+        let kept = std.sys.Fs.read(path)?
+        assert kept.len() == 2 * SLOT && 8 * m.words.len() == 3336 && 3336 <= SLOT
+        // One record at the start, two for each stage and one at the end.
+        assert m.number == 144 && m.fd >= 0
+        // The file is not new any more.
+        assert Meter.open(path) is .None
+    }
+}
+
+test "every packed matrix of a network belongs to one stage, and only experts have no name" {
+    let f = decode.Fixture.make(174, [12, 48])?
+    let (w, model) = f.load()?
+    defer decode.Weights.close(move w)
+    provide { std.sys.Host, Recorder } {
+        let dir = std.r#test.TempDir.with_prefix("qmodel-progress-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(m) = Meter.open(dir.join("progress")?) else { assert false; return }
+        m.plan(model.plan, w.index.tensors.len(), 3, 2)
+        // The layers have 7, 5, 14 and 15 projections for a token.
+        assert m.layers == 4 && m.planned == 3 * 41 + 2
+        for id in 0..w.index.tensors.len() {
+            let t = w.index.tensors[id].clone()
+            assert (t.kind is .Packed(_)) == (m.uses[id].layer != 0)
+            assert m.uses[id].routed == w.index.names[id].contains(".experts.")
+            m.stage(one(id))
+            m.call(0, id, t)
+            assert m.at.rows == t.rows && (m.at.matrix == 0) == m.uses[id].routed && (m.at.matrix == 0 || m.at.matrix == id + 1)
+        }
+        // A stage that asks for something else is refused later. It must not hurt here.
+        m.stage(one(1 << 40))
+        m.stage(decode.Stage { inputs: [], calls: [] })
+        assert m.at.layer == 0 && m.at.calls == 0
+    }
+}
+
+test "without a file nothing is counted" {
+    provide { Recorder } {
+        let m = Meter.off()
+        m.enter(.Open)
+        m.stage(one(0))
+        m.count(done(5), 50)
+        m.staged()
+        m.step(128)
+        m.stop()
+        m.end(3)
+        assert m.number == 0 && m.stages == 0 && m.work.projections == 0 && m.written == 0 && m.stopped is .None
+        assert m.words.is_empty() && m.rows.is_empty() && m.spent.is_empty()
+    }
+}

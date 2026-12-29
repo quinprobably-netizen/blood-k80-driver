@@ -1,0 +1,90 @@
+$ bash qepler/image/check.sh --release --faults --table --driver libnvidia-ptxjitcompiler.so.470.256.02
+ok: built fitq37.main -> ../fitq37
+image: 57896 bytes, sha256 d69e05f92a48e4ade1376504d29bcb96ed1c308b577a4b018214fb02b7b8f2d5
+container: ok (0.0 s)
+abi: ok (0.0 s)
+assembler: ok (0.0 s)
+code: ok (0.0 s)
+waits: ok (0.3 s)
+host: ok (0.0 s)
+driver: ok (0.0 s)
+pins: ok (0.0 s)
+run: ok (20.7 s)
+after	BRA	any	any	any	16	2	2843	same families
+after	EXIT	any	any	any	16	15	837	same families
+first	arithmetic	any	any	any	17	12	280	same families
+read	ISETP	predicate	BRA	guard	34	12	1478	same families
+read	ISETP	predicate	EXIT	guard	14	12	351	same families
+read	ISETP	predicate	arithmetic	guard	133	13	4148	same families
+read	ISETP	predicate	load	guard	33	13	624	same families
+read	S2R	register	ISETP	operand	167	9	286	same families
+read	S2R	register	arithmetic	operand	27	9	351	same families
+read	SHFL	register	SHFL	exchanged	26	24	7	same kinds, few examples
+read	SHFL	register	arithmetic	operand	26	16	9391	same families
+read	arithmetic	carry	arithmetic	carry	14	13	3620	same families
+read	arithmetic	register	ISETP	operand	10	9	5211	same families
+read	arithmetic	register	SHFL	exchanged	10	9	8309	same families
+read	arithmetic	register	SHFL	lane	137	9	132	same families
+read	arithmetic	register	arithmetic	operand	10	9	133564	same families
+read	arithmetic	register	load	address	10	9	1700	same families
+read	arithmetic	register	store	address	132	9	1183	same families
+read	arithmetic	register	store	data	10	9	2395	same families
+read	load	register	SHFL	exchanged	72	49	9	same kinds, few examples
+read	load	register	arithmetic	operand	42	25	20587	same families
+reuse	BRA	predicate	ISETP	guard	28	3	1027	same families
+reuse	EXIT	predicate	ISETP	guard	26	16	331	same families
+reuse	ISETP	register	SHFL	operand	5	0	3372	as before arithmetic
+reuse	ISETP	register	arithmetic	operand	2	0	3372	same families
+reuse	ISETP	register	load	operand	6	0	133	same families
+reuse	SHFL	register	SHFL	exchanged	35	15	2604	as before arithmetic
+reuse	SHFL	register	arithmetic	exchanged	25	15	2604	same families
+reuse	SHFL	register	arithmetic	lane	433	15	72	same families
+reuse	SHFL	register	load	exchanged	825	15	2604	as before arithmetic
+reuse	arithmetic	carry	arithmetic	carry	1	0	2978	same families
+reuse	arithmetic	register	SHFL	operand	5	0	10434	same families
+reuse	arithmetic	register	arithmetic	operand	1	0	130582	same families
+reuse	arithmetic	register	load	operand	17	0	8588	same families
+reuse	load	register	SHFL	address	37	15	2492	as before arithmetic
+reuse	load	register	arithmetic	address	25	15	2492	same families
+rewrite	ISETP	predicate	ISETP	result	40	13	5679	same families
+rewrite	S2R	register	SHFL	result	479	9	226	as before arithmetic
+rewrite	S2R	register	arithmetic	result	200	9	226	same families
+rewrite	SHFL	register	SHFL	result	33	16	6928	as before arithmetic
+rewrite	SHFL	register	arithmetic	result	26	16	6928	same families
+rewrite	arithmetic	carry	arithmetic	result	15	13	2323	same families
+rewrite	arithmetic	register	SHFL	result	19	9	4281	same families
+rewrite	arithmetic	register	arithmetic	result	10	9	73516	same families
+rewrite	arithmetic	register	load	result	19	9	3728	same families
+rewrite	load	register	SHFL	result	121	25	4525	as before arithmetic
+rewrite	load	register	arithmetic	result	52	25	4525	same families
+rewrite	load	register	load	result	517	25	4525	as before arithmetic
+fault: cut off by a byte: noticed by container, assembler, code, waits, host, driver
+fault: a byte too long: noticed by container, assembler, code, waits, driver
+fault: for another card (sm_35): noticed by container, abi, assembler, code, waits, driver
+fault: of another ABI: noticed by container, abi, assembler, code, waits
+fault: of a newer toolkit: noticed by container, abi, assembler, code, waits
+fault: a symbol that names the next section: noticed by container, assembler, code, waits, driver
+fault: a symbol that is no entry point: noticed by container, assembler, code, waits, driver
+fault: a symbol of the wrong size: noticed by container, assembler, code, waits
+fault: code that belongs to another symbol: noticed by container, assembler, code, waits
+fault: too few registers in the section only: noticed by container, assembler, code, waits
+fault: too few registers in both places: noticed by code
+fault: an argument at another offset: noticed by container, abi, assembler, code, waits
+fault: a pointer of four bytes: noticed by abi, assembler, code
+fault: two arguments with each other's position: noticed by container, abi, assembler, code, waits
+fault: fewer bytes of arguments: noticed by container, abi, assembler, code, waits
+fault: an EXIT that the list has elsewhere: noticed by code
+fault: a read of the block number that the list has elsewhere: noticed by code
+fault: two kernels under each other's name: noticed by run
+fault: a branch to the first instruction of a group: noticed by code
+fault: a branch into another kernel: noticed by code, waits
+fault: the block's height never looked at: noticed by run
+fault: an exchange with one cycle to its result: noticed by waits
+fault: the first instruction too early: noticed by waits
+fault: an instruction of the next generation: noticed by code, waits
+fault: a load through an odd register: noticed by code
+fault: a constant that nobody sets: noticed by code
+fault: a join without a place to join: noticed by code
+fault: an exchange under another mask: noticed by code
+PASSED
+exit 0

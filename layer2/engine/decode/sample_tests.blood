@@ -1,0 +1,54 @@
+namespace decode
+
+test "the numbers of MT19937" {
+    // From std::mt19937: the first three, the 10,000th, and two of generate_canonical<double, 53>.
+    for (seed, first, far, units) in [
+        (0u32, [2357136044u32, 2546248239, 3071714933], 1543171712u32, [0x3fe2f89545f18fe1u64, 0x3feb04399816e2d5]),
+        (5489, [3499211612, 581869302, 3890346734], 4123659995, [0x3fc1574f7b6848de, 0x3feab863ef3cfc3f]),
+        (4294967295, [419326371, 479346978, 3918654476], 1117955853, [0x3fbc92412218fe6a, 0x3fe2019588fd323e]),
+    ] {
+        let r = Twister.new(seed)
+        let u = r.clone()
+        for i in 0..3 { assert r.next() == first[i] }
+        for _ in 3..9999 { let _ = r.next() }
+        assert r.next() == far
+        for i in 0..2 { assert u.unit().to_bits() == units[i] }
+    }
+}
+
+test "the best tokens, equal ones by number" {
+    let scores: Vec<f32> = [1.0, 5.0, 3.0, 5.0, -2.0, 3.0]
+    assert best(scores, 4) == [1u32, 3, 2, 5]
+    assert best(scores, 1) == [1u32]
+    assert best(scores, 9) == [1u32, 3, 2, 5, 0, 4]
+}
+
+test "a choice without a choice draws nothing" {
+    let scores: Vec<f32> = [1.0, 5.0, 3.0, 5.0]
+    let r = Twister.new(1)
+    let untouched = r.clone()
+    assert choose(scores, Choice {}, mut r) == 1
+    assert choose(scores, Choice { temperature: 1.0, top_p: 0.1 }, mut r) == 1
+    assert r.at == untouched.at && r.words == untouched.words
+    let _ = choose(scores, Choice { temperature: 1.0 }, mut r)
+    assert r.at == 2
+}
+
+test "top-p counts before the temperature" {
+    // Plain shares 0.5, 0.3, 0.2. With 0.75 the third is out, however warm it gets.
+    let scores = [std.f32.ln(p) for p in [0.2f32, 0.5, 0.3]]
+    let r = Twister.new(9)
+    let seen: Vec<u64> = [0, 0, 0]
+    for _ in 0..4000 { seen[choose(scores, Choice { temperature: 2.0, top_p: 0.75 }, mut r).to_u64()] += 1 }
+    assert seen[0] == 0
+    // Roots of 0.5 and 0.3: 2254 of 4000. Four deviations are 126.
+    assert seen[1] > 2128 && seen[1] < 2380
+}
+
+test "only the best twenty can be chosen" {
+    let scores: Vec<f32> = Vec.filled(100, 0.0)
+    let r = Twister.new(4)
+    let most: u32 = 0
+    for _ in 0..500 { most = std.num.max(most, choose(scores, Choice { temperature: 1.0 }, mut r)) }
+    assert most == 19
+}

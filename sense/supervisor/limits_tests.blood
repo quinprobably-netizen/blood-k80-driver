@@ -1,0 +1,68 @@
+namespace supervisor
+
+priv fn healthy() -> [Reading; 2] {
+    let r = Reading {
+        celsius: 49, milliwatts: 65000, limit: 103000, graphics_mhz: 562, memory_mhz: 2505,
+        corrected: 0, uncorrected: 0, pending: 0
+    }
+    [r, Reading { celsius: 40, milliwatts: 75000, limit: 117000, corrected: DIE1_SAMPLE_SBE, ..r }]
+}
+
+priv fn refused(rows: [Reading]) -> bool { (try check(rows, [0, DIE1_SAMPLE_SBE])) is .Err(_) }
+
+/// One field of one die changed from a healthy sample.
+priv fn with(die: u64, change: (mut Reading) -> ()) -> bool {
+    let rows = healthy()
+    change(mut rows[die])
+    refused(rows)
+}
+
+test "a healthy sample passes" {
+    assert !refused(healthy())
+    assert !refused([Reading { celsius: 69, milliwatts: 96900, ..healthy()[0] }, Reading { celsius: 69, milliwatts: 110000, ..healthy()[1] }])
+}
+
+test "two dies or nothing" {
+    assert refused([])
+    assert refused([healthy()[0]])
+    assert refused([healthy()[0], healthy()[1], healthy()[1]])
+    assert refused([healthy()[1], healthy()[0]])
+}
+
+test "each limit, at its edge" {
+    assert with(0) { r => r.celsius = 70 }
+    assert with(1) { r => r.celsius = 70 }
+    assert with(0) { r => r.milliwatts = 97000 }
+    assert with(1) { r => r.milliwatts = 111000 }
+    assert with(0) { r => r.limit = 102999 }
+    assert with(0) { r => r.limit = 117000 }
+    assert with(1) { r => r.limit = 116000 }
+    assert with(0) { r => r.graphics_mhz = 563 }
+    assert with(1) { r => r.memory_mhz = 2506 }
+    assert with(0) { r => r.corrected = 1 }
+    assert with(1) { r => r.corrected = DIE1_SAMPLE_SBE ^ 1 }
+    assert with(1) { r => r.corrected = 2 }
+    assert with(0) { r => r.uncorrected = 1 }
+    assert with(1) { r => r.uncorrected = 1 }
+    assert with(0) { r => r.pending = 1 }
+}
+
+test "the board limit is lower than both die limits together" {
+    let rows = healthy()
+    rows[0].milliwatts = 96500
+    rows[1].milliwatts = 110499
+    assert !refused(rows)
+    rows[1].milliwatts = 110500
+    assert refused(rows)
+}
+
+test "a call that succeeds and writes nothing is refused" {
+    assert with(0) { r => r.celsius = 0 }
+    assert with(0) { r => r.milliwatts = 0 }
+    assert with(1) { r => r.limit = 0 }
+    assert with(1) { r => r.graphics_mhz = 0 }
+    assert with(0) { r => r.memory_mhz = 0 }
+    assert with(0) { r => r.corrected = nvml.HOLLOW_COUNT }
+    assert with(1) { r => r.uncorrected = nvml.HOLLOW_COUNT }
+    assert with(1) { r => r.pending = nvml.HOLLOW }
+}

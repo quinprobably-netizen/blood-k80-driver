@@ -1,0 +1,382 @@
+namespace decode
+
+// Tokens through the network, in the order of inference.hpp of the K80 engine. A token has three residual streams. The
+// mixer and the routed experts both read what was there before the mixer. Only the shared expert reads after it.
+//
+// The projections of a layer go out in five stages, for all tokens of a group together:
+//   1  inputs of the mixer, down to the experts' width    2  first matrix of the chosen experts
+//   3  output of the mixer, second matrix of the experts   4  up from the experts, first matrix of the shared expert
+//   5  second matrix of the shared expert
+
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    /// No token, or one that is not in the vocabulary.
+    Token
+    /// More tokens than the session has room for.
+    Context
+    /// The projector gave up in this stage, or in the math for its inputs. Stage 0 of the layer after the last is the output
+    /// head.
+    Projection { layer: u64, stage: u64, fault: Fault }
+    /// The projector answered with the wrong number of values, with one that is not finite, or with an order that is none.
+    Answer { layer: u64, stage: u64 }
+    /// The host side came to something that is not finite. After the last layer the readout did.
+    Numbers { layer: u64 }
+    /// Nothing to choose the next token from.
+    Scores
+    /// No such mark, or none can be made with this ID or at this position.
+    Mark
+}
+
+/// A plan with the small tensors as FP32. The large ones stay in the files.
+pub struct Model {
+    pub plan: Plan
+    /// By number of the tensor. Empty for one that is read from the file.
+    priv values: Vec<Vec<f32>>
+    /// How the host rounds. Only `compat` and `enter_parity` change it.
+    priv arithmetic: Arithmetic
+    /// Whether each projection is asked for in two parts. Only `enter_parity` changes it.
+    priv parity: bool
+}
+
+pub fn Model.load(config: Config, w: Weights) -> Model fails { Unusable } {
+    let plan = Plan.of(config, w.index)?
+    let values: Vec<Vec<f32>> = []
+    for i in 0..w.index.tensors.len() {
+        let t = w.index.tensors[i]
+        let small = !(t.kind is .Packed(_)) && t.inputs <= 4
+        let v = if small { w.numbers(i, 0, t.rows * t.inputs) } else { [] }
+        if !finite(v) { fail Unusable { what: "${w.index.names[i]}: not finite" } }
+        values.push(v)
+    }
+    Model { plan, values, arithmetic: .Native, parity: false }
+}
+
+/// The files of a model by their paths. Close the weights.
+pub fn load(config: str, index: str, root: str) -> (Weights, Model) needs { std.sys.Fs } fails { Unusable } {
+    let c = Config.parse(read(config)?)?
+    let w = Weights.open(Index.parse(read(index)?)?, root)?
+    let m = Model.load(c, w) catch { Unusable { what } => {
+        w.close()
+        fail Unusable { what }
+    } }
+    (w, m)
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Unusable } {
+    std.sys.Fs.read_text(path) catch { _ => fail Unusable { what: "$path: cannot be read" } }
+}
+
+priv struct Streams { lanes: Vec<Vec<f32>> }
+
+/// The weighted sum of the streams, normed.
+priv fn Streams.read(s: Streams, how: Arithmetic, logits: [f32], weight: [f32], eps: f32, layer: u64, stage: u64) -> Vec<f32> needs { Projector } fails { Error } {
+    let x: Vec<f32> = Vec.filled(weight.len(), 0.0)
+    for j in 0..s.lanes.len() { add_scaled(mut x, sigmoid_by(how, logits[j]), s.lanes[j]) }
+    rms(mut x, weight, weight.len(), eps, layer, stage)?
+    x
+}
+
+priv fn Streams.write(mut s: Streams, how: Arithmetic, y: [f32], retention: [f32], write: [f32], forget: f32) {
+    for j in 0..s.lanes.len() {
+        let keep = multiply_add(how, -forget, sigmoid_by(how, -retention[j]), 1.0)
+        let gain = 2.0 * sigmoid_by(how, write[j])
+        for i in 0..y.len() { s.lanes[j][i] = multiply_add(how, keep, s.lanes[j][i], gain * y[i]) }
+    }
+}
+
+/// Runs a stage that has finite numbers in it, and believes nothing of the answer.
+priv fn project(m: Model, w: Weights, stage: Stage, layer: u64, number: u64) -> Vec<Vec<f32>> needs { Projector } fails { Error } {
+    for x in stage.inputs { if !finite(x) { fail .Numbers { layer } } }
+    let out = answers(m, w, stage) catch { fault => fail .Projection { layer, stage: number, fault } }
+    if out.len() != stage.calls.len() { fail .Answer { layer, stage: number } }
+    for i in 0..out.len() {
+        if out[i].len() != w.index.tensors[stage.calls[i].matrix].rows || !finite(out[i]) { fail .Answer { layer, stage: number } }
+    }
+    out
+}
+
+/// A causal filter of four taps over one channel after the other, then x * sigmoid(x).
+priv fn filter(how: Arithmetic, mut x: [f32], mut before: [f32], taps: [f32]) {
+    for i in 0..x.len() {
+        let z = 3 * i
+        let t = 4 * i
+        let u = multiply_add(how, taps[t], before[z], taps[t + 1] * before[z + 1])
+        u = multiply_add(how, taps[t + 2], before[z + 2], u)
+        u = multiply_add(how, taps[t + 3], x[i], u)
+        before[z] = before[z + 1]
+        before[z + 1] = before[z + 2]
+        before[z + 2] = x[i]
+        x[i] = u * sigmoid_by(how, u)
+    }
+}
+
+/// state += key * beta * (value - key * state)
+priv fn update(mut state: [f32], key: [f32], value: [f32], beta: f32) {
+    let n = value.len()
+    let delta: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..key.len() { add_scaled(mut delta, key[i], state[(i * n)..((i + 1) * n)]) }
+    for j in 0..n { delta[j] = beta * (value[j] - delta[j]) }
+    for i in 0..key.len() { add_scaled(mut state[(i * n)..((i + 1) * n)], key[i], delta) }
+}
+
+/// The Gated DeltaProduct of one token: forget, take in the updates, read with the query. Gives the input of the output
+/// projection. `h` is the draft of layer `l`.
+priv fn delta_product(m: Model, w: Weights, p: Recurrent, l: u64, mut h: History, x: [f32], mut query: Vec<f32>, mut key: Vec<f32>, mut value: Vec<f32>, gate: Vec<f32>) -> Vec<f32>
+    needs { Projector } fails { Error } {
+    let c = m.plan.config
+    let how = m.arithmetic
+    let taps = m.values[p.filter].view_of()
+    let beta = w.times(p.beta, x)
+    let decay = w.times(p.decay, x)
+    let kn = c.state_key
+    let vn = c.state_value
+    let size = kn * vn
+    let keys_at = query.len()
+    let values_at = keys_at + key.len()
+    filter(how, mut query, mut h.filter.slice_mut(0, 3 * keys_at), taps[0..(4 * keys_at)])
+    filter(how, mut key, mut h.filter.slice_mut(3 * keys_at, 3 * values_at), taps[(4 * keys_at)..(4 * values_at)])
+    filter(how, mut value, mut h.filter.slice_mut(3 * values_at, h.filter.len()), taps[(4 * values_at)..])
+    let out: Vec<f32> = Vec.filled(c.state_heads * vn, 0.0)
+    let norm = 1.0 / std.f32.sqrt(kn.to_f32())
+    for head in 0..c.state_heads {
+        unit_length(mut query.slice_mut(head * kn, (head + 1) * kn))
+        let logit = decay[head] + m.values[p.decay_shift][head]
+        let softplus = std.f32.max(logit, 0.0) + log1p_by(how, exp_by(how, -std.f32.abs(logit)))
+        let keep = exp_by(how, -exp_by(how, m.values[p.decay_scale][head]) * softplus)
+        let state = h.state.slice_mut(head * size, (head + 1) * size)
+        for i in 0..size { state[i] *= keep }
+        for j in 0..c.updates {
+            let row = head * c.updates + j
+            unit_length(mut key.slice_mut(row * kn, (row + 1) * kn))
+            update(mut state, key.view_of()[(row * kn)..((row + 1) * kn)], value.view_of()[(row * vn)..((row + 1) * vn)], sigmoid_by(how, beta[row]))
+        }
+        let y = out.slice_mut(head * vn, (head + 1) * vn)
+        for r in 0..kn { add_scaled(mut y, query[head * kn + r], state[(r * vn)..((r + 1) * vn)]) }
+        for i in 0..vn {
+            let g = gate[head * vn + i]
+            y[i] *= norm * g * sigmoid_by(how, g)
+        }
+    }
+    rms(mut out, m.values[p.norm], vn, c.rms_eps, l, 3)?
+    out
+}
+
+/// Everything that an attention layer remembers, as bits and in one piece.
+priv struct Rows { keys: Vec<u32>, values: Vec<u32>, index: Vec<u32> }
+
+priv fn joined(old: [f32], new: [f32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(old.len() + new.len())
+    for v in old { out.push(v.to_bits()) }
+    for v in new { out.push(v.to_bits()) }
+    out
+}
+
+/// The positions out of `rows` that the index likes best, from the lowest up. None if the numbers got out of hand.
+priv fn chosen_positions(m: Model, w: Weights, p: Attention, l: u64, index: [u32], rows: u64, x: [f32]) -> Vec<u32> needs { Projector } fails { Error } {
+    let c = m.plan.config
+    let turned = std.slice.to_vec(x)
+    centered_by(m.arithmetic, mut turned, m.values[p.query_scale], m.values[p.query_shift], c.index_eps)
+    let query = w.times(p.index_query, turned)
+    let weight = w.times(p.index_weights, x)
+    // The maximum below would turn a NaN into 0.
+    if !finite(query) { return [] }
+    let n = c.index_head
+    let scores: Vec<f32> = Vec.filled(rows, 0.0)
+    for i in 0..weight.len() {
+        let near = recalled(.Index, .Dot, rows, n, index[0..(rows * n)], bits(query.view_of()[(i * n)..((i + 1) * n)]), l)?
+        for at in 0..rows { scores[at] = multiply_add(m.arithmetic, weight[i], std.f32.max(0.0, std.f32.from_bits(near[at])), scores[at]) }
+    }
+    // A NaN would win or lose against everything, depending on its place.
+    if !finite(scores) { return [] }
+    [i.to_u32() for i in largest(scores, c.nearest)]
+}
+
+/// Attention of one token over the first `rows` positions, itself last. No result if the numbers got out of hand.
+priv fn attend(m: Model, w: Weights, p: Attention, l: u64, all: Rows, rows: u64, x: [f32], query: [f32]) -> Option<Vec<f32>> needs { Projector } fails { Error } {
+    let c = m.plan.config
+    let n = c.head
+    let keys = all.keys.view_of()[0..(rows * n)]
+    let values = all.values.view_of()[0..(rows * n)]
+    if rows <= c.nearest { return look(m, l, .Keys, .Values, keys, values, rows, query)? }
+    let at = chosen_positions(m, w, p, l, all.index, rows, x)?
+    if at.is_empty() { return .None }
+    let near_keys = recalled(.Keys, .Gather, rows, n, keys, at, l)?
+    let near_values = recalled(.Values, .Gather, rows, n, values, at, l)?
+    look(m, l, .PickedKeys, .PickedValues, near_keys, near_values, at.len(), query)?
+}
+
+/// All heads read the same keys and after that the same values, so a device needs each of them only once in a row.
+priv fn look(m: Model, l: u64, key: Part, value: Part, keys: [u32], values: [u32], rows: u64, query: [f32]) -> Option<Vec<f32>> needs { Projector } fails { Error } {
+    let c = m.plan.config
+    let n = c.head
+    let root = std.f32.sqrt(n.to_f32())
+    let shares: Vec<Vec<u32>> = []
+    for head in 0..c.heads {
+        let score = recalled(key, .Dot, rows, n, keys, bits(query[(head * n)..((head + 1) * n)]), l)?
+        let share = [std.f32.from_bits(v) / root for v in score]
+        if !finite(share) || !softmax_by(m.arithmetic, mut share) { return .None }
+        shares.push(bits(share))
+    }
+    let out: Vec<f32> = Vec.with_capacity(c.heads * n)
+    for share in shares { for v in recalled(value, .Mix, rows, n, values, share, l)? { out.push(std.f32.from_bits(v)) } }
+    .Some(out)
+}
+
+/// One layer for a group of tokens, one after the other in `streams`.
+priv fn pass(m: Model, w: Weights, c: Cache, mut d: Draft, l: u64, mut group: Vec<Streams>) needs { Projector } fails { Error } {
+    let layer = m.plan.layers[l]
+    let eps = m.plan.config.rms_eps
+    let how = m.arithmetic
+
+    let stage = Stage { inputs: [], calls: [] }
+    for s in group {
+        let at = stage.inputs.len()
+        stage.inputs.push(s.read(how, m.values[layer.around_mixer.read], m.values[layer.mixer_norm], eps, l, 1)?)
+        match layer.mixing {
+            .Recurrent(p) => { for i in [p.query, p.key, p.value, p.gate] { stage.calls.push(Call { matrix: i, input: at }) } },
+            .Attention(p) => { for i in [p.query, p.key, p.value] { stage.calls.push(Call { matrix: i, input: at }) } },
+        }
+        if layer.experts is .Some(e) {
+            stage.inputs.push(s.read(how, m.values[e.read], m.values[e.norm], eps, l, 1)?)
+            stage.calls.push(Call { matrix: e.down, input: at + 1 })
+        }
+    }
+    let got = project(m, w, stage, l, 1)?
+    let each = stage.calls.len() / group.len()
+    let reads = stage.inputs.len() / group.len()
+
+    // The state of the layer moves on token by token.
+    let mixed: Vec<Vec<f32>> = []
+    match layer.mixing {
+        .Recurrent(p) => {
+            d.touch(c, l, m.plan.config.state_heads * m.plan.config.state_key * m.plan.config.state_value, 3 * m.plan.config.channels())
+            for t in 0..group.len() {
+                let q = std.mem.take(mut got[t * each])
+                let k = std.mem.take(mut got[t * each + 1])
+                let v = std.mem.take(mut got[t * each + 2])
+                mixed.push(delta_product(m, w, p, l, mut d.layers[l], stage.inputs[t * reads], mut q, mut k, mut v, got[t * each + 3])?)
+            }
+            if !finite(d.layers[l].state) { fail .Numbers { layer: l } }
+        },
+        .Attention(p) => {
+            for t in 0..group.len() {
+                d.layers[l].keys.append_copy(got[t * each + 1])
+                d.layers[l].values.append_copy(got[t * each + 2])
+                let key = w.times(p.index_key, stage.inputs[t * reads])
+                centered_by(how, mut key, m.values[p.key_scale], m.values[p.key_shift], m.plan.config.index_eps)
+                if !finite(key) { fail .Numbers { layer: l } }
+                d.layers[l].index.append_copy(key)
+            }
+            let before = c.past + d.added
+            // Rows behind `past` don't count. During an edit those are the ones that it replaces.
+            let old = c.past * m.plan.config.head
+            let all = Rows {
+                keys: joined(c.layers[l].keys.view_of()[..old], d.layers[l].keys)
+                values: joined(c.layers[l].values.view_of()[..old], d.layers[l].values)
+                index: if before + group.len() > m.plan.config.nearest {
+                    joined(c.layers[l].index.view_of()[..c.past * m.plan.config.index_head], d.layers[l].index)
+                } else { [] }
+            }
+            for t in 0..group.len() {
+                let .Some(y) = attend(m, w, p, l, all, before + t + 1, stage.inputs[t * reads], got[t * each])? else { fail .Numbers { layer: l } }
+                mixed.push(y)
+            }
+        },
+    }
+    for y in mixed { if !finite(y) { fail .Numbers { layer: l } } }
+
+    // The experts, whose input doesn't depend on the mixer.
+    let picked: Vec<Vec<Route>> = []
+    let hidden: Vec<Vec<f32>> = []
+    if layer.experts is .Some(e) {
+        let first = Stage { inputs: [], calls: [] }
+        for t in 0..group.len() {
+            let scores = w.times(e.gate, stage.inputs[t * reads + 1])
+            if !finite(scores) { fail .Numbers { layer: l } }
+            let choice = routes_by(how, scores, m.values[e.bias], m.plan.config.chosen, m.plan.config.routed_scale, l)?
+            first.inputs.push(std.mem.take(mut got[t * each + each - 1]))
+            for r in choice { first.calls.push(Call { matrix: e.all[r.expert].first, input: t }) }
+            picked.push(choice)
+        }
+        hidden = project(m, w, first, l, 2)?
+    }
+
+    let out_matrix = match layer.mixing { .Recurrent(p) => p.out, .Attention(p) => p.out }
+    let third = Stage { inputs: [], calls: [] }
+    for t in 0..group.len() {
+        third.calls.push(Call { matrix: out_matrix, input: third.inputs.len() })
+        third.inputs.push(std.mem.take(mut mixed[t]))
+        if layer.experts is .Some(e) { for i in 0..picked[t].len() {
+            let h = std.mem.take(mut hidden[t * picked[t].len() + i])
+            activate(mut h, m.plan.config.clamp)
+            third.calls.push(Call { matrix: e.all[picked[t][i].expert].second, input: third.inputs.len() })
+            third.inputs.push(h)
+        } }
+    }
+    let done = project(m, w, third, l, 3)?
+    let wide = third.calls.len() / group.len()
+    for t in 0..group.len() {
+        group[t].write(how, done[t * wide], m.values[layer.around_mixer.retention], m.values[layer.around_mixer.write], m.plan.config.forget)
+    }
+    if m.plan.config.blocks[l].after is .Nothing { return }
+
+    let fourth = Stage { inputs: [], calls: [] }
+    for t in 0..group.len() {
+        fourth.calls.push(Call { matrix: layer.after.first, input: fourth.inputs.len() })
+        fourth.inputs.push(group[t].read(how, m.values[layer.around_after.read], m.values[layer.after_norm], eps, l, 4)?)
+        if layer.experts is .Some(e) {
+            let sum: Vec<f32> = Vec.filled(m.plan.config.latent, 0.0)
+            for i in 0..picked[t].len() { add_scaled(mut sum, picked[t][i].weight, done[t * wide + 1 + i]) }
+            rms(mut sum, m.values[e.out_norm], m.plan.config.latent, eps, l, 4)?
+            fourth.calls.push(Call { matrix: e.up, input: fourth.inputs.len() })
+            fourth.inputs.push(sum)
+        }
+    }
+    let inner = project(m, w, fourth, l, 4)?
+    let pair = fourth.calls.len() / group.len()
+    let last = Stage { inputs: [], calls: [] }
+    for t in 0..group.len() {
+        let h = std.mem.take(mut inner[t * pair])
+        activate(mut h, m.plan.config.clamp)
+        last.calls.push(Call { matrix: layer.after.second, input: t })
+        last.inputs.push(h)
+    }
+    let y = project(m, w, last, l, 5)?
+    for t in 0..group.len() {
+        if pair == 2 { for i in 0..y[t].len() { y[t][i] += inner[2 * t + 1][i] } }
+        group[t].write(how, y[t], m.values[layer.around_after.retention], m.values[layer.around_after.write], m.plan.config.forget)
+    }
+}
+
+/// Tokens that go through a layer together. More would need more memory and give a device more to do at once.
+pub const GROUP: u64 = 64
+
+/// All tokens on top of the cache, and the scores for the one that follows if they are wanted. The cache is only read, and
+/// of its rows only those of the first `past` tokens.
+pub fn forward(m: Model, w: Weights, c: Cache, tokens: [u32], want: bool) -> (Draft, Vec<f32>) needs { Projector } fails { Error } {
+    let p = m.plan
+    if tokens.is_empty() { fail .Token }
+    for t in tokens { if t.to_u64() >= p.config.vocabulary { fail .Token } }
+    if tokens.len() > p.config.context - c.past { fail .Context }
+    let d = Draft.new(c)
+    let scores: Vec<f32> = []
+    let from: u64 = 0
+    while from < tokens.len() {
+        let to = std.num.min(from + GROUP, tokens.len())
+        let group: Vec<Streams> = []
+        for t in tokens[from..to] {
+            let x = w.numbers(p.embedding, t.to_u64() * p.config.hidden, p.config.hidden)
+            if !finite(x) { fail .Numbers { layer: 0 } }
+            group.push(Streams { lanes: [x.clone() for _ in 0..p.config.streams] })
+        }
+        for l in 0..p.layers.len() { pass(m, w, c, mut d, l, mut group)? }
+        d.added += to - from
+        from = to
+        if from == tokens.len() && want {
+            let x = group[group.len() - 1].read(m.arithmetic, m.values[p.read], m.values[p.norm], p.config.rms_eps, p.layers.len(), 0)?
+            let out = project(m, w, Stage { inputs: [x], calls: [Call { matrix: p.head, input: 0 }] }, p.layers.len(), 0)?
+            scores = std.mem.take(mut out[0])
+        }
+    }
+    (d, scores)
+}

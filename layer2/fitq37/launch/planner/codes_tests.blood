@@ -1,0 +1,277 @@
+namespace planner
+
+/// Simulate a stray write to a program's code or its kernel field.
+pub fn Codes.spoil(mut c: Codes, kernel: fitq37.Kernel, vectors: u64, byte: Option<u64>, order: fitq37.Order = .Card) {
+    for p in mut c.kept {
+        if p.kernel != kernel || p.vectors != vectors || p.order != order { continue }
+        if byte is .Some(i) { p.code[i] ^= 4 } else { p.kernel = .Project(.Fq5) }
+    }
+}
+
+/// The programs that are kept.
+pub fn Codes.count(c: Codes) -> u64 { c.kept.len() }
+
+priv fn compiled(kernel: fitq37.Kernel, vectors: u64, order: fitq37.Order = .Card) -> fitq37.Built fails { fitq37.Refused } {
+    if order == .Compat { fitq37.build_compat(kernel, vectors)? }
+    else if vectors == 2 { fitq37.build_pair(kernel)? }
+    else { fitq37.build(kernel)? }
+}
+
+/// A request with fourteen spans of the least size. `up` moves all of them.
+priv fn request(name: str, vectors: u64, rows: u64, inputs: u64, masked: bool, up: u64, order: fitq37.Order = .Card) -> std.bytes.Bytes fails { dispatch.Refused, fitq37.Refused } {
+    let sizes: Vec<u64> = [n for n in layout(name, rows, inputs, masked)?]
+    // x, y and scratch have a vector for each token.
+    for i in 5..8 { sizes[i] *= vectors }
+    for k in [fitq37.Kernel.Input, fitq37.kernel("fitq_project_$name")?] {
+        for bytes in [8 * compiled(k, vectors, order)?.words.len() + 256, 512, 256] { sizes.push(bytes) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(rows.to_u32())
+    out.push_u32_le(inputs.to_u32())
+    for i in 0..14 {
+        out.push_u64_le(if sizes[i] == 0 { 0 } else { (i + 2) * 0x400000000 + up })
+        out.push_u64_le(sizes[i])
+    }
+    out
+}
+
+/// What `pair_cached` says: the bytes, or why there are none.
+priv fn asked(mut codes: Codes, name: str, vectors: u64, request: [u8], order: fitq37.Order = .Card) -> (Vec<u8>, str) {
+    try { (pair_cached(mut codes, name, vectors, request, order)?.into_vec(), "") } catch {
+        NoProgram.Damaged(k) => ([], "${NoProgram.Damaged(k)}")
+        NoProgram.Compiler(why) => ([], "${NoProgram.Compiler(why)}")
+        e => ([], "$e")
+    }
+}
+
+/// The same from programs of its own. For one token that is `pair`.
+priv fn plain(name: str, vectors: u64, request: [u8]) -> (Vec<u8>, str) {
+    if vectors != 1 {
+        let codes = Codes.new()
+        return asked(mut codes, name, vectors, request)
+    }
+    try { (pair(name, request)?.into_vec(), "") } catch { e => ([], "$e") }
+}
+
+priv fn names() -> Vec<str> {
+    let out: Vec<str> = []
+    for k in fitq37.ALL { if k is .Project(_) { out.push(k.name().replace("fitq_project_", "")) } }
+    out
+}
+
+test "kept programs give the launches of fresh ones" {
+    let codes = Codes.new()
+    // Cold, then warm, with every format for one token and for two in between.
+    for again in 0u64..3 {
+        for name in names() { for vectors in 1u64..=2 {
+            for (rows, inputs, masked) in [(128u64, 128u64, false), (384, 3072, true), (131072, 256, false)] {
+                let r = request(name, vectors, rows, inputs, masked, again * 0x20000)?
+                let (bytes, why) = asked(mut codes, name, vectors, r.view_of())
+                assert why == "" && bytes.len() == 1584 && bytes == plain(name, vectors, r.view_of()).0
+            }
+        } }
+        assert codes.count() == 20
+    }
+    for p in codes.kept {
+        let built = compiled(p.kernel, p.vectors)?
+        assert p.code == built.bytes().into_vec() && p.registers == built.registers
+    }
+}
+
+// Nothing else tells the card or its program that there are two, so nothing else may differ either: not the grid, not the sizes.
+test "two tokens change the marker and the registers of a launch" {
+    let codes = Codes.new()
+    for name in names() {
+        let r = request(name, 2, 384, 256, true, 0)?
+        let (one, _) = asked(mut codes, name, 1, r.view_of())
+        let (two, _) = asked(mut codes, name, 2, r.view_of())
+        assert one.len() == 1584 && two.len() == 1584
+        for (at, kernel) in [(0u64, fitq37.Kernel.Input), (792, fitq37.kernel("fitq_project_$name")?)] {
+            // Word 99 of the bank, and the top byte of word 46 of the descriptor.
+            assert one[at + 256 + 0x18c] == 0 && two[at + 256 + 0x18c] == 2
+            assert one[at + 187].to_u64() == compiled(kernel, 1)?.registers && two[at + 187].to_u64() == compiled(kernel, 2)?.registers
+            one[at + 256 + 0x18c] = 2
+            one[at + 187] = two[at + 187]
+        }
+        assert one == two
+    }
+}
+
+// If a kept kernel was compiled again, the planted number would be gone.
+test "a kept program is not compiled again" {
+    for vectors in 1u64..=2 {
+        let codes = Codes.new()
+        let r = request("fq4", 2, 256, 384, true, 0)?
+        let (before, _) = asked(mut codes, "fq4", vectors, r.view_of())
+        let (other, _) = asked(mut codes, "fq4", 3 - vectors, r.view_of())
+        for p in mut codes.kept {
+            if p.vectors != vectors { continue }
+            // No number that the compiler could give as well, whatever its schedules become.
+            p.registers += 1
+            p.seal = sealed(p.kernel, p.vectors, p.order, p.registers, p.code)
+        }
+        let (after, _) = asked(mut codes, "fq4", vectors, r.view_of())
+        // The top byte of word 46 of either descriptor, and nothing else.
+        before[187] += 1
+        before[792 + 187] += 1
+        assert after == before && after.len() == 1584
+        for kernel in [fitq37.Kernel.Input, .Project(.Fq4)] { assert codes.program(kernel, vectors)?.registers == compiled(kernel, vectors)?.registers + 1 }
+        assert codes.count() == 4
+        // The programs for the other number of tokens are not these.
+        assert asked(mut codes, "fq4", 3 - vectors, r.view_of()).0 == other && other.len() == 1584
+    }
+}
+
+test "a program that is not what the compiler gave is refused for good" {
+    let good = Codes.new()
+    // Every launch of these programs, with a program or two of its own and some that it shares.
+    let launches: Vec<(str, u64, std.bytes.Bytes, Vec<u8>)> = []
+    for (name, vectors) in [("fq4", 1u64), ("fq6", 1), ("fq4", 2)] {
+        let r = request(name, 2, 128, 128, false, 0)?
+        let (want, _) = asked(mut good, name, vectors, r.view_of())
+        assert want.len() == 1584
+        launches.push((name.clone(), vectors, move r, move want))
+    }
+    assert good.count() == 5
+    for i in 0..5 {
+        let kernel = good.kept[i].kernel
+        let vectors = good.kept[i].vectors
+        let bytes = good.kept[i].code.len()
+        let .Some(at) = std.slice.find_index(fitq37.ALL, { k => k == kernel }) else { fail fitq37.Refused.Name }
+        let key = at + (vectors - 1) * 10
+        // Each of the other programs in its place, with or without a new name, and then everything that can happen to its own.
+        for j in 0..5 { for change in 0u64..13 {
+            if (j == i) != (change >= 4) { continue }
+            let codes = good.clone()
+            match change {
+                0 => codes.kept[i] = good.kept[j].clone()
+                1 => codes.slots[key] = .Some(j)
+                2 => {
+                    codes.kept[i] = good.kept[j].clone()
+                    codes.kept[i].kernel = kernel
+                }
+                3 => {
+                    codes.kept[i] = good.kept[j].clone()
+                    codes.kept[i].kernel = kernel
+                    codes.kept[i].vectors = vectors
+                }
+                4 => codes.kept[i].code[0] ^= 1
+                5 => codes.kept[i].code[bytes / 2] ^= 0x80
+                6 => codes.kept[i].code[bytes - 1] ^= 1
+                7 => codes.kept[i].code.truncate(bytes - 8)
+                8 => codes.kept[i].code.push(0)
+                9 => codes.kept[i].registers += 1
+                10 => codes.kept[i].seal[31] ^= 1
+                11 => codes.kept[i].kernel = .Project(.Fq5)
+                _ => codes.kept[i].vectors = 3 - vectors
+            }
+            refuses(mut codes, kernel, vectors, launches)?
+        } }
+        for slot in [Option<u64>.None, .Some(5), .Some(std.u64.MAX)] {
+            let codes = good.clone()
+            codes.slots[key] = slot
+            refuses(mut codes, kernel, vectors, launches)?
+        }
+        // Nothing of it stays with the ones that were left alone.
+        for l in launches { assert asked(mut good, l.0, l.1, l.2.view_of()).0 == l.3 }
+    }
+}
+
+/// These programs no longer give this one, however often they are asked. Launches that do without it are as before.
+priv fn refuses(mut codes: Codes, kernel: fitq37.Kernel, vectors: u64, launches: [(str, u64, std.bytes.Bytes, Vec<u8>)]) fails { fitq37.Refused } {
+    for _ in 0..2 {
+        assert (try codes.program(kernel, vectors)) is .Err(e) && e == NoProgram.Damaged(kernel)
+        for l in launches {
+            let (bytes, why) = asked(mut codes, l.0, l.1, l.2.view_of())
+            if vectors == l.1 && (kernel is .Input || kernel == fitq37.kernel("fitq_project_${l.0}")?) {
+                assert bytes.is_empty() && why == "${NoProgram.Damaged(kernel)}"
+            } else { assert bytes == l.3 }
+        }
+    }
+    assert codes.count() == 5
+}
+
+test "both refuse the same requests, and wrong sizes compile nothing" {
+    for vectors in 1u64..=2 {
+        let codes = Codes.new()
+        let r = request("fq4", vectors, 256, 256, true, 0)?
+        for (name, words) in [("fq4", (0u32, 256u32)), ("fq4", (256, 0)), ("fq4", (192, 256)), ("fq4", (256, 16512)), ("fq4", (1048704, 256)), ("fq3", (256, 256)), ("", (256, 256))] {
+            let bad = r.clone()
+            bad.put_u32_le(0, words.0)
+            bad.put_u32_le(4, words.1)
+            assert plain(name, vectors, bad.view_of()).1 == "${dispatch.Refused.Unsupported}" && asked(mut codes, name, vectors, bad.view_of()).1 == "${dispatch.Refused.Unsupported}"
+        }
+        assert asked(mut codes, "fq4", vectors, r.view_of()[..231]).1 == "${dispatch.Refused.WrongLength}"
+        assert codes.count() == 0
+        for i in 0u64..14 {
+            // A byte short, a byte off, outside the card's addresses, and on top of another span.
+            for (field, value) in [(8u64, std.bytes.load_u64_le(r.view_of(), 16 + 16 * i) - 1), (0, std.bytes.load_u64_le(r.view_of(), 8 + 16 * i) + 1), (0, 1 << 40), (0, (if i == 0 { 3u64 } else { 2 }) * 0x400000000)] {
+                let bad = r.clone()
+                bad.put_u64_le(8 + 16 * i + field, value)
+                let (_, why) = plain("fq4", vectors, bad.view_of())
+                assert why != "" && asked(mut codes, "fq4", vectors, bad.view_of()).1 == why
+            }
+        }
+        assert codes.count() == 2 && asked(mut codes, "fq4", vectors, r.view_of()).0 == plain("fq4", vectors, r.view_of()).0
+    }
+}
+
+test "only one token or two" {
+    let codes = Codes.new()
+    let r = request("fq4", 2, 256, 256, true, 0)?
+    for vectors in [0u64, 3, 4, 11, 1 << 63, std.u64.MAX] {
+        assert asked(mut codes, "fq4", vectors, r.view_of()) == ([], "${NoProgram.Compiler(.Name)}")
+        assert (try codes.program(.Input, vectors)) is .Err(e) && e == NoProgram.Compiler(.Name)
+    }
+    assert codes.count() == 0
+    // Room for one token in x, y or scratch is not enough for two, and that of two is enough for one.
+    for i in 5u64..8 {
+        let bad = r.clone()
+        bad.put_u64_le(16 + 16 * i, std.bytes.load_u64_le(r.view_of(), 16 + 16 * i) / 2)
+        assert asked(mut codes, "fq4", 2, bad.view_of()) == ([], "${dispatch.Refused.OutOfRange}")
+        assert asked(mut codes, "fq4", 1, bad.view_of()).0.len() == 1584
+    }
+}
+
+test "Card and Compat programs share one cache without aliasing, and order is sealed" {
+    let codes = Codes.new()
+    for name in names() { for vectors in 1u64..=2 {
+        let r = request(name, vectors, 256, 256, true, 0, .Compat)?
+        let (card_bytes, cw) = asked(mut codes, name, vectors, r.view_of(), .Card)
+        let (compat_bytes, xw) = asked(mut codes, name, vectors, r.view_of(), .Compat)
+        assert cw == "" && xw == "" && card_bytes.len() == 1584 && compat_bytes.len() == 1584
+        assert card_bytes != compat_bytes
+        for (at, kernel) in [(0u64, fitq37.Kernel.Input), (792, fitq37.kernel("fitq_project_$name")?)] {
+            assert card_bytes[at + 187].to_u64() == compiled(kernel, vectors, .Card)?.registers
+            assert compat_bytes[at + 187].to_u64() == compiled(kernel, vectors, .Compat)?.registers
+        }
+    } }
+    assert codes.count() == 40
+    for order in [fitq37.Order.Card, .Compat] {
+        for vectors in 1u64..=2 {
+            for kernel in [fitq37.Kernel.Input, .Project(.Fq6)] {
+                let p = codes.program(kernel, vectors, order)?
+                assert p.kernel == kernel && p.vectors == vectors && p.order == order
+                assert p.code == compiled(kernel, vectors, order)?.bytes().into_vec()
+                assert p.code.len() <= 0x20000
+            }
+        }
+    }
+    // Flipping order on a kept entry (or resealing with the wrong order, or aliasing Card/Compat slots) is refused.
+    let .Some(fq4_at) = std.slice.find_index(fitq37.ALL, { k => k == .Project(.Fq4) }) else { fail fitq37.Refused.Name }
+    let bad_order = codes.clone()
+    let compat_idx = bad_order.slots[fq4_at + 2 * fitq37.ALL.len()] ?? 999
+    bad_order.kept[compat_idx].order = .Card
+    assert (try bad_order.program(.Project(.Fq4), 1, .Compat)) is .Err(e) && e == NoProgram.Damaged(.Project(.Fq4))
+    assert (try bad_order.program(.Project(.Fq4), 1, .Card)).is_ok()
+    let aliased = codes.clone()
+    aliased.slots[fq4_at + 2 * fitq37.ALL.len()] = aliased.slots[fq4_at]
+    assert (try aliased.program(.Project(.Fq4), 1, .Compat)) is .Err(e) && e == NoProgram.Damaged(.Project(.Fq4))
+    let resealed = codes.clone()
+    resealed.kept[compat_idx].seal = sealed(.Project(.Fq4), 1, .Card, resealed.kept[compat_idx].registers, resealed.kept[compat_idx].code)
+    assert (try resealed.program(.Project(.Fq4), 1, .Compat)) is .Err(e) && e == NoProgram.Damaged(.Project(.Fq4))
+    // Lost Compat slot does not recompile when a Compat entry is already in `kept`.
+    let lost_slot = codes.clone()
+    lost_slot.slots[fq4_at + 2 * fitq37.ALL.len()] = .None
+    assert (try lost_slot.program(.Project(.Fq4), 1, .Compat)) is .Err(e) && e == NoProgram.Damaged(.Project(.Fq4))
+}

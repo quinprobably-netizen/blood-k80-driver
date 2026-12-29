@@ -1,0 +1,47 @@
+57f50b581f6effb1c833ead813d96c0d3de614444b5abbc03a3ad108c2efca04  config.json
+40 layers, 32 of them recurrent, 29664 tensors, each with its place and its shape
+fq1p5 9748
+fq1p75 9176
+fq2 7168
+fq2p5 2580
+fq4 80
+fq4p5 100
+fq5 56
+fq5p5 38
+fq6 39
+index SHA256 8e9a41b70799e1eb3cc11b68ed90f2d1e54d3a087ca1a7c4b187d1721ac20b92
+28985 packed matrices, largest dimensions 262144 rows and 12288 inputs
+budget 11811160064 B a die, 4096-byte pages
+
+die 0: 122695 weights, 11521393472 B, in whole pages 11796705280 B
+die 0: workspace 3153920 B in 14 objects, at most 11300864 B left
+die 0: second workspace 1449984 B in 13 objects, at most 9850880 B left
+die 0: math buffers A, B, Y 2232320 B in 3 objects, at most 7618560 B left
+die 0: a GEM for each weight: 122695 GEMs, 7618560 B left, process at most 115916 KiB
+die 0: pooled, index order: 722 GEMs, 7618560 B left, process at most 25632 KiB
+die 0: pooled, reversed: 722 GEMs, 7618560 B left, process at most 25668 KiB
+die 0: pooled, largest first: 722 GEMs, 7618560 B left, process at most 24788 KiB
+die 0: pooled, one role after the other: 722 GEMs, 7618560 B left, process at most 24940 KiB
+die 0: pooled, matrices shuffled, seed 0: 722 GEMs, 7618560 B left, process at most 25444 KiB
+die 0: pooled, matrices shuffled, seed 1: 722 GEMs, 7618560 B left, process at most 25708 KiB
+die 0: pooled, matrices shuffled, seed 2: 722 GEMs, 7618560 B left, process at most 25512 KiB
+die 0: pooled, weights shuffled, seed 3: 722 GEMs, 7618560 B left, process at most 25392 KiB
+die 0: pooled, every byte stored and read back, index order: 722 GEMs, 7618560 B left
+die 0: pooled without expect_weight, status 1: stopped: Stop.Bank { 0: 121410, 1: Error.Budget { need: 294912, left: 28672 } } | made 896 stored 0 wrong 0, open 896 mapped 896 after closing | peak 25368 KiB
+
+die 1: 122695 weights, 11521393472 B, in whole pages 11796705280 B
+die 1: workspace 3153920 B in 14 objects, at most 11300864 B left
+die 1: second workspace 1449984 B in 13 objects, at most 9850880 B left
+die 1: a GEM for each weight: 122695 GEMs, 9850880 B left, process at most 115916 KiB
+die 1: pooled, index order: 722 GEMs, 9850880 B left, process at most 25628 KiB
+die 1: pooled, reversed: 722 GEMs, 9850880 B left, process at most 25672 KiB
+die 1: pooled, largest first: 722 GEMs, 9850880 B left, process at most 24788 KiB
+die 1: pooled, one role after the other: 722 GEMs, 9850880 B left, process at most 24932 KiB
+die 1: pooled, matrices shuffled, seed 0: 722 GEMs, 9850880 B left, process at most 25476 KiB
+die 1: pooled, matrices shuffled, seed 1: 722 GEMs, 9850880 B left, process at most 25436 KiB
+die 1: pooled, matrices shuffled, seed 2: 722 GEMs, 9850880 B left, process at most 25484 KiB
+die 1: pooled, weights shuffled, seed 3: 722 GEMs, 9850880 B left, process at most 25400 KiB
+die 1: pooled, every byte stored and read back, index order: 722 GEMs, 9850880 B left
+die 1: pooled without expect_weight, status 1: stopped: Stop.Bank { 0: 121461, 1: Error.Budget { need: 344064, left: 245760 } } | made 899 stored 0 wrong 0, open 899 mapped 899 after closing | peak 25380 KiB
+
+Excludes host allocations, driver overhead and the decoder cache. The kernel is simulated: its rounding is 4096 bytes for system memory and 128 KiB for the stack.

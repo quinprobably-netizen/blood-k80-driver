@@ -1,0 +1,241 @@
+namespace fitq37
+
+// What both kernels have to give, bit for bit, computed on the CPU. The weights come from the definition of the format:
+// the ring of a tile is a string of bits with the highest bit of word 0 first, and the state of a step is the last 32
+// of them, or 24 in fq5p5. So the streams go back to the order in which they are stored, one block of rows at a time.
+// Nothing here uses the instructions, the shifts or the order of loads of source.blood.
+//
+// The FP32 operations are in the order of NVIDIA's code. Finite numbers only: which NaN comes out is not settled.
+
+/// Inputs as FP32 bits. Rows and inputs in multiples of 128.
+pub struct Job {
+    pub code: Code
+    pub rows: u64
+    pub inputs: u64
+    /// [inputs / 16][rows / 16][words of a tile], in the order that lies in the card's memory: that of version 4. It is
+    /// the stored one for fq2, fq4 and fq6.
+    pub streams: Vec<u32>
+    pub row_scales: Vec<u32>
+    pub output_signs: Vec<u32>
+    /// One byte a row, or empty for no mask.
+    pub mask: Vec<u8>
+    /// inputs + 128 words of `rotate`. Only the first inputs / 128 sums at the end count.
+    pub scratch: Vec<u32>
+}
+
+priv fn whole(n: u64, most: u64) -> bool { n > 0 && n % 128 == 0 && n <= most }
+
+priv fn real(bits: u32) -> f32 { std.f32.from_bits(bits) }
+
+/// 128 points, in place, without the norm. `from` is 1, or 2 if the first step is done.
+priv fn transform(mut v: Vec<f32>, from: u64) {
+    let m = from
+    while m < 128 {
+        for i in 0..128 { if i & m == 0 {
+            let a = v[i]
+            let b = v[i + m]
+            v[i] = a + b
+            v[i + m] = a - b
+        } }
+        m *= 2
+    }
+}
+
+priv fn normed(v: Vec<f32>) -> Vec<f32> { [x * real(0x3db504f3) for x in v] }
+
+/// Neighbours first, then pairs of pairs, as the lanes add them up.
+priv fn sum_up(values: Vec<f32>) -> f32 {
+    let v = values.clone()
+    while v.len() > 1 { v = [v[2 * i] + v[2 * i + 1] for i in 0..(v.len() / 2)] }
+    v[0]
+}
+
+priv fn negative(signs: Vec<u32>, i: u64) -> bool { (signs[i / 32] >> (i % 32).to_u32()) & 1 == 1 }
+
+/// What fitq_input leaves in the scratch. Words that it does not write are 0.
+pub fn rotate(signs: Vec<u32>, x: Vec<u32>) -> Vec<u32> fails { Refused } {
+    let n = x.len()
+    if !whole(n, MOST_INPUTS) || signs.len() != n / 32 { fail .Input }
+    let out: Vec<u32> = Vec.filled(n + 128, 0)
+    let scales = [real(0x5f800000), real(0x5b800000), real(0x57800000), real(0x5f800000)]
+    for b in 0..(n / 128) {
+        let v = [real(x[128 * b + i] ^ (if negative(signs, 128 * b + i) { 0x80000000 } else { 0 })) for i in 0..128]
+        transform(mut v, 1)
+        v = normed(v)
+        for i in 0..128 { out[128 * b + i] = (v[i] * scales[i % 4]).to_bits() }
+        out[n + b] = sum_up(v).to_bits()
+    }
+    out
+}
+
+/// Words of the ring of a tile. 32 bytes for each extra bit of a weight follow.
+priv fn ring_length(k: Shape) -> u64 { (k.tile - 32 * k.fine) / 4 }
+
+/// Word `w` of tile `t` as it is stored, out of the eight tiles of a block and 16 inputs in the order of version 4.
+priv fn stored(k: Shape, block: [u32], t: u64, w: u64) -> u32 {
+    let ring = ring_length(k)
+    let start = t * (k.tile / 4)
+    // Four neighbouring rows have a quarter of the ring and of the extra bits. l is their number in the block.
+    let l = 4 * t + 4 * w / ring
+    let extra = if w < ring { 0 } else { w - ring }
+    match ring {
+        12 if w < ring => block[if l < 24 { 4 * l + w % 3 } else { 4 * (l - 24 + 8 * (w % 3)) + 3 }],
+        12 => block[96 + 32 * t + extra],
+        14 => (half_word(block, 4 * t, 2 * w) << 16) | half_word(block, 4 * t, 2 * w + 1),
+        20 if w < ring => block[start + if w % 5 < 4 { 4 * (w / 5) + w % 5 } else { 16 + 8 * k.fine + w / 5 }],
+        20 => block[start + 16 + extra],
+        // fq5: the last two of the six words of extra bits of each quarter come after all the others.
+        _ if k.fine == 3 && w >= ring => block[start + 16 + if extra % 6 < 4 { 4 * (extra / 6) + extra % 6 } else { 16 + 2 * (extra / 6) + extra % 6 - 4 }],
+        _ => block[start + w],
+    }
+}
+
+/// fq1p75: a quarter of the ring is seven half words. Three words and the half one that is left lie apart.
+priv fn half_word(block: [u32], first: u64, n: u64) -> u32 {
+    let l = first + n / 7
+    let j = n % 7
+    let (word, low) = if j == 6 {
+        (4 * (l / 2) + 3, l % 2 == 1)
+    } else {
+        (if l < 28 { 4 * l + j / 2 } else { 4 * (l - 4 - 4 * (j / 2)) + 3 }, j % 2 == 1)
+    }
+    if low { block[word] & 0xffff } else { block[word] >> 16 }
+}
+
+/// The last bits of the ring until the end of a step. The ring closes, so the first steps begin before bit 0.
+priv fn state_of(k: Shape, tile: [u32], step: u64) -> u32 {
+    let around = 32 * ring_length(k)
+    let from = around + (step + 1) * k.step - k.state
+    let state: u32 = 0
+    for n in from..(from + k.state) {
+        let bit = if n < around { n } else { n - around }
+        state = (state << 1) | ((tile[bit / 32] >> (31 - bit % 32).to_u32()) & 1)
+    }
+    state
+}
+
+/// The integer level of one weight of a tile as it is stored. `row` and `input` count inside the tile.
+priv fn level(k: Shape, tile: [u32], row: u64, input: u64) -> u32 {
+    // The weights of a row follow each other, and then the rows.
+    let step = (16 * row + input) / k.weights
+    level_in(k, tile, step, state_of(k, tile, step), input)
+}
+
+/// The same for a step whose state is known. All of its weights have that one.
+priv fn level_in(k: Shape, tile: [u32], step: u64, state: u32, input: u64) -> u32 {
+    let lane = 8 * (input % 4)
+    let sum: u32 = 0
+    for n in 0..k.nibbles {
+        // Two nibbles of the first product and the others of the second. Steps of eight weights have two of each, the
+        // first for four weights and the second for the other four.
+        let second = if k.weights == 8 { input % 8 >= 4 } else { n >= 2 }
+        let factor = if second { SECOND[step % 4] } else { FIRST[step % 4] }
+        let mixed = (state.to_u64() * factor) & 0xffffffff
+        sum += ((mixed >> (lane + 4 * (n % 2))) & 15).to_u32()
+    }
+    if k.fine == 0 { return sum }
+    let extra = extra_bits(k, tile, step, lane)
+    if k.scale == 4 { 4 * sum + 7 * extra } else { k.scale.to_u32() * sum + 4 * extra }
+}
+
+/// `fine` bits of a weight, for the byte of a word that starts at bit `lane`.
+priv fn extra_bits(k: Shape, tile: [u32], step: u64, lane: u64) -> u32 {
+    let ring = ring_length(k)
+    if k.fine == 3 {
+        // Eight steps have three words. Six of them take the low six bits of each byte, two a word. The other two make do
+        // with the top two bits: word and bit of theirs, the lowest first.
+        let w = ring + step / 8 * 3
+        let j = step % 8
+        if j < 6 { return (tile[w + j / 2] >> (lane + 3 * (j % 2)).to_u32()) & 7 }
+        let places: [(u64, u64); 3] = if j == 6 { [(0, 6), (0, 7), (1, 6)] } else { [(1, 7), (2, 6), (2, 7)] }
+        let out: u32 = 0
+        for n in 0..3 { out |= ((tile[w + places[n].0] >> (lane + places[n].1).to_u32()) & 1) << n.to_u32() }
+        return out
+    }
+    // Every word has 32 / fine weights, one step after the other within each byte.
+    let steps = 8 / k.fine
+    (tile[ring + step / steps] >> (lane + k.fine * (step % steps)).to_u32()) & ((1 << k.fine) - 1).to_u32()
+}
+
+priv fn fits(j: Job) -> bool {
+    whole(j.rows, MOST_ROWS) && whole(j.inputs, MOST_INPUTS)
+        && j.streams.len() == j.inputs / 16 * (j.rows / 16) * (shape(j.code).tile / 4) && j.row_scales.len() == j.rows
+        && j.output_signs.len() == j.rows / 32 && (j.mask.is_empty() || j.mask.len() == j.rows)
+        && j.scratch.len() == j.inputs + 128
+}
+
+/// The eight tiles of a block of 128 rows for all inputs, as they are stored.
+priv fn stored_block(j: Job, block: u64) -> Vec<u32> {
+    let k = shape(j.code)
+    let words = k.tile / 4
+    let plain: Vec<u32> = []
+    for c in 0..(j.inputs / 16) {
+        let at = (c * (j.rows / 16) + 8 * block) * words
+        let eight = j.streams.view_of()[at..(at + 8 * words)]
+        for t in 0..8 { for w in 0..words { plain.push(stored(k, eight, t, w)) } }
+    }
+    plain
+}
+
+/// The level of a weight as a subnormal: the scratch has the factor that makes up for it. Byte 3 is read from place 0.
+priv fn small_level_in(k: Shape, tile: [u32], step: u64, state: u32, input: u64) -> f32 {
+    let place = if input % 4 == 3 { 0 } else { 8 * (input % 4) }
+    real(level_in(k, tile, step, state, input) << place.to_u32())
+}
+
+/// y as FP32 bits.
+pub fn project(j: Job) -> Vec<u32> fails { Refused } {
+    let k = shape(j.code)
+    let words = k.tile / 4
+    if !fits(j) { fail .Input }
+
+    let sums: Vec<f32> = [real(0) for _ in 0..128]
+    for b in 0..(j.inputs / 128) { sums[b] = real(j.scratch[j.inputs + b]) }
+    // A lane adds up its four sums in turn, starting from 0.
+    let part = [real(0) + sums[l] + sums[l + 32] + sums[l + 64] + sums[l + 96] for l in 0..32]
+    // Leaving out what is not there is the same as adding 0, but for the sign of a zero, which the 0 in front settles.
+    let all = sum_up(part)
+    let centre = real(k.centre.to_u32())
+    // Of a row of a tile.
+    let steps = 16 / k.weights
+
+    let out: Vec<u32> = []
+    for block in 0..(j.rows / 128) {
+        let plain = stored_block(j, block)
+        let v: Vec<f32> = []
+        let f: Vec<f32> = []
+        for i in 0..128 {
+            let row = 128 * block + i
+            let acc = real(0)
+            for c in 0..(j.inputs / 16) {
+                let at = (c * 8 + i / 16) * words
+                let tile = plain.view_of()[at..(at + words)]
+                for n in 0..steps {
+                    let step = steps * (row % 16) + n
+                    let state = state_of(k, tile, step)
+                    for input in (n * k.weights)..((n + 1) * k.weights) {
+                        acc = std.f32.fma(real(j.scratch[16 * c + input]), small_level_in(k, tile, step, state, input), acc)
+                    }
+                }
+            }
+            v.push(std.f32.fma(all, centre, acc * real(UNSCALE.to_u32())))
+            f.push(real(j.row_scales[row]) * real(k.unit.to_u32()))
+        }
+        // The scaling of the even rows is fused into the first step.
+        for i in 0..64 {
+            let odd = v[2 * i + 1] * f[2 * i + 1]
+            let even = v[2 * i]
+            v[2 * i] = std.f32.fma(even, f[2 * i], odd)
+            v[2 * i + 1] = std.f32.fma(even, f[2 * i], -odd)
+        }
+        transform(mut v, 2)
+        v = normed(v)
+        for i in 0..128 {
+            let row = 128 * block + i
+            let kept = j.mask.is_empty() || j.mask[row] != 0
+            let sign: u32 = if negative(j.output_signs, row) { 0x80000000 } else { 0 }
+            out.push(if kept { v[i].to_bits() ^ sign } else { 0 })
+        }
+    }
+    out
+}

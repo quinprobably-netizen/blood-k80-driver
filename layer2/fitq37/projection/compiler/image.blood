@@ -1,0 +1,192 @@
+namespace fitq37
+
+// The ELF container that NVIDIA's loader takes, for one or several kernels. sm37/image.blood writes the same for its
+// one kernel, and image_tests.blood compares the two byte for byte. NVIDIA's loader has seen no image of this one yet.
+
+/// One kernel for the container.
+priv struct Part {
+    name: str
+    code: std.bytes.Bytes
+    registers: u64
+    /// Offset of each parameter, and the word that gives its size and kind.
+    params: Vec<(u64, u32)>
+    param_bytes: u64
+    /// Byte offsets of the reads of the block number and of the EXITs.
+    block_reads: Vec<u64>
+    exits: Vec<u64>
+}
+
+priv fn put(mut b: std.bytes.Bytes, words: [u64]) { for w in words { b.push_u32_le(w.to_u32()) } }
+
+priv fn pad(mut b: std.bytes.Bytes, alignment: u64) { while b.len() % alignment != 0 { b.push_byte(0) } }
+
+/// Adds a name and gives its place.
+priv fn string_at(mut b: std.bytes.Bytes, s: str) -> u64 {
+    let at = b.len()
+    b.push_str(s)
+    b.push_byte(0)
+    at
+}
+
+priv struct Section { name: u64 = 0, kind: u64 = 0, flags: u64 = 0, at: u64 = 0, size: u64 = 0, link: u64 = 0, info: u64 = 0, alignment: u64 = 0, entry: u64 = 0 }
+
+priv fn header(mut b: std.bytes.Bytes, s: Section) {
+    put(mut b, [s.name, s.kind])
+    for v in [s.flags, 0, s.at, s.size] { b.push_u64_le(v) }
+    put(mut b, [s.link, s.info])
+    for v in [s.alignment, s.entry] { b.push_u64_le(v) }
+}
+
+priv fn symbol(mut b: std.bytes.Bytes, name: u64, kind: u64, section: u64, size: u64) {
+    put(mut b, [name, kind | (section << 16)])
+    b.push_u64_le(0)
+    b.push_u64_le(size)
+}
+
+/// One record of .nv.info with a list of words.
+priv fn record(mut b: std.bytes.Bytes, tag: u64, words: [u64]) {
+    put(mut b, [4 | (tag << 8) | (4 * words.len() << 16)])
+    put(mut b, words)
+}
+
+priv fn launch_info(mut b: std.bytes.Bytes, p: Part, bank: u64) {
+    record(mut b, 0x37, [0x72])
+    record(mut b, 0x0a, [bank, 0x140 | (p.param_bytes << 16)])
+    put(mut b, [0x1903 | (p.param_bytes << 16)])
+    for k in 0..p.params.len() {
+        let n = p.params.len() - 1 - k
+        record(mut b, 0x17, [0, n | (p.params[n].0 << 16), p.params[n].1.to_u64()])
+    }
+    put(mut b, [0xff1b03])
+    if !p.block_reads.is_empty() { record(mut b, 0x1d, p.block_reads.view_of()) }
+    record(mut b, 0x1c, p.exits.view_of())
+}
+
+/// The relocation actions of CUDA 11.4. The same in every image.
+priv fn actions(mut b: std.bytes.Bytes) {
+    b.push_u64_le(0x4b)
+    b.push_u64_le(0x222f0a1008020200)
+    for kind in 0..3 { for i in 0..8 { b.push_u64_le(0x8000000 | (i << 19) | kind) } }
+    b.push_u64_le(0x2c14000000)
+}
+
+priv fn link(parts: [Part]) -> std.bytes.Bytes {
+    let count = parts.len()
+    // Sections in order: none, the two string tables, symbols, shared facts, facts by kernel, actions, constants, code.
+    let actions_at = 5 + count
+    let first_bank = actions_at + 1
+    let first_text = first_bank + count
+    // Symbols in order: none, code and constants by kernel, actions, kernels.
+    let first_entry = 2 + 2 * count
+
+    let sections = std.bytes.Bytes.new()
+    let strings = std.bytes.Bytes.new()
+    for s in ["", ".shstrtab", ".strtab", ".symtab", ".symtab_shndx", ".nv.info"] {
+        let _ = string_at(mut sections, s)
+        let _ = string_at(mut strings, s)
+    }
+    let text_names: Vec<u64> = []
+    let info_names: Vec<u64> = []
+    let bank_names: Vec<u64> = []
+    let locals: Vec<(u64, u64)> = []
+    let entries: Vec<u64> = []
+    for k in 0..count {
+        let name = parts[k].name.clone()
+        text_names.push(string_at(mut sections, ".text.$name"))
+        info_names.push(string_at(mut sections, ".nv.info.$name"))
+        let _ = string_at(mut sections, ".nv.shared.$name")
+        bank_names.push(string_at(mut sections, ".nv.constant0.$name"))
+        entries.push(string_at(mut strings, name))
+        let text = string_at(mut strings, ".text.$name")
+        let _ = string_at(mut strings, ".nv.info.$name")
+        let _ = string_at(mut strings, ".nv.shared.$name")
+        locals.push((text, string_at(mut strings, ".nv.constant0.$name")))
+        if k == 0 { let _ = string_at(mut strings, "_param") }
+    }
+    let actions_name = string_at(mut sections, ".nv.rel.action")
+    let actions_symbol = string_at(mut strings, ".nv.rel.action")
+
+    let body = std.bytes.Bytes.new()
+    let table: Vec<Section> = [Section {}]
+    table.push(Section { name: 1, kind: 3, at: 64, size: sections.len(), alignment: 1 })
+    body.push_bytes(sections.view_of())
+    table.push(Section { name: 11, kind: 3, at: 64 + body.len(), size: strings.len(), alignment: 1 })
+    body.push_bytes(strings.view_of())
+    pad(mut body, 8)
+    table.push(Section { name: 19, kind: 2, at: 64 + body.len(), size: 24 * (first_entry + count), link: 2, info: first_entry, alignment: 8, entry: 24 })
+    symbol(mut body, 0, 0, 0, 0)
+    for k in 0..count {
+        symbol(mut body, locals[k].0, 3, first_text + k, 0)
+        symbol(mut body, locals[k].1, 3, first_bank + k, 0)
+    }
+    symbol(mut body, actions_symbol, 3, actions_at, 0)
+    for k in 0..count { symbol(mut body, entries[k], 0x1012, first_text + k, parts[k].code.len()) }
+
+    table.push(Section { name: 41, kind: 0x70000000, at: 64 + body.len(), size: 48 * count, link: 3, alignment: 4 })
+    // Registers, then the largest and smallest stack and the frame, which are all empty.
+    for n in 0..count {
+        let k = count - 1 - n
+        for tag in [0x2fu64, 0x23, 0x12, 0x11] { record(mut body, tag, [first_entry + k, if tag == 0x2f { parts[k].registers } else { 0 }]) }
+    }
+    for k in 0..count {
+        let at = 64 + body.len()
+        launch_info(mut body, parts[k], 2 + 2 * k)
+        table.push(Section { name: info_names[k], kind: 0x70000000, at, size: 64 + body.len() - at, link: 3, info: first_text + k, alignment: 4 })
+    }
+    pad(mut body, 8)
+    table.push(Section { name: actions_name, kind: 0x7000000b, at: 64 + body.len(), size: 216, alignment: 8, entry: 8 })
+    actions(mut body)
+    let loaded = 64 + body.len()
+    for k in 0..count {
+        let size = 0x140 + parts[k].param_bytes
+        table.push(Section { name: bank_names[k], kind: 1, flags: 2, at: 64 + body.len(), size, info: first_text + k, alignment: 4 })
+        for _ in 0..size { body.push_byte(0) }
+    }
+    for k in 0..count {
+        pad(mut body, 64)
+        table.push(Section {
+            name: text_names[k], kind: 1, flags: 6, at: 64 + body.len(), size: parts[k].code.len(), link: 3
+            info: (parts[k].registers << 24) | (first_entry + k), alignment: 64
+        })
+        body.push_bytes(parts[k].code.view_of())
+    }
+
+    let headers = 64 + body.len()
+    let programs = headers + 64 * table.len()
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(0x33010102464c457f)
+    b.push_u64_le(7)
+    put(mut b, [0xbe0002, 0x72])
+    for v in [0u64, programs, headers] { b.push_u64_le(v) }
+    put(mut b, [0x250525])
+    for v in [64u64, 56, 3, 64, table.len(), 1] { b.push_u16_le(v.to_u16()) }
+    b.push_bytes(body.view_of())
+    for s in table { header(mut b, s) }
+    // The headers themselves, constants and code, and nothing to be written.
+    for (kind, flags, at, size) in [(6u64, 5u64, programs, 168u64), (1, 5, loaded, headers - loaded), (1, 6, 0, 0)] {
+        put(mut b, [kind, flags])
+        for v in [at, 0, 0, size, size, 8] { b.push_u64_le(v) }
+    }
+    b
+}
+
+/// One image with every kernel given, in that order. Refuses none at all, and one twice.
+pub fn image(kernels: Vec<Built>) -> std.bytes.Bytes fails { Refused } {
+    if kernels.is_empty() { fail .Selection }
+    let parts: Vec<Part> = []
+    for b in kernels {
+        let name = b.name()
+        if parts.any({ p => p.name == name }) { fail .Selection }
+        // Eight pointers, n_out and n_in.
+        let params = [(8 * k, 0x21f000u32) for k in 0..8]
+        params.push((0x40, 0x11f000))
+        params.push((0x44, 0x11f000))
+        // The number of vectors is at 0x18c, behind a word that nobody reads.
+        if b.vectors > 1 { for k in 0..2 { params.push((0x48 + 4 * k, 0x11f000)) } }
+        parts.push(Part {
+            name, code: b.bytes(), registers: b.registers, param_bytes: 0x40 + 4 * (params.len() - 8), params
+            block_reads: b.block_reads.clone(), exits: b.exits.clone()
+        })
+    }
+    link(parts.view_of())
+}

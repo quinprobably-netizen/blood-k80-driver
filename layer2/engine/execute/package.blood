@@ -1,0 +1,7 @@
+Package {
+    name: "execute"
+    deps: [
+        Dep { name: "buffers", caps: [] }, Dep { name: "queue", caps: [] }, Dep { name: "submission", caps: [] }
+        Dep { name: "dispatch", caps: [] }, Dep { name: "fitq37", caps: [] }, Dep { name: "planner", caps: [] }
+    ]
+}

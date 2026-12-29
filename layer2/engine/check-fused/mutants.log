@@ -1,0 +1,38 @@
+2026-12-28, Blood 0.0.19, offline, at commit 5df54d5. release.log has the SHA-256 of the files.
+
+$ engine/check-fused/check.sh --mutants
+27 mistakes to plant
+nothing wrong with the compiler before that
+source: '0x100000001 - vectors': fitq_input2: Wrong: loads fitq_input2: [Counter({'scratch': 66, 'x': 64, 'input_signs': 64}), Counter()]
+source: 'VECTORS: u64 = 0x188': fitq_input2: Fault: c[0x0][0x188] is read, which this launch doesn't set
+source: 'if vectors > 2 {\n        // Buffers': fitq_input2: Fault: 0x218 LD.E.128 R20, [R14]: load of 16 bytes at 0x1fffffe00 is outside every buffer
+source: 'let wide = if vectors > 1 { d.with(.ShlImm, s.inputs, 3) }': fitq_input2: Fault: 0x258 LD.E.128 R28, [R16]: load of 16 bytes at 0x200000600 is outside every buffer
+source: 'd.put(Inst { op: .Load128, d: v, a: d.address(X, bytes) })': NVIDIA's results: Wrong: fitq_input2 256 by 256, vector 1 and the reference
+source: 'd.of(.Xor, sign, x[0] + r)': NVIDIA's results: Wrong: fitq_input2 256 by 256, vector 1 and the reference
+source: 'd.with(.AddImm, wide, 0)': fitq_input2: Fault: 0x858 ST.E [R18], R0: two stores to 0x300000100
+source: 'a: d.address(SCRATCH, scratch[0]) })': fitq_input2: Fault: 0x790 ST.E.128 [R14], R24: two stores to 0x2fffffd00
+source: 'd: sum[0], a: places[t] })': NVIDIA's results: Wrong: fitq_input2 256 by 256, vector 1 and the reference
+source: 'apart = d.with(.ShlImm, s.inputs, 2)': NVIDIA's results: Wrong: fitq_project2_fq1p75 256 by 256, vector 1 and the reference
+source: 'a: inputs[0], imm: 16 * q })': NVIDIA's results: Wrong: fitq_project2_fq1p75 256 by 256, vector 1 and the reference
+source: 'for p in [inputs[0]] {': fitq_project2_fq1p75: Wrong: loop fitq_project2_fq1p75: [Counter({'FFMA': 128, 'LOP32I.AND': 80, 'PRMT': 19, 'IADD': 17, 'IMUL32I': 16, 'SHR.U32': 16, 'SHF.R.W'
+source: 'd: acc[t] + r, a: x[0][q] + i, b: byte, c: acc[t] + r })': tool and image: Wrong: cubin
+source: 'd.put(Inst { op: .Load32, d: one, a: sums[0],': NVIDIA's results: Wrong: fitq_project2_fq1p75 256 by 256, vector 1 and the reference
+source: 'd: all[t], a: all[0], b: one,': NVIDIA's results: Wrong: fitq_project2_fq1p75 256 by 256, vector 1 and the reference
+source: 'a: sum[0], b: centre, c: d.with(.FMulImm, acc[t] + r, UNSCALE)': NVIDIA's results: Wrong: fitq_project2_fq1p75 256 by 256, vector 1 and the reference
+source: 'd.of(.Xor, sign, y[0][r])': NVIDIA's results: Wrong: fitq_project2_fq1p75 256 by 256, vector 1 and the reference
+source: 'if vectors > 1 { d.with(.ShlImm, s.rows, 1) } else { ZERO }': fitq_project2_fq1p75: Fault: 0x1670 ST.E.128 [R30], R16: two stores to 0x600000000
+source: 'd: out[t], a: d.address(Y, rows[0]) })': fitq_project2_fq1p75: Fault: 0x1678 ST.E.128 [R36], R8: two stores to 0x5fffffe00
+order: '{ cost += 0 }': fitq_project2_fq1p75: Wrong: register banks fitq_project2_fq1p75: IADD R20.CC, R20, R6
+order: 'reg % 4 }': fitq_project2_fq1p75: Wrong: register banks fitq_project2_fq1p75: ICMP.NE R69, R2, R29, R0
+order: '{ if x / 4 == y / 4 {': fitq_project2_fq1p75: Wrong: register banks fitq_project2_fq1p75: ICMP.NE R2, R2, R29, R0
+kernel: '': tool and image: KeyError: '.text.fitq_input2'
+kernel: 'pub fn build_pair(k: Kernel) -> Built fails { Refused } { compile(k, 1)? }': tool and image: KeyError: '.text.fitq_input2'
+image: 'for k in 0..1 { params.push((0x48 + 4 * k, 0x11f000)) }': tool and image: Wrong: image fitq_input2
+image: 'param_bytes: 0x48': tool and image: Wrong: image fitq_input2
+main: 'for k in ALL { out.push_str("${name_of(k, 1)}\\n") }': tool and image: Wrong: pairs
+27 planted mistakes, each noticed
+built
+nothing wrong with the kernels before that
+short waits noticed
+6582 instructions broken one at a time, each noticed
+PASSED

@@ -1,0 +1,11 @@
+Package {
+    name: "smoke"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["k80_fake_nvml"]
+    }
+    deps: [
+        Dep { name: "nvml", source: .Path { path: "../nvml" }, allow_ffi: true }
+        Dep { name: "supervisor", source: .Path { path: "../supervisor" }, allow_ffi: true }
+    ]
+}

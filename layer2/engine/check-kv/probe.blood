@@ -1,0 +1,204 @@
+namespace drm_ffi
+
+// Only in the private build of check-kv. One process runs a script of what can happen to a text and writes every answer. The math of
+// attention comes from the simulated card, with tables that stay there or without, or from this CPU. No output if anything failed.
+//
+//   kv-probe WHO ROWS CONFIG INDEX ROOT OPERATION...
+//     WHO    host   no card
+//            rows   the card does what attention asks of a table, and this CPU everything else
+//            card   the whole worker, on both dies
+//     ROWS   none, or what keep_rows gets. visible:80 puts the tables on the card. staged:80 also stages weights and KV through the copy engine
+//   kv-whole ROWS CONFIG INDEX ROOT     launches of the published size
+//
+// There are two sessions. feed:1,2 and start:1,2 and clear do to the present one what Session does. step adds its best token. swap
+// goes to the other session, and copy makes the other one like this one. drop:N:1,2 is a feed, and cut:N:1,2 a start, that ends
+// behind question number N to a table although the card has answered: a step that the decoder gives up by itself.
+// serve:COMMAND calls the shared worker protocol. Only operations returning scores contribute a vector to the trace.
+
+// The questions to a table before the one that ends the step.
+priv struct Trip { left: Option<u64> }
+
+priv fn given_up(trip: std.sync.Mutex<Trip>) -> bool {
+    trip.with { mut t =>
+        let now = false
+        if t.left is .Some(n) {
+            now = n == 0
+            t.left = if now { .None } else { .Some(n - 1) }
+        }
+        now
+    }
+}
+
+priv fn drop_trip(move trip: std.sync.Mutex<Trip>) { let _ = std.sync.Mutex.into_inner(move trip) }
+
+priv layer HostRows(w: view decode.Weights, trip: view std.sync.Mutex<Trip>): decode.Projector {
+    fn run(stage: decode.Stage) -> Vec<Vec<f32>> fails { decode.Fault } { decode.scalar(w, stage)? }
+    fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { decode.Fault } {
+        decode.math_ref(op, rows, width, a, b, k)?
+    }
+    fn recall(from: decode.Table, op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32]) -> Vec<u32> fails { decode.Fault } {
+        let y = decode.math_ref(op, rows, width, a, b, 0)?
+        if given_up(trip) { fail .Lost }
+        y
+    }
+}
+
+priv layer CardRows(w: view decode.Weights, state: view std.sync.Mutex<Native>, trip: view std.sync.Mutex<Trip>): decode.Projector needs { queue.Kernel } {
+    fn run(stage: decode.Stage) -> Vec<Vec<f32>> fails { decode.Fault } { decode.scalar(w, stage)? }
+    fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { decode.Fault } {
+        decode.math_ref(op, rows, width, a, b, k)?
+    }
+    fn recall(from: decode.Table, op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32]) -> Vec<u32> fails { decode.Fault } {
+        let y = offload_from(state, .Some(from), op, rows, width, a, b, 0)?
+        if given_up(trip) { fail .Lost }
+        y
+    }
+}
+
+priv fn ids(text: str) -> Vec<u32> fails { decode.Error } {
+    [std.num.parse_u32(t) catch { _ => fail decode.Error.Token } for t in text.split(",")]
+}
+
+priv fn put_all(mut out: std.bytes.Bytes, x: [f32]) { for v in x { out.push_u32_le(v.to_bits()) } }
+
+/// The scores after every operation, then all that both sessions remember.
+priv fn run_script(m: decode.Model, w: decode.Weights, trip: std.sync.Mutex<Trip>, script: [str]) -> std.bytes.Bytes
+    needs { decode.Projector, std.sys.Clock } fails { decode.Error } {
+    let now = decode.Session.new(m, 0)
+    let other = decode.Session.new(m, 0)
+    let out = std.bytes.Bytes.new()
+    for line in script {
+        let parts = line.split(":")
+        let what = parts[0]
+        if what == "feed" { now.feed(m, w, ids(parts[1])?, true)? }
+        else if what == "start" { now.start(m, w, ids(parts[1])?, true)? }
+        else if what == "clear" { now.clear() }
+        else if what == "step" { let _ = now.next(m, w, decode.Choice {})? }
+        else if what == "serve" {
+            let words = [word.clone() for word in parts[1].split(" ")]
+            let answer = decode.operation(mut now, m, w, words, false)?
+            if answer.starts_with("OK ") { continue }
+            if !answer.starts_with("TOP ") { fail .Scores }
+        }
+        else if what == "copy" { other = now.clone() }
+        else if what == "swap" { std.mem.swap(mut now, mut other) }
+        else if what == "drop" || what == "cut" {
+            let left = std.num.parse_u64(parts[1]) catch { _ => fail decode.Error.Token }
+            let tokens = ids(parts[2])?
+            trip.with { mut t => t.left = .Some(left) }
+            let got = if what == "cut" { try now.start(m, w, tokens, true) } else { try now.feed(m, w, tokens, true) }
+            // A step with fewer questions than that is a mistake of the script.
+            if !(got is .Err(decode.Error.Projection { layer: 2, stage: 3, fault: .Lost })) { fail .Scores }
+        } else { fail .Token }
+        put_all(mut out, now.scores)
+    }
+    for s in [now, other] {
+        for h in s.cache.layers {
+            put_all(mut out, h.state)
+            put_all(mut out, h.filter)
+            put_all(mut out, h.keys)
+            put_all(mut out, h.values)
+            put_all(mut out, h.index)
+        }
+    }
+    out
+}
+
+/// The worker as a caller with tables has to open it.
+priv fn probe_native(w: decode.Weights, c: decode.Config, dual: bool, rows: str) -> std.sync.Mutex<Native> needs { queue.Kernel } fails { Stop } {
+    let parts = rows.split(":")
+    let most = std.num.parse_u64(parts[parts.len() - 1]) catch { _ => return std.sync.Mutex.new(Native.new(w, dual)?) }
+    let staged = parts.len() == 2 && parts[0] == "staged"
+    let on_card = staged || (parts.len() == 2 && parts[0] == "visible")
+    let n = Native.open(w, dual, Video { copies: staged, weights: staged && dual, kv: if on_card { kept_bytes(c, most) } else { 0 } })?
+    keep_rows(mut n, c, most, if on_card { .Visible } else { .System })?
+    std.sync.Mutex.new(move n)
+}
+
+priv fn kv_probe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, queue.Kernel, DrmWorker } {
+    let run = if args[0] == "kv-whole" { try kv_whole(args) } else { try kv_script(args) }
+    match move run {
+        .Ok(code) => code
+        .Err(e) => refused(e.what)
+    }
+}
+
+priv fn kv_script(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, queue.Kernel, DrmWorker } fails { decode.Unusable } {
+    let (w, m) = decode.load(args[3], args[4], args[5])?
+    defer decode.Weights.close(move w)
+    let trip = std.sync.Mutex.new(Trip { left: .None })
+    defer drop_trip(move trip)
+    let script = args[6..]
+    if args[1] == "host" {
+        let got = provide { HostRows(w, trip) } { try run_script(m, w, trip, script) }
+        return match move got {
+            .Ok(out) => {
+                std.sys.Stdio.write_out(out.view_of()) catch { std.sys.IoError { .. } => return 1 }
+                0
+            }
+            .Err(e) => refused(decode.reason(e))
+        }
+    }
+    let state = probe_native(w, m.plan.config, args[1] == "card", args[2]) catch { why => {
+        std.sys.Stdio.eprintln("fitq: opening $why")
+        return native_error()
+    } }
+    let got = if args[1] == "card" {
+        provide { OnCard(w, state) } { try run_script(m, w, trip, script) }
+    } else {
+        provide { CardRows(w, state, trip) } { try run_script(m, w, trip, script) }
+    }
+    match move got {
+        .Ok(out) => publish(move state, .Some(move out))
+        .Err(e) => {
+            std.sys.Stdio.eprintln("fitq: ${decode.reason(e)}")
+            publish(move state, .None)
+        }
+    }
+}
+
+/// One attention layer of the published model, 17,919 positions and then one more: the four kinds of launches for each.
+priv fn kv_whole(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, queue.Kernel, DrmWorker } fails { decode.Unusable } {
+    let (w, m) = decode.load(args[2], args[3], args[4])?
+    defer decode.Weights.close(move w)
+    let c = m.plan.config.clone()
+    c.blocks = [decode.Block { mixer: .Attention, after: .Nothing }]
+    c.context = 17920
+    c.heads = 16
+    c.head = 256
+    c.index_heads = 4
+    c.index_head = 128
+    c.nearest = 2048
+    let state = probe_native(w, c, false, args[1]) catch { why => {
+        std.sys.Stdio.eprintln("fitq: opening $why")
+        return native_error()
+    } }
+    let got = try whole_rows(state)
+    match move got {
+        .Ok(out) => publish(move state, .Some(move out))
+        .Err(_) => publish(move state, .None)
+    }
+}
+
+priv fn whole_rows(state: std.sync.Mutex<Native>) -> std.bytes.Bytes needs { queue.Kernel } fails { decode.Fault } {
+    // Numbers that are different in neighbouring rows and columns, and small enough for every sum.
+    let number = 12345u32
+    let keys: Vec<u32> = Vec.with_capacity(17920 * 256)
+    for _ in 0u64..17920 * 256 {
+        number = (number ^ (number << 7)) & 0x7fffffff
+        number ^= number >> 9
+        keys.push(((number % 20001).to_f32() / 4096.0 - 2.0).to_bits())
+    }
+    let out = std.bytes.Bytes.new()
+    for rows in [17919u64, 17920] {
+        let index = offload_from(state, .Some(decode.Table { layer: 0, part: .Index }), .Dot, rows, 128, keys.view_of()[..rows * 128], keys.view_of()[..128], 0)?
+        // The last row is among them.
+        let at: Vec<u32> = [(rows - 1 - 8 * (2047 - i)).to_u32() for i in 0u64..2048]
+        let near = offload_from(state, .Some(decode.Table { layer: 0, part: .Keys }), .Gather, rows, 256, keys.view_of()[..rows * 256], at, 0)?
+        let head = offload_from(state, .Some(decode.Table { layer: 0, part: .PickedKeys }), .Dot, 2048, 256, near, keys.view_of()[..256], 0)?
+        let values = offload_from(state, .Some(decode.Table { layer: 0, part: .Values }), .Gather, rows, 256, keys.view_of()[..rows * 256], at, 0)?
+        let mixed = offload_from(state, .Some(decode.Table { layer: 0, part: .PickedValues }), .Mix, 2048, 256, values, head, 0)?
+        for part in [index, near, head, mixed] { for v in part { out.push_u32_le(v) } }
+    }
+    out
+}

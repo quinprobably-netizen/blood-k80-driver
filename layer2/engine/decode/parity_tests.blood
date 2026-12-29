@@ -1,0 +1,455 @@
+namespace decode
+
+// `Model.enter_parity`: what the two parts of an input promise, how near two launches of a kernel come to the right numbers,
+// and that a model in parity asks for these and for no other projections.
+
+/// The largest level of each format. fq1p5 and fq1p75, then fq2 and fq2p5, fq4 and fq4p5, fq5, fq5p5, fq6.
+priv const LARGEST: [f64; 6] = [30.0, 45.0, 57.0, 229.0, 195.0, 240.0]
+
+/// Evenly from -1.7 to 1.7, as in a normed vector.
+priv fn evenly(n: u64, seed: u32) -> Vec<f32> {
+    let r = Twister.new(seed)
+    [((r.next().to_f64() / 2147483648.0 - 1.0) * 1.7).to_f32() for _ in 0..n]
+}
+
+/// Inputs that a cut could get wrong: numbers of all sizes, one alone, all alike, very small, very large, none.
+priv fn odd_inputs(n: u64) -> Vec<Vec<f32>> {
+    let x = evenly(n, 5)
+    let out: Vec<Vec<f32>> = [x.clone()]
+    out.push([x[i] * std.f32.from_bits((127 - (i % 60).to_u32()) << 23) for i in 0..n])
+    out.push([if i == n - 1 { 3.0 } else { 0.0 } for i in 0..n])
+    out.push(Vec.filled(n, 1.0))
+    out.push([v * 1.0e-30 for v in x])
+    out.push([v * 1.0e15 for v in x])
+    out.push(Vec.filled(n, 0.0))
+    out
+}
+
+priv fn some_signs(n: u64) -> Vec<u8> {
+    let r = Twister.new(9)
+    [(r.next() & 0xff).to_u8() for _ in 0..(n / 8)]
+}
+
+/// The input as the kernel's own reference turns it, without the factors of the scratch.
+priv fn turned_by_kernel(x: [f32], signs: [u8]) -> Vec<f32> fails { fitq37.Refused } {
+    let out = fitq37.rotate(words(signs), bits(x))?
+    [std.f32.from_bits(out[i]) / std.f32.from_bits(PLACES[i % 4]) for i in 0..x.len()]
+}
+
+test "the parts add up to the turned input, and the high one is made of whole steps" {
+    for n in [128u64, 3072, 16384] {
+        let signs = some_signs(n)
+        for x in odd_inputs(n) {
+            let turned = turned_by_kernel(x, signs)?
+            for most in LARGEST {
+                let (high, low) = cut(x, signs, most)
+                let each = step(turned, most)
+                for i in 0..n {
+                    assert high[i].to_f64() + low[i].to_f64() == turned[i].to_f64()
+                    let steps = high[i].to_f64() / each
+                    assert steps == std.f64.trunc(steps)
+                    assert std.f64.abs(low[i].to_f64()) <= each / 2.0
+                }
+            }
+        }
+    }
+}
+
+test "no sum over the high part rounds, whatever the weights are" {
+    // The two worst rows there can be: the largest level for each number of one sign and 0 for the others.
+    for n in [128u64, 16384] {
+        let signs = some_signs(n)
+        for x in odd_inputs(n) {
+            for most in LARGEST {
+                let (high, _) = cut(x, signs, most)
+                for negative in [false, true] {
+                    let sum: f32 = 0.0
+                    let exact: f64 = 0.0
+                    for v in high {
+                        let level: f32 = if (v < 0.0) == negative { most.to_f32() } else { 0.0 }
+                        sum = std.f32.fma(v, level, sum)
+                        exact += v.to_f64() * level.to_f64()
+                        assert sum.to_f64() == exact
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a cut leaves room for what rounding to steps adds" {
+    for n in [128u64, 3072, 16384] {
+        let signs = some_signs(n)
+        for most in LARGEST {
+            // Turned numbers just above the middle between two steps of 1. As they are, FP32 can count their sum in such steps.
+            // Rounded, each is almost half a step larger, and it can't.
+            let mean = STEPS / most / n.to_f64() - 0.53
+            let least = std.f64.trunc(mean)
+            let more = ((mean - least) * n.to_f64()).to_u64()
+            let x = [(least + (if i < more { 1.51 } else { 0.51 })).to_f32() for i in 0..n]
+            // Turning them once more gives them back.
+            for b in 0..(n / 128) { transform(mut x.slice_mut(128 * b, 128 * (b + 1))) }
+            for i in 0..n { x[i] = signed(x[i], signs, i) }
+            let (high, _) = cut(x, signs, most)
+            let sum: f64 = 0.0
+            for v in high { sum += v.to_f64() }
+            assert most * sum <= STEPS * step(turned_by_kernel(x, signs)?, most)
+        }
+    }
+}
+
+test "a cut leaves room for no more than two times the sum" {
+    // A step that is much too large would still be exact, but would leave more for the low part to round.
+    let x = evenly(4096, 5)
+    let signs = some_signs(4096)
+    for most in LARGEST {
+        let turned = turned_by_kernel(x, signs)?
+        let up: f64 = 0.0
+        let down: f64 = 0.0
+        for v in turned { if v < 0.0 { down -= v.to_f64() } else { up += v.to_f64() } }
+        assert most * std.f64.max(up, down) / step(turned, most) > STEPS / 2.3
+    }
+}
+
+test "the parts lie in the scratch as the input kernel would leave them" {
+    let x = evenly(384, 5)
+    let signs = some_signs(384)
+    let kernel = fitq37.rotate(words(signs), bits(x))?
+    let turned = turned_by_kernel(x, signs)?
+    let ours = as_scratch(turned)
+    assert ours.len() == 384 + 128
+    assert ours.view_of()[..384] == kernel.view_of()[..384]
+    for b in 0..3 {
+        let sum: f64 = 0.0
+        for v in turned.view_of()[(128 * b)..(128 * (b + 1))] { sum += v.to_f64() }
+        assert ours[384 + b] == sum.to_f32().to_bits()
+        // The kernel's own sum went another way, but not far.
+        let theirs = std.f32.from_bits(kernel[384 + b]).to_f64()
+        assert std.f64.abs(theirs - sum) < 1.0e-5
+    }
+    for i in 387..512 { assert ours[i] == 0 }
+}
+
+// ---- How near ----
+
+/// A model of nothing but one packed matrix with random weights and a mask. Its rows have about the length 1.
+priv fn one_matrix(words: u64, rows: u64, inputs: u64) -> Weights fails { Unusable } {
+    let .Some(f) = Format.of(words) else { fail Unusable { what: "no format" } }
+    let r = Twister.new(11)
+    let file = std.bytes.Bytes.new()
+    for _ in 0..(rows / 16 * (inputs / 16) * words) { file.push_u32_le(r.next()) }
+    let scales = PLACE + file.len()
+    let root = std.f32.sqrt(inputs.to_f32())
+    for _ in 0..rows { file.push_u32_le(((0.5 + (r.next() >> 8).to_f32() / 16777216.0) / root).to_bits()) }
+    let input_signs = PLACE + file.len()
+    for _ in 0..(inputs / 32) { file.push_u32_le(r.next()) }
+    let output_signs = PLACE + file.len()
+    for _ in 0..(rows / 32) { file.push_u32_le(r.next()) }
+    let mask = PLACE + file.len()
+    for _ in 0..rows { file.push_byte(if r.next() < 0x20000000 { 0 } else { 1 }) }
+    let shape = "only P $rows $inputs $words ${UNIT_TEXT[f.code]}"
+    let index = "nano1 1 0 ${file.len()} 0 0 0 0 0 0 0 0 0\n$shape $PLACE $scales $input_signs $output_signs $mask\n"
+    Weights.hold(Index.parse(index)?, [if i == 1 { file.view_of().to_vec() } else { [] } for i in 0..FILES])?
+}
+
+/// W x in FP64 from the turned input on.
+priv fn right(w: Weights, x: [f32]) -> Vec<f64> fails { fitq37.Refused } {
+    let t = w.index.tensors[0]
+    let .Packed(f) = t.kind else { return [] }
+    let p = PACKINGS[f.code]
+    let turned = turned_by_kernel(x, w.input_signs(0))?
+    let all: f64 = 0.0
+    for v in turned { all += v.to_f64() }
+    let sums: Vec<f64> = Vec.filled(t.rows, 0.0)
+    let level: [f32; 256] = [0.0; 256]
+    let bytes = 4 * f.words()
+    for i in 0..(t.inputs / 16) { for tile in 0..(t.rows / 16) {
+        let at = (i * (t.rows / 16) + tile) * bytes
+        unpack(p, w.data(0)[at..(at + bytes)], mut level)
+        for r in 0..16 { for k in 0..16 { sums[16 * tile + r] += turned[16 * i + k].to_f64() * level[16 * r + k].to_f64() } }
+    } }
+    let unit = std.f32.from_bits(UNITS[f.code]).to_f64()
+    let y = [(sums[r] - all * p.centre) * unit * std.f32.from_bits(word_at(w.row_scales(0), r)).to_f64() for r in 0..t.rows]
+    for b in 0..(t.rows / 128) {
+        let m: u64 = 1
+        while m < 128 {
+            for i in 0..128 { if i & m == 0 {
+                let a = y[128 * b + i]
+                let c = y[128 * b + i + m]
+                y[128 * b + i] = a + c
+                y[128 * b + i + m] = a - c
+            } }
+            m *= 2
+        }
+    }
+    let signs = w.output_signs(0)
+    let mask = w.mask(0)
+    for r in 0..t.rows {
+        y[r] *= std.f32.from_bits(0x3db504f3).to_f64()
+        if (signs[r / 8] >> (r % 8).to_u8()) & 1 == 1 { y[r] = -y[r] }
+        if !mask.is_empty() && mask[r] == 0 { y[r] = 0.0 }
+    }
+    y
+}
+
+/// Relative L2.
+priv fn far(a: [f32], b: [f64]) -> f64 {
+    let up: f64 = 0.0
+    let down: f64 = 0.0
+    for i in 0..b.len() {
+        let d = a[i].to_f64() - b[i]
+        up += d * d
+        down += b[i] * b[i]
+    }
+    std.f64.sqrt(up / down)
+}
+
+test "two launches come nearer to the right numbers than one, and nearer than the original engine" {
+    // As measured, one launch is 1.5e-6 to 3.9e-6 away, two are 0.8e-7 to 1.1e-7 and the original engine 1.7e-7 to 3.3e-7.
+    for words in [12u64, 14, 16, 20, 32, 36, 40, 44, 48] {
+        let w = one_matrix(words, 128, 2048)?
+        defer Weights.close(move w)
+        let x = evenly(2048, 5)
+        let y = right(w, x)?
+        let stage = Stage { inputs: [x], calls: [Call { matrix: 0, input: 0 }] }
+        let (one, two) = provide { Projector.Scalar(w) } { (Projector.run(stage)?, in_parts(w, stage)?) }
+        let theirs = originals(w, stage)?
+        assert far(two[0], y) < 1.5e-7
+        assert far(two[0], y) < far(theirs[0], y)
+        assert far(one[0], y) > 10.0 * far(two[0], y)
+    }
+}
+
+// ---- What a model asks for ----
+
+/// What is wrong with the answer for the parts of one stage.
+@derive(Copy, Eq, std.Show)
+priv enum Flaw { Nothing, Refused, Lost, Fewer, More, HighShorter, LowShorter, BothShorter, LowLonger, HighNotANumber, LowInfinite }
+
+priv struct Parted {
+    /// Stages that came whole. There must be none.
+    whole: u64
+    /// Stages in parts, as they came.
+    stages: Vec<Turned>
+    /// The one that goes wrong, and how.
+    at: u64
+    flaw: Flaw
+}
+
+priv layer Projector.InParts(w: view Weights, log: view std.sync.Mutex<Parted>): Projector {
+    fn run(stage: Stage) -> Vec<Vec<f32>> fails { Fault } {
+        log.with { mut n => n.whole += 1 }
+        scalar(w, stage)?
+    }
+    fn turned(stage: Turned) -> Vec<Vec<f32>> fails { Fault } {
+        let flaw = log.with { mut n =>
+            let now = if n.stages.len() == n.at { n.flaw } else { Flaw.Nothing }
+            n.stages.push(Turned { inputs: stage.inputs.clone(), calls: stage.calls.clone() })
+            now
+        }
+        let y = scalar_turned(w, stage)?
+        let last = y.len() - 1
+        match flaw {
+            .Nothing => {},
+            .Refused => fail .Refused,
+            .Lost => fail .Lost,
+            .Fewer => { let _ = y.pop() ?? [] },
+            .More => y.push(y[last].clone()),
+            .HighShorter => { let _ = y[last - 1].pop() ?? 0.0 },
+            .LowShorter => { let _ = y[last].pop() ?? 0.0 },
+            .BothShorter => {
+                let _ = y[last - 1].pop() ?? 0.0
+                let _ = y[last].pop() ?? 0.0
+            },
+            .LowLonger => y[last].push(0.0),
+            .HighNotANumber => { y[last - 1][3] = std.f32.NAN },
+            .LowInfinite => { y[last][3] = std.f32.INFINITY },
+        }
+        y
+    }
+    fn math(op: fitq37.MathOp, rows: u64, width: u64, a: [u32], b: [u32], k: u32) -> Vec<u32> fails { Fault } { math_ref(op, rows, width, a, b, k)? }
+}
+
+priv fn parted(at: u64, flaw: Flaw) -> std.sync.Mutex<Parted> {
+    std.sync.Mutex.new(Parted { whole: 0, stages: [], at, flaw })
+}
+
+test "a model in parity asks for every projection in two parts, and for none as a whole" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    m.enter_parity()
+    let log = parted(NEVER, .Nothing)
+    let s = Session.new(m, 0)
+    let got = provide { Projector.InParts(w, log) } { try s.feed(m, w, [5, 9], true) }
+    let Parted { whole, stages, at: _, flaw: _ } = std.sync.Mutex.into_inner(move log)
+    assert got is .Ok(_)
+    assert whole == 0
+    // Four stages of a dense layer, two of one without anything behind the mixer, five of either with experts, and the head.
+    assert stages.len() == 4 + 2 + 5 + 5 + 1
+    for stage in stages {
+        assert stage.calls.len() % 2 == 0
+        for i in 0..(stage.calls.len() / 2) {
+            let high = stage.calls[2 * i]
+            let low = stage.calls[2 * i + 1]
+            assert high.matrix == low.matrix && high.input % 2 == 0 && low.input == high.input + 1
+            assert low.input < stage.inputs.len()
+        }
+        for x in stage.inputs { assert x.len() % 128 == 0 }
+    }
+    assert all_finite(s)
+}
+
+test "calls share the parts of an input only if the signs and the levels are the same" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    // Two matrices of the small model never have the same signs. Two calls for one matrix do.
+    let p = m.plan
+    let .Recurrent(r) = p.layers[0].mixing else { return }
+    let x = evenly(128, 1)
+    let y = evenly(128, 2)
+    let calls: Vec<Call> = [Call { matrix: p.head, input: 0 }, Call { matrix: r.query, input: 0 }, Call { matrix: p.head, input: 1 }, Call { matrix: p.head, input: 0 }]
+    let stage = Stage { inputs: [x, y], calls: calls.clone() }
+    let log = parted(NEVER, .Nothing)
+    let all = provide { Projector.InParts(w, log) } { try in_parts(w, stage) }
+    let asked = std.sync.Mutex.into_inner(move log)
+    let .Ok(got) = all else { fail Fault.Lost }
+    assert asked.stages.len() == 1 && asked.stages[0].inputs.len() == 6
+    assert [c.input for c in asked.stages[0].calls] == [0, 1, 2, 3, 4, 5, 0, 1]
+    // Each answer is that of its own call.
+    for i in 0..calls.len() {
+        let alone = Stage { inputs: [stage.inputs[calls[i].input].clone()], calls: [Call { matrix: calls[i].matrix, input: 0 }] }
+        let one = provide { Projector.Scalar(w) } { in_parts(w, alone)? }
+        assert bits(got[i]) == bits(one[0])
+    }
+}
+
+/// An fq2 and an fq6 matrix with the same signs, which no published model has.
+priv fn alike_but_for_levels() -> Weights fails { Unusable } {
+    let r = Twister.new(11)
+    let file = std.bytes.Bytes.new()
+    for _ in 0u64..(8 * 8 * (16 + 48)) { file.push_u32_le(r.next()) }
+    let scales = PLACE + file.len()
+    for _ in 0u64..128 { file.push_u32_le(0x3f800000) }
+    let signs = PLACE + file.len()
+    for _ in 0u64..4 { file.push_u32_le(r.next()) }
+    let rest = "$scales $signs $signs 0"
+    let index = "nano1 2 0 ${file.len()} 0 0 0 0 0 0 0 0 0\nfq2 P 128 128 16 ${UNIT_TEXT[2]} $PLACE $rest\nfq6 P 128 128 48 ${UNIT_TEXT[8]} ${PLACE + 4096} $rest\n"
+    Weights.hold(Index.parse(index)?, [if i == 1 { file.view_of().to_vec() } else { [] } for i in 0..FILES])?
+}
+
+test "a cut for small levels is not used for larger ones" {
+    let w = alike_but_for_levels()?
+    defer Weights.close(move w)
+    let calls: Vec<Call> = [Call { matrix: 0, input: 0 }, Call { matrix: 1, input: 0 }, Call { matrix: 0, input: 0 }]
+    let log = parted(NEVER, .Nothing)
+    let got = provide { Projector.InParts(w, log) } { try in_parts(w, Stage { inputs: [evenly(128, 1)], calls }) }
+    let asked = std.sync.Mutex.into_inner(move log)
+    assert got is .Ok(_)
+    assert [c.input for c in asked.stages[0].calls] == [0, 1, 2, 3, 0, 1]
+    assert asked.stages[0].inputs[0] != asked.stages[0].inputs[2]
+}
+
+test "no broken answer for a part gets through, and the session stays as it was" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    m.enter_parity()
+    let s = Session.new(m, 0)
+    provide { Projector.Scalar(w) } { s.feed(m, w, [5], true)? }
+    let before = s.clone()
+    let where = Error.Answer { layer: 0, stage: 1 }
+    for (flaw, error) in [
+        (Flaw.Refused, Error.Projection { layer: 0, stage: 1, fault: .Refused }), (.Lost, Error.Projection { layer: 0, stage: 1, fault: .Lost }),
+        (.Fewer, where), (.More, where), (.HighShorter, where), (.LowShorter, where), (.BothShorter, where), (.LowLonger, where),
+        (.HighNotANumber, where), (.LowInfinite, where),
+    ] {
+        let log = parted(0, flaw)
+        let got = provide { Projector.InParts(w, log) } { try s.feed(m, w, [9], true) }
+        assert failed(got, error)
+        // Nobody did the projection in another way.
+        let asked = std.sync.Mutex.into_inner(move log)
+        assert asked.whole == 0 && asked.stages.len() == 1
+        assert same(s, before)
+    }
+}
+
+test "a projector that doesn't know parts refuses, and nothing takes its place" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    m.enter_parity()
+    let s = Session.new(m, 0)
+    // It could do every projection as a whole.
+    let got = provide { Projector.Quick(w) } { try s.feed(m, w, [5], true) }
+    assert failed(got, .Projection { layer: 0, stage: 1, fault: .Refused })
+    assert s.cache.past == 0
+}
+
+test "the reference refuses parts that don't fit" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let p = m.plan
+    let good: Vec<u32> = Vec.filled(256, 0)
+    let short: Vec<u32> = Vec.filled(255, 0)
+    assert scalar_turned(w, Turned { inputs: [good.clone()], calls: [Call { matrix: p.head, input: 0 }] })?[0].len() == 256
+    for (matrix, input) in [(w.index.tensors.len(), 0u64), (p.head, 2), (p.head, 1), (p.embedding, 0)] {
+        let stage = Turned { inputs: [good.clone(), short.clone()], calls: [Call { matrix: p.head, input: 0 }, Call { matrix, input }] }
+        let got = try scalar_turned(w, stage)
+        assert got is .Err(.Refused)
+    }
+    // And the cut refuses what `run` would.
+    let x: Vec<f32> = Vec.filled(128, 1.0)
+    let less: Vec<f32> = Vec.filled(127, 1.0)
+    for (matrix, input) in [(w.index.tensors.len(), 0u64), (p.head, 2), (p.head, 1), (p.embedding, 0)] {
+        let stage = Stage { inputs: [x.clone(), less.clone()], calls: [Call { matrix: p.head, input: 0 }, Call { matrix, input }] }
+        let got = provide { Projector.Scalar(w) } { try in_parts(w, stage) }
+        assert got is .Err(.Refused)
+    }
+}
+
+// ---- The small model ----
+
+/// FP32 numbers of a trace.
+priv fn numbers(b: std.bytes.Bytes) -> Vec<f32> {
+    [std.f32.from_bits(std.bytes.load_u32_le(b.view_of(), 4 * i)) for i in 0..(b.len() / 4)]
+}
+
+test "the small model in parity comes near the original engine, and always with the same bits" {
+    // More positions than attention picks.
+    let runs = ["5,9,200,7", "31,99,250", "0"]
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    let theirs = compat(m.clone(), w, runs)?
+    m.enter_parity()
+    let ours = provide { Projector.Scalar(w) } { trace(m, w, runs)? }
+    assert ours.len() == theirs.len()
+    let y = [v.to_f64() for v in numbers(theirs)]
+    // 1.08e-6 as measured. The kernels lose little here, as no matrix has more than 256 inputs. check-decode/parity.sh asks
+    // the same at the published size.
+    assert far(numbers(ours), y) < 1.5e-6
+    assert sha256(ours.view_of())? == "52fe3023a4f36ec5996ff95d791200ce2f40f26c52dd88cd3f239ff4dba39196"
+}
+
+test "an edit in parity can fail on one half and then succeed at the same mark" {
+    let (w, m) = small()?
+    defer Weights.close(move w)
+    m.enter_parity()
+    let s = Session.new(m, 0)
+    let fresh = Session.new(m, 0)
+    provide { Projector.Scalar(w) } {
+        s.feed(m, w, [5, 9, 200, 7, 31], false)?
+        s.mark(1, 5)?
+        s.feed(m, w, [99, 250], true)?
+        fresh.feed(m, w, [5, 9, 200, 7, 31, 65, 250], true)?
+    }
+    let before = s.clone()
+    for failure in [Flaw.HighShorter, Flaw.LowInfinite] {
+        let log = parted(0, failure)
+        let got = provide { Projector.InParts(w, log) } { try s.edit(m, w, 1, 5, [65, 250], true) }
+        let asked = std.sync.Mutex.into_inner(move log)
+        assert asked.whole == 0 && asked.stages.len() == 1
+        assert failed(got, Error.Answer { layer: 0, stage: 1 }) && untouched(s, before)
+    }
+    provide { Projector.Scalar(w) } {
+        s.edit(m, w, 1, 5, [65, 250], true)?
+        assert alike(s, fresh)
+    }
+}

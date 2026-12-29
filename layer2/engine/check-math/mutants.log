@@ -1,0 +1,40 @@
+check: ok: check
+lint: compiler/waits.blood:148:9: advice lint[manual_for_else] (fitq37.within): manual search loop sets `again` and breaks; use `for ... else` | fix: write `let again = for ... { ... break true } else { false }`
+test: ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0
+built
+177 checks of dot 106 instructions and 48 registers, mix 142 instructions and 44 registers, scale 48 instructions and 16 registers, rank 208 instructions and 45 registers, gather 103 instructions and 13 registers
+PASSED
+26 mistakes to plant
+built
+nothing wrong with the kernels before that
+601 instructions broken one at a time, each noticed
+short waits noticed
+'(rows + 14) / 16': dot 1 by 32, plain: Wrong: dot 1 by 32, plain: y[0] is 0x7fc0dead, not 0xc1eed540
+'(width + 95) / 128': mix: Fault: 0x1b8 LD.E.128 R16, [R12]: load of 16 bytes at 0xfffffa70 is outside every buffer
+'rows / 32 + 1': rank 32 by 1, plain, grid: Wrong: grid rank 32 by 1, plain
+'width <= MOST_INPUTS + 32 }': dot: Wrong: math_blocks dot {'width': 16416}
+'(op == .Scale && rows > 2)': scale: Wrong: math_blocks scale {'rows': 2}
+'d.with(.ShrImm, block, 28)': mix: Fault: 0x1b8 LD.E.128 R16, [R12]: load of 16 bytes at 0xfffff870 is outside every buffer
+'beyond(mut d, width, 15)': dot: Fault: 0x228 LD.E.128 R16, [R4]: load of 16 bytes at 0xfffff5f0 is outside every buffer
+'beyond(mut d, count, 21)': gather: Fault: 0x120 LD.E R3, [R4]: load of 4 bytes at 0x1fffffff0 is outside every buffer
+'d.with(.AndImm, width, 15)': dot: Fault: 0x228 LD.E.128 R16, [R4]: load of 16 bytes at 0xfffff5f0 is outside every buffer
+'d.with(.AndImm, a, 511), d.with(.ShrImm, a, 10)': dot: Fault: 0x228 LD.E.128 R16, [R4]: load of 16 bytes at 0x14fdefffc0 is outside every buffer
+'d.with(.ShrImm, units, 26)': dot: Fault: 0x228 LD.E.128 R16, [R4]: load of 16 bytes at 0xcffefffc0 is outside every buffer
+'a: ZERO, imm: argument + 4 }': dot: Fault: 0x228 LD.E.128 R16, [R4]: load of 16 bytes at 0x5ffefffc0 is outside every buffer
+'d.with(.Swap, sums + i, 2)': dot: Fault: 0x348 SHFL.BFLY PT, R0, R8, 0x2, 0x1f: exchange with a lane that has left
+'d.of(.FAdd, both[0], both[2]), d.of(.FAdd, both[1], both[3])': dot: Wrong: the last block of a large launch dot
+'d.with(.AndImm, more, 3)': mix: Fault: 0x3d0 LD.E.128 R32, [R14]: load of 16 bytes at 0x100000770 is outside every buffer
+'d: sums, a: place, when: 4': mix: Fault: 0x508 ST.E.128 [R36], R8: two stores to 0x3c0000fdc0
+'b: d.of(.FMul, x + i, factor)': scale: Wrong: the last block of a large launch scale
+'p: 1 })\n    let more = last\n    let first': bad numbers: Fault: 0x358 LD.E.128 R8, [R6]: load of 16 bytes at 0x1000004f0 is outside every buffer
+'d.with(.AddImm, more, 1), 9)': bad numbers: Fault: 0x358 LD.E.128 R8, [R6]: load of 16 bytes at 0x1000004f0 is outside every buffer
+'d.of(.FAdd, a, b)': rank: Wrong: the last block of a large launch rank
+'s.top, s.top)': rank: Wrong: the last block of a large launch rank
+'theirs': rank: Wrong: the last block of a large launch rank
+'if bit == 3 { above }': rank 31 by 1, odd: Wrong: rank 31 by 1, odd: y[16] is 0x00000006, not 0x00000005
+'d.with(.Swap, keys[n - high], 1)': rank: Wrong: the last block of a large launch rank
+'else { bars[0] }': rank: Wrong: the last block of a large launch rank
+'op: .TestGe, a: keys[n]': rank: Wrong: the last block of a large launch rank
+every planted mistake noticed
+PASSED
+exit 0
