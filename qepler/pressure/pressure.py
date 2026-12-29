@@ -496,7 +496,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("what", choices=("work", "places", "banks", "read"))
     parser.add_argument("rest", nargs="+", metavar="FEED")
-    parser.add_argument("--clock", type=float, default=4.0, help="GHz of the processor. 4.0 is the most of Frank's")
+    parser.add_argument("--clock", type=float, default=4.0, help="GHz of the processor. 4.0 is the most of the reference R470 host's")
     parser.add_argument("--division", type=float, default=14, help="cycles that it takes at least for a division of 32 bits. 14 on Zen+")
     parser.add_argument("--cores", type=int, default=1, help="processors that share the replay. The program uses one")
     parser.add_argument("--pace", type=int, default=41, help="percent of the time that the card may work. The trial had 41")

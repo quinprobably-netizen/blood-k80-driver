@@ -1,7 +1,12 @@
 nouveau: draft support for GK210 (Tesla K80, chipset 0xf2), for a spare card
 
-DRAFT. No K80 has seen it. Do not send it upstream and do not install it on
-Frank.
+DRAFT. No K80 has seen it. Do not send it upstream and do not install it on a
+production R470 host.
+
+License note: 21 of the 22 patched Linux 7.4-rc7 drivers/gpu/drm/nouveau files
+carry MIT headers; drivers/gpu/drm/nouveau/nvkm/engine/fifo/runl.h carries no
+file-level license header and hunks targeting it are licensed under
+GPL-2.0-only (full text in LICENSES/GPL-2.0-only.txt).
 
 Base: Linux 7.4-rc7, drivers/gpu/drm/nouveau as in the release tarball.
 

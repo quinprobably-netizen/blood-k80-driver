@@ -19,7 +19,7 @@ DIES = ("0000:03:00.0", "0000:04:00.0")
 # Seconds until the host wakes the machine.
 SLEEPS = {"short-sleep": 0, "long-sleep": 4}
 DEVICES = ("0000:00:02.0", "0000:01:00.0", "0000:02:08.0", DIES[0], "0000:02:10.0", DIES[1])
-# The same places as on Frank's card: a root port, a switch, and a die behind each of its two lower ports. QEMU's own network cards can't
+# The same places as on the reference R470 K80 card: a root port, a switch, and a die behind each of its two lower ports. QEMU's own network cards can't
 # report an error, so a random number generator stands in for a die.
 MACHINE = ["-device", "pcie-root-port,id=top,bus=pcie.0,addr=2,chassis=1", "-device", "x3130-upstream,id=upper,bus=top",
            "-device", "xio3130-downstream,id=lower0,bus=upper,addr=8,chassis=2", "-device", "xio3130-downstream,id=lower1,bus=upper,addr=10,chassis=3",

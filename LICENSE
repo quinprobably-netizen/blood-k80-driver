@@ -31,6 +31,13 @@ Upstream license note for kernel patch files under `layer2/nouveau-gk210/`:
 - `l23-powercap.patch` modifies 6 files under `drivers/gpu/drm/nouveau` in
   Linux 7.4-rc7, all 6 carrying MIT license headers.
 Hunks targeting `nvkm/engine/fifo/runl.h` follow GPL-2.0-only (full text in
-`LICENSES/GPL-2.0-only.txt`); all other hunks and original code in this
-repository are MIT-licensed. See `THIRD-PARTY.md` for per-file upstream details
-and notices.
+`LICENSES/GPL-2.0-only.txt`).
+
+Published model metadata fixtures under `layer2/engine/published/` (`config.json`
+and the derived tensor index `layout.txt`, no model weights):
+- Redistributed under the Mistral 5 Ecosystem Open-Weight License (full text in
+  `LICENSES/Mistral-5-Ecosystem-Open-Weight.txt`, Attribution notice:
+  `2026 - Mistral`), rather than MIT.
+
+All other hunks and original code in this repository are MIT-licensed. See
+`THIRD-PARTY.md` for per-file upstream sources, revisions, and notices.

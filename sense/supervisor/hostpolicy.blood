@@ -1,4 +1,4 @@
-/// Follow the same policy as fitq-pace-v2/sensors.py through the status socket
+/// Follow the same policy as the legacy Python sensor loop through the status socket
 /// used by hostpolicyctl. After the first answer, one task owns the socket and
 /// refreshes policy even while the sampler is blocked in NVML.
 namespace supervisor

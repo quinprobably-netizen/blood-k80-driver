@@ -207,7 +207,7 @@ int32_t k80_sleep_ns(uint32_t ns) {
     return nanosleep(&delay, NULL);
 }
 
-// Shared-memory control page reader matching Frank's NANO_GUARD_FD contract:
+// Shared-memory control page reader matching the NANO_GUARD_FD contract:
 // 4096-byte regular/memfd file; word 0 = pace (0..100), word 1 = lower 32 bits of monotonic ms.
 // Loaded as one aligned 64-bit atomic acquire so a 64-bit writer cannot tear (old_pace, new_stamp).
 _Static_assert(sizeof(_Atomic uint64_t) == 8 && _Alignof(_Atomic uint64_t) == 8, "64-bit atomic lease pair");

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Links both K80 programs for Frank's Debian 11 (glibc 2.31) and refuses anything that wouldn't start there.
+# Links both K80 programs for the reference R470 host's Debian 11 (glibc 2.31) and refuses anything that wouldn't start there.
 # Run it as: bullseye/check.sh
 #   PACKAGES   folder with the five Debian packages pinned in bullseye.txt. Only read.
 #   OUT        copy the accepted shipping binary (supervisor) into this folder
@@ -19,7 +19,7 @@ if [[ $# -eq 0 ]]; then
     cp "$audit"/fitq-everest/kit/prefill-pace/v4.py "$work/gc/"
     cp "$audit"/fitq-generate-v1/guard.py "$work/gc/base_guard.py"
     cp "$audit"/fitq-generate-v1/sensors.py "$work/gc/"
-    cp "$audit"/fitq-pace-v2/sensors.py "$work/gc/pace2.py"
+    cp "$audit"/the legacy Python sensor loop "$work/gc/pace2.py"
     cp "$audit"/fitq-everest/kit/blood-lease-fixtures/vectors.json "$work/gc/"
     (cd "$work/gc" && echo '45b8647646c8074e5047e03a455096ee4bd244e43f38c67899192a2708089f57  vectors.json' | sha256sum -c -)
 fi

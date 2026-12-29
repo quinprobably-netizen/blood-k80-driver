@@ -1,7 +1,7 @@
 /// Limits of the offline guard, read from an explicit file.
 ///
 /// The ceilings are the only operating limits this project has evidence for: the ones Layer 1 held on
-/// Frank's K80 under R470. A config may be stricter. It is refused if any value is looser.
+/// the reference R470 K80 under R470. A config may be stricter. It is refused if any value is looser.
 namespace hwmon
 
 /// Four rungs for one signal. A value at or above a rung is in that rung's zone.

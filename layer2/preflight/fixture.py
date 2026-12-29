@@ -197,7 +197,7 @@ def build_clean_bundle(
     root = Path(dest)
     root.mkdir(parents=True, exist_ok=True)
 
-    # K80 topology on bus 0000:80..84 (deliberately distinct from Frank's 0000:01..04):
+    # K80 topology on bus 0000:80..84 (deliberately distinct from a typical 0000:01..04 layout):
     #   root port 0000:80:02.0 -> PLX upstream 0000:81:00.0
     #     -> PLX downstream A 0000:82:08.0 -> GK210 die 0 0000:83:00.0
     #     -> PLX downstream B 0000:82:10.0 -> GK210 die 1 0000:84:00.0

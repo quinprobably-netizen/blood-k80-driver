@@ -1,4 +1,4 @@
-/// The hard limits for Frank's K80, the same ones as `check()` in fitq-pace-v2/sensors.py. One reading
+/// The hard limits for the reference R470 K80, the same ones as `check()` in the legacy Python sensor loop. One reading
 /// past any of them ends the run. Nothing here is a control target: `pace` keeps the dies well below.
 namespace supervisor
 

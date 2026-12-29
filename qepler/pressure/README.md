@@ -10,11 +10,11 @@
 
 ## The trial of 28 December 2026
 
-**CPU replay could explain the [trial's timeout](../inference/README.md), but no phase record survived.** The original single-thread check used 27 to 35 integer divisions per weight, or 1,060,047,421,440 for the six tokens. Assuming one division per 14 cycles at 4.0 GHz gives 3,710 s, already beyond the 3,580 s limit. Neither throughput nor the last completed layer was measured on Frank. A stall is also possible.
+**CPU replay could explain the [trial's timeout](../inference/README.md), but no phase record survived.** The original single-thread check used 27 to 35 integer divisions per weight, or 1,060,047,421,440 for the six tokens. Assuming one division per 14 cycles at 4.0 GHz gives 3,710 s, already beyond the 3,580 s limit. Neither throughput nor the last completed layer was measured on the production R470 host. A stall is also possible.
 
 `work` and `places` model that historical replay. The current worker shares state across weights; do not use those time bounds for it. Use actual `--progress` phase times. The division-equivalent rate from `read` is a historical comparison, not a hardware counter.
 
-A measurement says the same without the 14 cycles. At 4.0 GHz the limit leaves 458 cycles for all that the replay does with a weight. A Ryzen 5 8500G with nothing else to do needs 547 on average, or 545 to 552 for any choice of experts. That is a Zen 4, and Frank's Zen+ is three generations older.
+A measurement says the same without the 14 cycles. At 4.0 GHz the limit leaves 458 cycles for all that the replay does with a weight. A Ryzen 5 8500G with nothing else to do needs 547 on average, or 545 to 552 for any choice of experts. That is a Zen 4, and the reference R470 host's Zen+ is three generations older.
 
 | Work of the trial | Takes at least | Would fill 3,580 s alone |
 |---|---|---|
@@ -40,7 +40,7 @@ So the timeout is no sign of a slow card, slow loads or too much rest. It is no 
 
 A larger bank, faster loads, a higher pace or `--group-experts` would not have been enough, as none of them touches the replay. The patch and more cores work together.
 
-**The patch** keeps the definition of the format, bit by bit. It works out the state of a step once for all weights of the step, and closes the ring with a comparison instead of a remainder. That leaves at most two divisions a weight. On the Ryzen 5 8500G a weight takes 93 cycles with it instead of 547, and the replay of the trial 634 s instead of 3,712 s. On an Intel i5-10400H beside other jobs it is 271 cycles instead of 810, and 2,571 s instead of 7,694 s. Frank can spend 458, so the replay probably fits there with the patch. Nobody has measured it. Taking the state out of two words at once would save about a third more. But the kernels do it that way, and the reference should not share their shifts.
+**The patch** keeps the definition of the format, bit by bit. It works out the state of a step once for all weights of the step, and closes the ring with a comparison instead of a remainder. That leaves at most two divisions a weight. On the Ryzen 5 8500G a weight takes 93 cycles with it instead of 547, and the replay of the trial 634 s instead of 3,712 s. On an Intel i5-10400H beside other jobs it is 271 cycles instead of 810, and 2,571 s instead of 7,694 s. the reference host can spend 458, so the replay probably fits there with the patch. Nobody has measured it. Taking the state out of two words at once would save about a third more. But the kernels do it that way, and the reference should not share their shifts.
 
 **Rest.** `run_dual_projection` pays all rest before it returns, and the replay comes after that. The card is idle during the replay anyway, so with the replay on this rest is lost time. Paid just before the next launch it would cost nothing. This matters only once `project` is a large part of a run.
 
@@ -126,7 +126,7 @@ It takes no timeout to learn this. After layer 10, about a quarter of the trial,
 - The kernel bounds describe the default image, not `--exact`. The division counts describe the original per-weight reference only.
 - The floor of the kernels is for one launch after the other. With `--group-experts` they overlap.
 - No real weights and no card were used. How often the program divides does not depend on the numbers in the weights.
-- The 3,710 s need two facts from elsewhere. A 32-bit division takes 14 to 30 cycles on Zen 1 in Agner Fog's tables, and uops.info measured 14 on Zen+. That Frank has a Ryzen 3 3200G, a Zen+ with at most 4.0 GHz, comes from the notes of this project. `lscpu` there would settle it. Above 4.145 GHz the divisions alone would fit. `--clock` and `--division` take other values. Zen 3 and later need 6 cycles. The comparison with the Zen 4 needs only the second fact, and that a Zen+ does not do more in a cycle.
-- Nobody has measured a launch, a load or a kernel of these sizes on Frank. The first table says how slow they would have to be, not how slow they are.
+- The 3,710 s need two facts from elsewhere. A 32-bit division takes 14 to 30 cycles on Zen 1 in Agner Fog's tables, and uops.info measured 14 on Zen+. That the reference R470 host uses a Ryzen 3 3200G, a Zen+ with at most 4.0 GHz, comes from the notes of this project. `lscpu` there would settle it. Above 4.145 GHz the divisions alone would fit. `--clock` and `--division` take other values. Zen 3 and later need 6 cycles. The comparison with the Zen 4 needs only the second fact, and that a Zen+ does not do more in a cycle.
+- Nobody has measured a launch, a load or a kernel of these sizes on the production R470 host. The first table says how slow they would have to be, not how slow they are.
 - The bounds of the loads hold for any experts. The bank's table does not: experts by chance only stand in for the real routing.
-- What the replay takes was measured on other processors, for one shape of each format, and scaled to the weights of the trial. For Frank there are only the counts.
+- What the replay takes was measured on other processors, for one shape of each format, and scaled to the weights of the trial. For the reference R470 host there are only the counts.

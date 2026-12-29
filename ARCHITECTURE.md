@@ -1,8 +1,8 @@
-# Blood Driver for Frank's Tesla K80 (Dual GK210, `sm_37`)
+# Blood Driver for the Tesla K80 (Dual GK210, `sm_37`)
 
 **Offline integration** on Debian 11 exercises two ways to drive a single shared lease page. With the GC guard, Blood telemetry feeds the existing Python controller and the driver reads the phase limits. With Blood alone, the supervisor publishes the lease. Both tests use fake NVIDIA libraries, synthetic inputs and an isolated HostPolicy socket.
 
-The coordinator verified the [Camp 2 release on Frank's original K80](camp2/README.md#live-results) on 2026-12-27. Blood supervised a short S30 generation and ran seven CUDA probes on R470, including dual-die projections, pitched transfers and all four Blood-generated sm37 kernels. This qualifies the tested Layer 1 paths. The independent Layer 2 driver still needs hardware testing.
+The coordinator verified the [Camp 2 release on the reference R470 K80 host](camp2/README.md#live-results) on 2026-12-27. Blood supervised a short S30 generation and ran seven CUDA probes on R470, including dual-die projections, pitched transfers and all four Blood-generated sm37 kernels. This qualifies the tested Layer 1 paths. The independent Layer 2 driver still needs hardware testing.
 
 The [S30 candidate](s30/README.md) adds direct Blood projections on the packed row layout. It passed offline. The original live projection test covered v4c and checked that its loader refused S30. The live S30 generation used a separate worker.
 
@@ -11,7 +11,7 @@ On 2026-12-28 the coordinator ran the [Qepler vector probe](qepler/README.md) on
 For GC, run the telemetry child in `sense` mode. Keep `v4.Paced` as the only lease writer. The standalone `supervise` command has no GC request or phase information.
 
 - **Layer 1** uses R470. One Blood owner manages transfers, scalar projections and exchanges on both dies. The supervisor samples both GPUs, checks the host and HostPolicy, and publishes a lease only in standalone mode.
-- **Layer 2** runs repeated launches and dual-die transfers through an offline-tested DRM worker. There is a candidate nouveau patch, a separate FITQ compiler and a sensor replay guard. Hardware qualification still requires the spare. Keep Frank on its current driver.
+- **Layer 2** runs repeated launches and dual-die transfers through an offline-tested DRM worker. There is a candidate nouveau patch, a separate FITQ compiler and a sensor replay guard. Hardware qualification still requires the spare. Keep any production R470 host on its current driver.
 
 ---
 
@@ -43,7 +43,7 @@ Two separate artifacts existed prior to this workspace:
 │  cuda (Real FFI Binding: cuda/cuda.blood, cuda/cu_abi.h, cuda/launch.c)  │
 │  • 31 libcuda.so.1 symbols verified via LLVM IR against CUDA 11.4 cuda.h │
 │  • Bounds-checked `Pinned` host slab (cuMemAllocHost_v2 / cuMemFreeHost) │
-│  • `ControlPage` atomic reader for Frank's 4 KiB NANO_GUARD_FD memfd     │
+│  • `ControlPage` atomic reader for the 4 KiB NANO_GUARD_FD memfd     │
 │  • `is_whole_elf` CUDA ELF guard before cuModuleLoadData                 │
 │  • Process-wide atomic quarantine latch (k80_quarantine/k80_quarantined) │
 │  • Linked via synthetic libk80_cuda_link.so (SONAME libcuda.so.1, -z now)│
@@ -128,18 +128,18 @@ The nine reviewed vectors cover 18 die halves, 37,120 packed words and 2,432 out
 
 Both the fixture and the test library use the C++ CPU fallback. Agreement verifies host data flow. It cannot establish GPU arithmetic, GPU scheduling, column splits, multi-token kernels or model inference.
 
-The [paired comparison](s30/README.md#hardware-comparison) uses the existing fixtures. A full inference worker still needs a model reader and separate validation with real weights. Blood Transfusion owns the guard and the live window. Obtain q's approval for the specific run.
+The [paired comparison](s30/README.md#hardware-comparison) uses the existing fixtures. A full inference worker still needs a model reader and separate validation with real weights. The supervisor coordinator owns the guard and the live window. Obtain explicit operator approval for the specific run.
 
 ### 1.5 Independent NVML / Telemetry Replacement Inventory & Design
 
-On Frank today, safety supervision is split across Python `ctypes` (`fitq-pace-v2/sensors.py`), `nvidia-smi` subprocesses (`fitq-restore-v1/switch.py`, `climb_guard.py`), and a 4 KiB `memfd` control page (`NANO_GUARD_FD`).
+On the production R470 host today, safety supervision is split across Python `ctypes` (`the legacy Python sensor loop`), `nvidia-smi` subprocesses (`the legacy Python admission script`, `the legacy guard script`), and a 4 KiB `memfd` control page (`NANO_GUARD_FD`).
 
 #### Complete NVML Symbol Inventory (24 symbols, verified in `nvml_abi.txt` against CUDA 11.4.3 `nvml.h`)
 
-| Loop | Symbols (24 total) | Purpose & Frank Thresholds |
+| Loop | Symbols (24 total) | Purpose & Reference R470 Thresholds |
 |---|---|---|
 | Fast 10 Hz supervisor (`sensors.py`, 10 symbols) | `nvmlInit_v2`, `nvmlShutdown`, `nvmlDeviceGetHandleByIndex_v2`, `nvmlDeviceGetHandleByPciBusId_v2`, `nvmlDeviceGetTemperature`, `nvmlDeviceGetPowerUsage`, `nvmlDeviceGetEnforcedPowerLimit`, `nvmlDeviceGetClockInfo`, `nvmlDeviceGetTotalEccErrors`, `nvmlDeviceGetRetiredPagesPendingStatus` | PCI identity (`03:00.0`, `04:00.0`), temp `< 70 °C` (halve `>= 68 °C`), power `< 97/111 W` (`< 207 W` combined), enforced caps `[103, 117] W`, clocks `<= 562 / 2505 MHz`, historical replay volatile ECC `[0,0]` / `[1,0]`, Camp 2 volatile ECC `[0,0]` / `[0,0]` with zero change, pending retired pages `0`. |
-| Admission / Vacancy / Recovery (`switch.py` + `climb_guard.py`, 14 symbols — eliminates `nvidia-smi` forks) | `nvmlDeviceGetMemoryInfo`, `nvmlDeviceGetComputeRunningProcesses_v2`, `nvmlDeviceGetUtilizationRates`, `nvmlDeviceGetPerformanceState`, `nvmlDeviceGetCurrentClocksThrottleReasons`, `nvmlDeviceGetEccMode`, `nvmlDeviceGetMemoryErrorCounter`, `nvmlDeviceGetRetiredPages`, `nvmlDeviceGetApplicationsClock`, `nvmlDeviceGetCurrPcieLinkGeneration`, `nvmlDeviceGetCurrPcieLinkWidth`, `nvmlDeviceGetUUID`, `nvmlDeviceGetName`, `nvmlSystemGetDriverVersion` | Replaces every `nvidia-smi --query-gpu` (including DRAM-scoped `ecc.errors.*.aggregate.dram` via `nvmlDeviceGetMemoryErrorCounter(NVML_MEMORY_LOCATION_DEVICE_MEMORY)`) and `--query-compute-apps` fork with direct `libnvidia-ml.so.1` calls inside an isolated watchdogged process. |
+| Admission / Vacancy / Recovery (`switch.py` + `the legacy guard script`, 14 symbols — eliminates `nvidia-smi` forks) | `nvmlDeviceGetMemoryInfo`, `nvmlDeviceGetComputeRunningProcesses_v2`, `nvmlDeviceGetUtilizationRates`, `nvmlDeviceGetPerformanceState`, `nvmlDeviceGetCurrentClocksThrottleReasons`, `nvmlDeviceGetEccMode`, `nvmlDeviceGetMemoryErrorCounter`, `nvmlDeviceGetRetiredPages`, `nvmlDeviceGetApplicationsClock`, `nvmlDeviceGetCurrPcieLinkGeneration`, `nvmlDeviceGetCurrPcieLinkWidth`, `nvmlDeviceGetUUID`, `nvmlDeviceGetName`, `nvmlSystemGetDriverVersion` | Replaces every `nvidia-smi --query-gpu` (including DRAM-scoped `ecc.errors.*.aggregate.dram` via `nvmlDeviceGetMemoryErrorCounter(NVML_MEMORY_LOCATION_DEVICE_MEMORY)`) and `--query-compute-apps` fork with direct `libnvidia-ml.so.1` calls inside an isolated watchdogged process. |
 
 #### Non-NVML OS Inputs (must stay in the supervisor)
 1. `/var/log/kmsg.log` incremental scan + inode/size rotation check for `NVRM: Xid` and `AER:` errors.
@@ -155,7 +155,7 @@ Admission verifies both process lists and the executable for each PID. If an exe
 
 #### Process Isolation & Shared-Memory Contract (`NANO_GUARD_FD`, 4096 B `memfd`)
 
-Keep the telemetry process separate from the GPU worker and the outer watchdog. When a worker freed 10 GiB per die in `climb-live01`, NVML stalled for up to five seconds. A hung ioctl may never return. The watchdog needs independent access to the last operation and the ability to revoke the lease.
+Keep the telemetry process separate from the GPU worker and the outer watchdog. When a worker freed 10 GiB per die during large multi-GiB unload tests, NVML stalled for up to five seconds. A hung ioctl may never return. The watchdog needs independent access to the last operation and the ability to revoke the lease.
 
 | Offset | Format | Owner and meaning |
 |---|---|---|
@@ -179,7 +179,7 @@ The Debian 11 test passes real telemetry lines from the Blood binary with fake N
 
 The same gate replays the reviewed `blood-lease-fixtures` with a fixed monotonic clock for the worker's 44 read decisions, both stages of the Python guard's split store and two watchdog phase writes. Separate `sense` runs replay the physical readings on the real sampling clock. They check the JSON fields, monotonic timestamps, seven injected sensor failures and preservation of the guard's lease. The guard owns delayed arrivals and the Python timestamp rounding quirk. This test does not reproduce the live run's timing.
 
-### 1.6 Compatibility Target for Frank
+### 1.6 Compatibility Target for R470 Hosts
 
 `bullseye/check.sh` cross-links against Debian 11, rejects imports newer than glibc 2.31 and disallows `DT_RELR`. It runs both programs with Debian's own loader and libraries. The default gate exercises all 31 CUDA imports in a temporary copy of `smoke.main` inside the sandbox. It exports only the historical supervisor. The original test programs retain their fake-library locks.
 
@@ -217,7 +217,7 @@ From `queue-v1/README.md` and `review-queue-v1/review.md` (read-only references,
 
 ### 2.4 Staged Layer 2 Engineering Roadmap (Hardware-Gated)
 
-> **Hard Safety Gate:** Zero Layer 2 steps run on Frank. All hardware steps wait for **an isolated spare Tesla K80 + dedicated PSU** on an isolated test machine (no other NVIDIA GPUs, serial/netconsole logging, no production services).
+> **Hard Safety Gate:** Zero Layer 2 steps run on the production R470 host. All hardware steps wait for **an isolated spare Tesla K80 + dedicated PSU** on an isolated test machine (no other NVIDIA GPUs, serial/netconsole logging, no production services).
 
 | Stage | Where | Concrete Deliverable & Exit Gate |
 |---|---|---|
@@ -225,7 +225,7 @@ From `queue-v1/README.md` and `review-queue-v1/review.md` (read-only references,
 | **L2.1 (Spare K80 boot probe)** | Spare K80 test box | Validate [captured evidence](layer2/preflight/README.md), confirm the physical gates in [the runbook](layer2/nouveau-gk210/PATCH_SPEC.md), then boot patched `nouveau` **alone** (`devinit=debug,fb=debug,gr=debug,fifo=debug`; no Blood compute yet). Verify both dies (`0xf2`) probe cleanly, `devinit` does not unexpectedly re-run VBIOS POST on an already-booted card (`0x2240c & BIT(1)`), `gk104_ram_init` succeeds with ~12 GiB/die, `nouveau`'s internal copy channel completes, `drm_ffi ask` reports `0x10de`/`0x102d`/`0xf2`/`13` shader units (nouveau does not log SMX count in `dmesg`), and PCIe AER counters stay 0. **Do not touch clocks yet.** |
 | **L2.2 (First compute dispatch)** | Spare K80 test box | After the four 256-lane `verify` cases, exercise the [native probes](layer2/probes/README.md). Record PCI identity, status and logs separately from the result. Require the hardware evidence in [section 6](layer2/nouveau-gk210/PATCH_SPEC.md#6-the-fifteen-assumptions), especially release ordering, interrupt delivery, actual engine quiescence and isolation. Keep strict IOMMU translation, no memory pressure or competing clients, and a physical power-off path. |
 | **L2.3 (Thermal, power and ECC)** | Spare K80 test box | The [offline guard](layer2/hwmon/README.md) checks both power caps and replays temperatures, power, sample age and ECC. The [source audit](layer2/nouveau-gk210/telemetry/README.md) found no enforced cap or memory-health provider. Verify coverage of every rail, clock cutback and page exclusion before a live lease. Require a one-hour soak under cap with no unexplained ECC or AER events. |
-| **L2.4 (Dual-die FITQ2)** | Spare K80, then Frank only with explicit operator approval | The [worker](layer2/engine/README.md#model-options) can request packed weights in video memory, a copy of KV on die 0 and paired prompt projections. These are opt-in. Confirm [transfer integrity](layer2/nouveau-gk210/PATCH_SPEC.md#61-video-memory-transfers) and fresh data at reused addresses. Keep CPU history and check both answers. Full-model residency and parity with R470 still need hardware tests. The [service](layer2/serve/README.md) requires a supervisor lease. |
+| **L2.4 (Dual-die FITQ2)** | Spare K80, then a production R470 host only with explicit operator approval | The [worker](layer2/engine/README.md#model-options) can request packed weights in video memory, a copy of KV on die 0 and paired prompt projections. These are opt-in. Confirm [transfer integrity](layer2/nouveau-gk210/PATCH_SPEC.md#61-video-memory-transfers) and fresh data at reused addresses. Keep CPU history and check both answers. Full-model residency and parity with R470 still need hardware tests. The [service](layer2/serve/README.md) requires a supervisor lease. |
 
 ### When a launch stops halfway
 

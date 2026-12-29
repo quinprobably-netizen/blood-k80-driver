@@ -1,6 +1,6 @@
 # nouveau on GK210: the patch, and how to try it on a spare K80
 
-**Nothing here runs on Frank.** Not the kernel, not the module, not a probe. Everything below is for one spare Tesla K80 in a test machine of its own, and starts only after q's yes for that session. No K80 has seen any of it so far.
+**Nothing here runs on the production R470 host.** Not the kernel, not the module, not a probe. Everything below is for one spare Tesla K80 in a test machine of its own, and starts only after explicit operator approval for that session. No K80 has seen any of it so far.
 
 Base: Linux 7.4-rc7. Paths are below `drivers/gpu/drm/nouveau/`. [check.sh](check.sh) compares every line in the tables with a source tree, so a wrong number fails the check.
 
@@ -213,7 +213,7 @@ All of them hold before the card gets power, and again before every stage. One "
 
 | Gate | How it is checked |
 |---|---|
-| **This is not Frank** | `hostname`, and the card's serial number against Frank's, which the operator verifies. Nothing here is copied to Frank, not even the module |
+| **This is not a production R470 host** | `hostname`, and the card's serial number against the production R470 card, which the operator verifies. Nothing here is copied to a production R470 host, not even the module |
 | **q said yes to this stage, today** | A yes to L2.1 is none to L2.2 |
 | **One NVIDIA board, nothing else on it** | `lspci -d 10de: -nn` lists two functions with `102d` and no more. The screen, if any, hangs on another vendor's card |
 | **Nobody needs this machine** | No service, no mounted share that matters. The root file system can be written off |
@@ -238,7 +238,7 @@ Checking totals alone can hide a truncated capture. The checker cannot grant per
 - an IOMMU fault (`DMAR:` or `AMD-Vi:`)
 - `drm_ffi` with exit status 3. Its call is still in the kernel. Do not start it again, and do not unload the module
 - a `WARN`, `BUG`, lockdep report or hung task
-- 75 °C, or a temperature that nobody can read. For comparison, Frank halves its work at 68 °C and stops at 70 °C
+- 75 °C, or a temperature that nobody can read. For comparison, the R470 reference policy halves its work at 68 °C and stops at 70 °C
 - registers that read as `ffffffff` or `badf....`
 - `channel N may still be running`. The card does not let go of a channel (2.2). `close` and `rmmod` may never return, so do not wait for them
 
@@ -280,7 +280,7 @@ Then ten times `modprobe -r nouveau` and again, and three cold starts. Leave it 
 
 ## 5. L2.2: one launch
 
-Only after L2.1 and separate L2.2 approval, use the checked [release](../README.md) on one spare die in one process. Confirm the executable digest and the `ask` results in section 4.3 first. The flag acknowledges the intended target. It cannot identify Frank or check approval.
+Only after L2.1 and separate L2.2 approval, use the checked [release](../README.md) on one spare die in one process. Confirm the executable digest and the `ask` results in section 4.3 first. The flag acknowledges the intended target. It cannot identify a production R470 host or check approval.
 
 ```sh
 drm_ffi verify "$D" dequant --on-the-spare-k80

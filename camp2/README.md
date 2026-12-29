@@ -1,6 +1,6 @@
 # Camp 2 · original K80 on R470
 
-The coordinator ran both release programs on Frank's original Tesla K80 on 2026-12-27. The local live receipt (kept private) matches the manifest and all five files below. The run used serial `0000000000000`, boot `11111111-2222-4333-8444-555555555555` and R470.256.02. The coordinator retains the live window and exclusive lock on `<local-model-dir>`.
+The coordinator ran both release programs on the reference R470 Tesla K80 host on 2026-12-27. The local live receipt (kept private) matches the manifest and all five files below. The run used serial `0000000000000`, boot `11111111-2222-4333-8444-555555555555` and R470.256.02. The coordinator retains the live window and exclusive lock on `<local-model-dir>`.
 
 ## Live results
 
@@ -33,7 +33,7 @@ sha256sum --strict -c SHA256SUMS
 | `s30.cubin` | `d4690718bad0eaffbf43a4f5aea160a7eae5d9f7aef2eb3338570a6f6d8d3076` |
 | `vectors.bin` | `15afe63a669387f7e5f67179b7507d39dfe4b71fbbd9712e0b72abea3e50865b` |
 
-[ELF evidence](readelf.txt) covers both x86-64 PIEs. The interpreter is `/lib64/ld-linux-x86-64.so.2`. Both have GNU RELRO, non-executable stack, `BIND_NOW`, `NOW PIE`, highest GLIBC requirement 2.17, no RELR, no embedded search path, and no fake symbols. Each also needs `libpthread.so.0` and `libc.so.6`. The supervisor imports 24 NVML names from `libnvidia-ml.so.1`. The probe imports 27 Driver API names from `libcuda.so.1`. The test used link-only symbol stubs, then Debian 11's actual glibc 2.31 loader with separate fake driver libraries. The bundle contains no driver libraries. The Frank loader must resolve the real R470 libraries.
+[ELF evidence](readelf.txt) covers both x86-64 PIEs. The interpreter is `/lib64/ld-linux-x86-64.so.2`. Both have GNU RELRO, non-executable stack, `BIND_NOW`, `NOW PIE`, highest GLIBC requirement 2.17, no RELR, no embedded search path, and no fake symbols. Each also needs `libpthread.so.0` and `libc.so.6`. The supervisor imports 24 NVML names from `libnvidia-ml.so.1`. The probe imports 27 Driver API names from `libcuda.so.1`. The test used link-only symbol stubs, then Debian 11's actual glibc 2.31 loader with separate fake driver libraries. The bundle contains no driver libraries. The target R470 loader must resolve the real R470 libraries.
 
 ## 2A · vacant card
 
@@ -62,7 +62,7 @@ engine=$(readlink -f <local-llama-server-bin> &&
 ./supervisor admission --engine "$engine"
 ```
 
-Admission requires the same two distinct verified PIDs on both dies for two idle snapshots one second apart. It returns 4 on an empty board. Skip it on vacant Frank. For a loaded-to-vacant transition, pass both values from the successful admission line as `./supervisor vacancy --corrected "$corrected" --log "$log"`. Supervisor exit 2 means usage, 3 means breach, 4 means conditions not yet satisfied, 5 means driver refusal. Stop on a refusal.
+Admission requires the same two distinct verified PIDs on both dies for two idle snapshots one second apart. It returns 4 on an empty board. Skip it on a vacant R470 host. For a loaded-to-vacant transition, pass both values from the successful admission line as `./supervisor vacancy --corrected "$corrected" --log "$log"`. Supervisor exit 2 means usage, 3 means breach, 4 means conditions not yet satisfied, 5 means driver refusal. Stop on a refusal.
 
 ## 2B · S30 with Blood telemetry
 

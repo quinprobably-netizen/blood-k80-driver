@@ -72,7 +72,7 @@ A proof is for one build of the module and for each die, and its log goes into t
 |---|---|
 | All | Two reads have different `sampled_ns`, and both ask the card. If a register, the I2C bus or the InfoROM does not answer, the read is an error |
 | `volatile_corrected`, `volatile_uncorrected` | 1. The source is known from R470: registers that hold the count `nvidia-smi` shows for that die, at two moments when it is not the same, or the interrupts that R470 counts. 2. nouveau uses the same source, after the setup for ECC that R470 does at load. 3. At least one error is counted while nouveau is loaded, and an interrupt in the log goes with it. 4. A read does not clear them |
-| `ecc_enabled` | It says the same as R470 on that die, once with ECC on and once with it off. The card keeps the setting, so switching it takes q's yes |
+| `ecc_enabled` | It says the same as R470 on that die, once with ECC on and once with it off. The card keeps the setting, so switching it requires explicit operator approval |
 | `lifetime_dram_*`, `retired_single_bit`, `retired_double_bit` | On a die with a count above 0 and a retired page, nouveau reads the same counts, addresses and causes as `nvidia-smi`. A record that is missing or has a wrong checksum is an error |
 | `retired_excluded` | It is counted in the allocator and not copied from the list. When all of the video memory is handed out, no block touches one of the listed pages of 64 KiB. The first 256 KiB and the last 1 MiB are kept for the VGA and the VBIOS, so a page in there is not out of use |
 | `retired_pending` | nouveau gets the address from the interrupt and marks the page: at the first double-bit error, or at the second single-bit error in the same place. It stays pending until a load has excluded it, so the mark has to outlive the module. Comparing the record with the allocator is not enough, because nouveau adds nothing to the record. 0 is allowed if the list has been read, all of it is excluded and no page has been marked since |
@@ -82,7 +82,7 @@ A proof is for one build of the module and for each die, and its log goes into t
 
 ## The next step on hardware
 
-On the spare K80 and never on Frank, with explicit operator approval to this step and the gates of PATCH_SPEC.md, section 3. It uses R470 and no nouveau, and it changes no setting of the card. Section 4.2, step 1, loads R470 once anyway.
+On the spare K80 and never on the production R470 host, with explicit operator approval to this step and the gates of PATCH_SPEC.md, section 3. It uses R470 and no nouveau, and it changes no setting of the card. Section 4.2, step 1, loads R470 once anyway.
 
 **1. The record, for each die.** This is the baseline, and it shows whether this card can prove anything. Prefer a spare that has a retired page and counts above 0.
 

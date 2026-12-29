@@ -136,7 +136,7 @@ pub fn Pinned.base(p: Pinned) -> u64 { p.base }
 pub fn Pinned.bytes(p: Pinned) -> u64 { p.bytes }
 pub fn Pinned.is_allocated(p: Pinned) -> bool { p.base != 0 }
 
-/// A read-only mmap of Frank's 4096-byte `NANO_GUARD_FD` shared-memory lease page.
+/// A read-only mmap of the reference R470 host's 4096-byte `NANO_GUARD_FD` shared-memory lease page.
 /// The caller owns the mapping. The device holds a read-only view.
 pub linear struct ControlPage {
     priv addr: u64
