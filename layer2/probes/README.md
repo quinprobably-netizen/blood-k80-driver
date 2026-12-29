@@ -1,6 +1,6 @@
 # Native GK210 diagnostics
 
-Everything tested here used the boxed fake DRM device or a guest with no GPU. The render-node modes require a separately approved spare-host window and the [bring-up checks](../nouveau-gk210/PATCH_SPEC.md). A flag does not check the host, the power supply, the sensors or the kernel. No command here authorizes using Frank.
+Everything tested here used the boxed fake DRM device or a guest with no GPU. The render-node modes require a separately approved spare-host window and the [bring-up checks](../nouveau-gk210/PATCH_SPEC.md). A flag does not check the host, the power supply, the sensors or the kernel. No command here authorizes using a production R470 host.
 
 ## One process, one owner
 

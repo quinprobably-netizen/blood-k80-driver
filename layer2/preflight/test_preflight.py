@@ -30,7 +30,7 @@ UP_REL = "sys/devices/pci0000:80/0000:80:02.0/0000:81:00.0"
 RP_REL = "sys/devices/pci0000:80/0000:80:02.0"
 
 EXPECTED_HUMAN_GATE_IDS = {
-    "not_frank_and_serial_match",
+    "not_prod_host_and_serial_match",
     "owner_stage_approval",
     "disposable_isolated_host",
     "external_power_cutoff",
@@ -190,7 +190,7 @@ class CleanFixtureAndInterfaceTests(unittest.TestCase):
         self.assertEqual(rc_fail, 1)
         self.assertIn("FAIL (fail-closed)", out.getvalue())
         self.assertIn("machine_authorized: false", out.getvalue())
-        self.assertIn("not_frank_and_serial_match", out.getvalue())
+        self.assertIn("not_prod_host_and_serial_match", out.getvalue())
 
 
 class RootSafetyAndPathJailTests(unittest.TestCase):
@@ -285,7 +285,7 @@ class ManifestAndFreshnessAdverseTests(unittest.TestCase):
             ("machine_authorized", True),
             ("serial_verified", True),
             ("card_serial", "0321215000001"),
-            ("not_frank", True),
+            ("not_prod_host", True),
         ):
             with self.subTest(bad_key=bad_key), make_bundle() as root:
                 m = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
@@ -349,7 +349,7 @@ class ManifestAndFreshnessAdverseTests(unittest.TestCase):
             self.assertFalse(rep.ok)
             self.assertIn("kernel_release mismatch", _check_by_name(rep, "manifest_and_freshness").detail)
 
-        for disallowed in ("frank", "Frank.lan", "prod-host", "build-host"):
+        for disallowed in ("prod-k80", "Prod-K80.lan", "prod-host", "build-host"):
             with self.subTest(host=disallowed), make_bundle(hostname=disallowed) as root:
                 rep = _check(root)
                 self.assertFalse(rep.ok)

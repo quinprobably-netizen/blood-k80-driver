@@ -41,7 +41,7 @@ The [source audit](nouveau-gk210/telemetry/README.md) found no enforced power ca
 | [Spare-host checks](preflight/README.md) | Captured PCIe paths, BARs, module state, IOMMU groups and AER reports. A passing capture cannot authorize hardware work. |
 | [Sensor reader](hwmon/README.md) | Two explicit captured PCI directories. Temperature is required on each die. The sum of reported power is absent unless both readings exist. The [offline guard](hwmon/release.log) replays power, temperature and separately recorded ECC, and persists the first trip. It cannot authorize a lease or enforce a hardware cap. |
 
-The next hardware question is whether both GK210s start, even at boot clocks. See [the spare-only procedure](nouveau-gk210/PATCH_SPEC.md). The diagnostic builds omit real host boot and storage requirements. Nothing here installs a module or modifies Frank.
+The next hardware question is whether both GK210s start, even at boot clocks. See [the spare-only procedure](nouveau-gk210/PATCH_SPEC.md). The diagnostic builds omit real host boot and storage requirements. Nothing here installs a module or modifies a production R470 host.
 
 For the current patch use [guest.log](nouveau-gk210/guest.log) and [retirement.log](nouveau-gk210/retirement.log). Both record the patch digest. The separate compact and diagnostic link logs predate the retirement fix. If preemption never succeeds, the driver retains the buffers and close, process exit or module removal may block until power-off.
 

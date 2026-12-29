@@ -52,7 +52,7 @@ HEALTH = ("abi", "sampled_ns", "ecc_enabled", "volatile_corrected", "volatile_un
           "retired_single_bit", "retired_double_bit", "retired_pending", "retired_excluded")
 # No module has this build ID, so this policy opens no real one.
 BUILD_ID = hashlib.sha1(b"synthetic nouveau").digest()
-# The limits and the history of Frank's card in ../hwmon/guard-camp2-card.json, and the caps that R470 enforced there. check.sh compares.
+# The limits and the history of the reference R470 K80 card in ../hwmon/guard-camp2-card.json, and the caps that R470 enforced there. check.sh compares.
 GUARD = {
     "schema": "k80-guard-config/1",
     "heat_millicelsius": {"hold": 64000, "trim": 66000, "halve": 68000, "stop": 70000},

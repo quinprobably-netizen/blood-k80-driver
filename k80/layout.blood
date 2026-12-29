@@ -37,7 +37,7 @@ pub const DEFAULT_STAGE_BYTES: u64 = 8388608
 pub const SCALAR_SLOT_BYTES: u64 = 32768
 pub const BATCH_SLOT_BYTES: u64 = 2097152
 
-/// Frank lease staleness limit and GPU wait timeout (milliseconds).
+/// Guard lease staleness limit and GPU wait timeout (milliseconds).
 pub const MAX_LEASE_AGE_MS: u32 = 480
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10000
 

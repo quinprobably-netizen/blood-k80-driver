@@ -44,7 +44,7 @@ trace, turn a timeout into a pass or replace postflight. The previous trial prod
 
 ## What crosses the wire
 
-The coordinator transfers the Debian host binary, config, layout, seven shard hashes, answer checker, guard, pace policy, supervisor, runner and job description. It never transfers a checkpoint shard. Under the lock on Frank, it hashes the seven local text shards before the fresh health checks. The trace uses a 320 MiB weight bank per die to match the synthetic proof and avoid a multi-gigabyte allocation while telemetry is active. Each die evicts and reloads matrices as needed.
+The coordinator transfers the Debian host binary, config, layout, seven shard hashes, answer checker, guard, pace policy, supervisor, runner and job description. It never transfers a checkpoint shard. Under the lock on the production R470 host, it hashes the seven local text shards before the fresh health checks. The trace uses a 320 MiB weight bank per die to match the synthetic proof and avoid a multi-gigabyte allocation while telemetry is active. Each die evicts and reloads matrices as needed.
 
 All 5,233 projections, including the output layer, must finish with CPU replay enabled. That is 15,149,056 checked rows. After a clean exit, the host reads the one score vector and verifies the trace length. Only a compact answer, counts, digest and guard evidence are returned. A correct first token does not establish quality on other prompts, equality of every cached value with the previous C++ engine, or server speed.
 

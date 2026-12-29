@@ -60,7 +60,7 @@ Optional (strictly validated when present; surfaced as warning/human gate if abs
 ## Machine Checks
 
 1. `root_safety` — rejects live system paths, root symlinks, escaping/absolute symlinks, loops, special files, NUL bytes, bad UTF-8.
-2. `manifest_and_freshness` — schema, `pre-nouveau` stage, age/future skew, `boot_id`/`osrelease`/`hostname` consistency, disallowed hostnames (`frank`, `remote-build-host`, `prod-host`).
+2. `manifest_and_freshness` — schema, `pre-nouveau` stage, age/future skew, `boot_id`/`osrelease`/`hostname` consistency, disallowed hostnames (`prod-k80`, `prod-host`, `build-host`, plus any operator-supplied `BLOOD_K80_DISALLOWED_HOSTS`).
 3. `cmdline_syntax` — single-line `/proc/cmdline` with strict quote tokenization.
 4. `pci_topology_and_gk210` — `sys/bus/pci/devices` ↔ `sys/devices/pci*` parity, no non-`102d` `10de` devices, exactly 2 unique `10de:102d` headless 3D functions behind a shared PCI-to-PCI bridge (`0x0604xx`), BAR 1 assigned.
 5. `driver_unbound` — no `driver` entry, no `DRIVER=` in `uevent`, no `driver_override`, no binding under `sys/bus/pci/drivers/*`, no DRM node attached to any `10de` device.

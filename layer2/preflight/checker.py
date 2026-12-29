@@ -41,7 +41,7 @@ IORESOURCE_UNSET = 0x20000000
 MIN_BAR0_BYTES = 16 * 1024 * 1024
 MIN_BAR1_BYTES = 12 * 1024 * 1024 * 1024  # GK210 has 12 GiB VRAM behind a 16 GiB BAR 1
 
-DISALLOWED_HOSTNAMES = frozenset({"frank", "prod-host", "build-host"})
+DISALLOWED_HOSTNAMES = frozenset({"prod-k80", "prod-host", "build-host"})
 ALLOWED_IOMMU_TYPES = frozenset({"DMA", "DMA-FQ"})
 AER_FILES = (
     ("aer_dev_correctable", "TOTAL_ERR_COR"),
@@ -101,10 +101,10 @@ LIVE_SYSTEM_PREFIXES = ("/sys", "/proc", "/dev")
 # Explicit gates that offline capture evidence can NEVER prove or authorize.
 HUMAN_ONLY_GATES: tuple[dict[str, str], ...] = (
     {
-        "id": "not_frank_and_serial_match",
-        "title": "Confirm host is not Frank and compare card serial",
+        "id": "not_prod_host_and_serial_match",
+        "title": "Confirm host is not a production R470 host and compare card serial",
         "spec_ref": "PATCH_SPEC.md §3",
-        "reason": "Offline capture cannot verify physical host identity or compare the K80 serial number against Frank's.",
+        "reason": "Offline capture cannot verify physical host identity or compare the K80 serial number against a production R470 card.",
     },
     {
         "id": "owner_stage_approval",
@@ -778,7 +778,8 @@ def check_bundle(
                 f"hostname mismatch between manifest.json ({manifest_host!r}) and proc ({proc_host!r})"
             )
         first_label = proc_host.lower().split(".", 1)[0]
-        if first_label in DISALLOWED_HOSTNAMES:
+        extra_disallowed = {h.strip().lower().split(".")[0] for h in os.environ.get("BLOOD_K80_DISALLOWED_HOSTS", "").split(",") if h.strip()}
+        if first_label in (DISALLOWED_HOSTNAMES | extra_disallowed):
             raise EvidenceError(
                 f"hostname {proc_host!r} matches disallowed host ({first_label}); never run on a production or build host"
             )

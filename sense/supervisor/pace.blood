@@ -1,4 +1,4 @@
-/// The pace controller, ported statement by statement from `pace()` in fitq-pace-v2/sensors.py.
+/// The pace controller, ported statement by statement from `pace()` in the legacy Python sensor loop.
 /// sense/check.py replays the same readings through both and compares every pace and every state bit.
 ///
 /// The pace is the percentage of 63 / 66 W reference power above idle that the worker may use. It runs

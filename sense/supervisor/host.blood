@@ -1,6 +1,6 @@
 /// Checks that don't go through NVML: the kernel log for Xid and PCIe errors, the PCIe error counters of
 /// both dies and the switch above them, and free host memory. Same rules as `Monitor.scan()` in
-/// fitq-pace-v2/sensors.py.
+/// the legacy Python sensor loop.
 namespace supervisor
 
 /// Where to read. Tests point these at files of their own.

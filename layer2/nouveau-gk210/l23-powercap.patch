@@ -1,7 +1,7 @@
 nouveau: opt-in L2.3 GK210 clock + closed-loop power cap candidate (power1_cap)
 
 CANDIDATE ONLY. Stacks cleanly on top of gk210-bringup.patch for Linux 7.4-rc7.
-No GK210 has run this code; never install on Frank. telemetry/gate.py still
+No GK210 has run this code; never install on the production R470 host. telemetry/gate.py still
 refuses this source (status 3) until verified under load with an external power
 meter on the spare K80 (PATCH_SPEC.md section 7, steps 3-6) and until the nine
 memory_health values are resolved separately.

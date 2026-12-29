@@ -1,4 +1,4 @@
-"""Debian 11 qualification inside box.sh. Never call Frank or start a service."""
+"""Debian 11 qualification inside box.sh. Never contact a live R470 host or start a service."""
 import hashlib
 from collections import Counter
 import json

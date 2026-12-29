@@ -1,8 +1,8 @@
 /// One slow look at both dies: before Qwen is stopped (`admission`) and while the dies must be empty
-/// (`vacancy`). It asks NVML for what fitq-restore-v1/switch.py reads from `nvidia-smi`, so a hung
+/// (`vacancy`). It asks NVML for what the legacy Python admission script reads from `nvidia-smi`, so a hung
 /// driver can only take this process with it, and nothing is forked.
 ///
-/// The service itself (hostpolicyctl, the router's HTTP replies, port 8091) stays the caller's to check.
+/// The service itself (hostpolicyctl, the router's HTTP replies, the local service port) stays the caller's to check.
 namespace supervisor
 
 const NAME: str = "Tesla K80"

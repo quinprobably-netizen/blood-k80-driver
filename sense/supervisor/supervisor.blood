@@ -1,7 +1,7 @@
-/// Independent telemetry supervisor for Frank's Tesla K80.
+/// Independent telemetry supervisor for the Tesla K80.
 ///
 ///   supervisor sense SECONDS      Reads both dies ten times a second and prints one JSON line each time.
-///                                 It takes the place of fitq-pace-v2/sensors.py under guard.py, which
+///                                 It takes the place of the legacy Python sensor loop under guard.py, which
 ///                                 owns the lease.
 ///   supervisor supervise SECONDS  The same, and also runs the pace controller and owns the lease in the
 ///                                 NANO_GUARD_FD page. Needs that page.
